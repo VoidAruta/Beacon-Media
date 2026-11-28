@@ -9,6 +9,7 @@ import type {
   CinemaCatalogData,
   CinemaHomeData,
   ContentFilterSettings,
+  DeduplicateResult,
   DeviceInfo,
   DiagnosticRecord,
   MatchCandidatesResponse,
@@ -23,6 +24,10 @@ import type {
   ProxyProfile,
   ProxyTestResult,
   ResolvedPlayback,
+  SourceProviderKey,
+  SourceRole,
+  SourcesExportBundle,
+  SourcesImportResult,
   SourceSyncResult,
   SourceTestResult,
   SourceTestSearchResult,
@@ -31,6 +36,10 @@ import type {
   TitleDetail,
   TitlePlaybackPref,
   TitleStreamsInfo,
+  TorrentResolveResult,
+  TorrentSearchResult,
+  TorrServerSettings,
+  TorrServerTestResult,
   TvCategoryInfo,
   TvChannelInfo,
   TvPlaylistInfo,
@@ -263,6 +272,7 @@ export const api = {
       preferred_languages?: string[];
       require_ru_en_metadata?: boolean;
       prefer_anime_original_no_subs?: boolean;
+      catalog_mode?: 'playable_only' | 'smart' | 'all';
     },
   ) =>
     requestJson<{
@@ -273,6 +283,7 @@ export const api = {
       preferred_languages?: string[];
       require_ru_en_metadata?: boolean;
       prefer_anime_original_no_subs?: boolean;
+      catalog_mode?: 'playable_only' | 'smart' | 'all';
       content_filters_summary: string;
       updated_at: string;
     }>(`/api/web/v1/profiles/${encodeURIComponent(profileId)}`, {
@@ -342,7 +353,7 @@ export const api = {
       '/api/web/v1/sources',
     ),
   createSource: (body: {
-    provider_key: 'online_extractors' | 'stremio_addon' | 'lampac_bridge' | 'tmdb_catalog' | 'shikimori_catalog';
+    provider_key: SourceProviderKey;
     name: string;
     base_url?: string | null;
     rezka_url?: string | null;
@@ -352,6 +363,8 @@ export const api = {
     catalog_priority?: number;
     stream_priority?: number;
     enabled?: boolean;
+    content_kinds?: string[];
+    roles?: SourceRole[];
     config?: Record<string, unknown>;
     proxy_mode?: ProxyMode;
     proxy_profile_id?: string | null;
@@ -374,6 +387,8 @@ export const api = {
       rezka_url: string;
       fallback_urls: string[];
       rezka_fallback_urls: string[];
+      content_kinds: string[];
+      roles: SourceRole[];
       config: Record<string, unknown>;
       proxy_mode: ProxyMode;
       proxy_profile_id: string | null;
@@ -383,6 +398,23 @@ export const api = {
     requestJson<MediaSourceInfo>(`/api/web/v1/sources/${encodeURIComponent(sourceId)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
+    }),
+  exportSourcesConfig: (includeProxies = true) =>
+    requestJson<SourcesExportBundle>(
+      `/api/web/v1/sources/export?include_proxies=${includeProxies ? 'true' : 'false'}`,
+    ),
+  importSourcesConfig: (body: {
+    sources: Array<Record<string, unknown>>;
+    mode?: 'merge' | 'skip_existing';
+  }) =>
+    requestJson<SourcesImportResult>('/api/web/v1/sources/import', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deduplicateCatalog: (dryRun = false) =>
+    requestJson<DeduplicateResult>('/api/web/v1/catalog/deduplicate', {
+      method: 'POST',
+      body: JSON.stringify({ dry_run: dryRun }),
     }),
 
   // Network & Proxy Profiles (Split-Routing)
@@ -496,9 +528,12 @@ export const api = {
     }),
 
   // PC Cinema (uses X-Profile-Id header automatically; explicit profileId optional)
-  getCinemaHome: (profileId?: string) => {
-    const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
-    return requestJson<CinemaHomeData>(`/api/web/v1/cinema/home${qs}`);
+  getCinemaHome: (profileId?: string, catalogMode?: 'playable_only' | 'smart' | 'all') => {
+    const sp = new URLSearchParams();
+    if (profileId) sp.set('profile_id', profileId);
+    if (catalogMode) sp.set('catalog_mode', catalogMode);
+    const qs = sp.toString();
+    return requestJson<CinemaHomeData>(`/api/web/v1/cinema/home${qs ? `?${qs}` : ''}`);
   },
   refreshNewEpisodes: () =>
     requestJson<{ new_episodes_added: number; profiles_notified: number }>(
@@ -515,6 +550,7 @@ export const api = {
       lang?: string;
       playable_only?: boolean;
       upcoming_only?: boolean;
+      catalog_mode?: 'playable_only' | 'smart' | 'all';
     },
     opts?: { signal?: AbortSignal },
   ) => {
@@ -551,6 +587,7 @@ export const api = {
       lang?: string;
       playable_only?: boolean;
       upcoming_only?: boolean;
+      catalog_mode?: 'playable_only' | 'smart' | 'all';
       page?: number;
       limit?: number;
     },
@@ -590,6 +627,55 @@ export const api = {
       `/api/web/v1/cinema/titles/${encodeURIComponent(titleId)}/streams${qs}`,
     );
   },
+  getTitleTorrents: (
+    titleId: string,
+    params?: { season?: number; episode?: number; q?: string; raw_only?: boolean; limit?: number },
+  ) => {
+    const sp = new URLSearchParams();
+    if (params?.season != null) sp.set('season', String(params.season));
+    if (params?.episode != null) sp.set('episode', String(params.episode));
+    if (params?.q) sp.set('q', params.q);
+    if (params?.raw_only) sp.set('raw_only', 'true');
+    if (params?.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString();
+    return requestJson<TorrentSearchResult>(
+      `/api/web/v1/cinema/titles/${encodeURIComponent(titleId)}/torrents${qs ? `?${qs}` : ''}`,
+    );
+  },
+  resolveTorrentPlayback: (body: {
+    link: string;
+    title_id?: string;
+    title?: string;
+    poster?: string;
+    season?: number;
+    episode?: number;
+    file_idx?: number;
+    selected_file_id?: number;
+  }) =>
+    requestJson<TorrentResolveResult>('/api/web/v1/torrents/resolve', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getTorrServerSettings: () =>
+    requestJson<TorrServerSettings>('/api/web/v1/torrents/settings'),
+  updateTorrServerSettings: (body: {
+    enabled?: boolean;
+    url: string;
+    username?: string;
+    password?: string;
+    max_torrents?: number;
+    auto_cleanup?: boolean;
+    prefer_remux_for_mkv?: boolean;
+  }) =>
+    requestJson<TorrServerSettings>('/api/web/v1/torrents/settings', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  testTorrServer: (body?: { url?: string; username?: string; password?: string }) =>
+    requestJson<TorrServerTestResult>('/api/web/v1/torrents/torrserver/test', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
   getCinemaCalendar: (profileId?: string) => {
     const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
     return requestJson<CinemaCalendarData>(`/api/web/v1/cinema/calendar${qs}`);

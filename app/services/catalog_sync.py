@@ -13,6 +13,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from app.core.content_filter import (
+    VIDEO_FIRST_PROVIDER_KEYS,
     get_harvester_content_filter,
     infer_original_language,
     is_title_unreleased,
@@ -31,7 +32,17 @@ from app.services.catalog_harvester import is_db_over_soft_limit
 
 logger = logging.getLogger("beacon.catalog_sync")
 
-METADATA_ONLY_PROVIDERS = {"tmdb_catalog", "shikimori_catalog"}
+METADATA_ONLY_PROVIDERS = {
+    "tmdb_catalog",
+    "shikimori_catalog",
+    "anilist_catalog",
+    "tvmaze_catalog",
+    "kinopoisk_catalog",
+    "torznab",
+    "jacred",
+    "torrent_rss",
+}
+TORRENT_INDEXER_PROVIDERS = {"torznab", "jacred", "torrent_rss"}
 _FTS_TOKEN_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+")
 
 
@@ -161,6 +172,14 @@ def _extract_match_keys_from_ext(ext: dict[str, Any]) -> list[str]:
         keys.append(f"tmdb_raw:{int(ext['tmdb_id'])}")
     if ext.get("shikimori_id"):
         keys.append(f"shiki:{str(ext['shikimori_id']).strip()}")
+    if ext.get("mal_id") is not None:
+        keys.append(f"mal:{int(ext['mal_id'])}")
+    if ext.get("anilist_id") is not None:
+        keys.append(f"anilist:{int(ext['anilist_id'])}")
+    if ext.get("thetvdb_id") is not None:
+        keys.append(f"tvdb:{int(ext['thetvdb_id'])}")
+    if ext.get("tvmaze_id") is not None:
+        keys.append(f"tvmaze:{int(ext['tvmaze_id'])}")
     if ext.get("aniliberty_alias"):
         keys.append(f"al:{str(ext['aniliberty_alias']).strip().lower()}")
     if ext.get("kp_id") is not None:
@@ -192,6 +211,10 @@ def _row_to_dto_summary(row: dict[str, Any], ext_row: dict[str, Any] | None) -> 
             "imdb_id",
             "kp_id",
             "shikimori_id",
+            "mal_id",
+            "anilist_id",
+            "thetvdb_id",
+            "tvmaze_id",
             "aniliberty_alias",
             "rezka_url",
         ):
@@ -597,6 +620,10 @@ def _merge_provider_batches(
         card["_is_playable"] = any(
             s["provider_key"] not in METADATA_ONLY_PROVIDERS for s in rec["sources"]
         )
+        card["_is_video_first"] = bool(
+            cached_by_title.get(tid, 0) > 0
+            or any(s["provider_key"] in VIDEO_FIRST_PROVIDER_KEYS for s in rec["sources"])
+        )
         card["_stop_flags"] = (
             rec["sqlite_row"].get("_stop_flags", set())
             if rec["sqlite_row"]
@@ -627,7 +654,7 @@ def _select_active_sources(
         src = dict(raw)
         sid = str(src["source_id"])
         pkey = str(src["provider_key"])
-        if pkey == "seed_demo":
+        if pkey == "seed_demo" or pkey in TORRENT_INDEXER_PROVIDERS:
             continue
         if not allow_network_providers and not has_custom_sources:
             continue
@@ -711,6 +738,7 @@ async def federated_search_titles(
     require_ru_en_meta: bool = False,
     playable_only: bool = False,
     upcoming_only: bool = False,
+    catalog_mode: str | None = None,
 ) -> dict[str, Any]:
     """Hybrid 3-tier search: instant SQLite FTS5 local results + parallel live fallback with write-through."""
     cleaned = query.strip()
@@ -853,6 +881,7 @@ async def federated_search_titles(
         or require_ru_en_meta
         or playable_only
         or upcoming_only
+        or catalog_mode
     )
 
     visible: list[dict[str, Any]] = []
@@ -880,6 +909,8 @@ async def federated_search_titles(
             require_ru_en_meta=require_ru_en_meta,
             playable_only=playable_only,
             upcoming_only=upcoming_only,
+            catalog_mode=catalog_mode,
+            is_video_first=bool(card.get("_is_video_first")),
         ):
             continue
         title_cf = str(card["title"]).casefold()
@@ -907,6 +938,7 @@ async def federated_search_titles(
     for c in visible:
         c.pop("_rel", None)
         c.pop("_is_playable", None)
+        c.pop("_is_video_first", None)
         c.pop("_stop_flags", None)
         c.pop("_short_description", None)
 
@@ -947,6 +979,7 @@ async def federated_fetch_catalog_page(
     require_ru_en_meta: bool = False,
     playable_only: bool = False,
     upcoming_only: bool = False,
+    catalog_mode: str | None = None,
 ) -> dict[str, Any]:
     """Fetch one page across Tier-2 SQLite + live sources ordered by catalog_priority with fresh-year priority."""
     req_page = max(1, page)
@@ -1060,6 +1093,7 @@ async def federated_fetch_catalog_page(
         or require_ru_en_meta
         or playable_only
         or upcoming_only
+        or catalog_mode
     )
 
     visible: list[dict[str, Any]] = []
@@ -1096,6 +1130,8 @@ async def federated_fetch_catalog_page(
             require_ru_en_meta=require_ru_en_meta,
             playable_only=playable_only,
             upcoming_only=upcoming_only,
+            catalog_mode=catalog_mode,
+            is_video_first=bool(card.get("_is_video_first")),
         ):
             continue
         visible.append(card)
@@ -1126,6 +1162,7 @@ async def federated_fetch_catalog_page(
 
     for c in visible:
         c.pop("_is_playable", None)
+        c.pop("_is_video_first", None)
         c.pop("_stop_flags", None)
         c.pop("_short_description", None)
 
@@ -1217,6 +1254,27 @@ async def hydrate_title_by_ref(
         )
         if r2 is not None:
             return str(r2["title_id"])
+    elif src_low in ("anilist", "anilist_catalog", "src_anilist_catalog") and ext_num is not None:
+        r2 = await db.fetchone(
+            "SELECT title_id FROM title_external_ids WHERE anilist_id = ? LIMIT 1",
+            (ext_num,),
+        )
+        if r2 is not None:
+            return str(r2["title_id"])
+    elif src_low in ("tvmaze", "tvmaze_catalog", "src_tvmaze_catalog") and ext_num is not None:
+        r2 = await db.fetchone(
+            "SELECT title_id FROM title_external_ids WHERE tvmaze_id = ? LIMIT 1",
+            (ext_num,),
+        )
+        if r2 is not None:
+            return str(r2["title_id"])
+    elif src_low in ("kinopoisk", "kp", "kinopoisk_catalog", "src_kinopoisk_catalog") and ext_num is not None:
+        r2 = await db.fetchone(
+            "SELECT title_id FROM title_external_ids WHERE kp_id = ? LIMIT 1",
+            (ext_num,),
+        )
+        if r2 is not None:
+            return str(r2["title_id"])
     elif src_low == "imdb" or ext_raw.lower().startswith("tt"):
         r2 = await db.fetchone(
             "SELECT title_id FROM title_external_ids WHERE lower(imdb_id) = lower(?) LIMIT 1",
@@ -1253,7 +1311,7 @@ async def hydrate_title_by_ref(
                 if mat:
                     return mat
 
-    # 5. Hydrate directly from external provider (TMDB / Shikimori / AniLiberty) and persist to SQLite
+    # 5. Hydrate directly from external provider and persist to SQLite
     if not allow_network:
         return None
 
@@ -1279,6 +1337,24 @@ async def hydrate_title_by_ref(
         default_source_id = "src_shikimori_catalog"
         default_source_name = "Shikimori Catalog (Anime)"
         default_kinds = ["ANIME", "DONGHUA", "MOVIE"]
+        lookup_keys = [str(ext_num) if ext_num is not None else ext_raw]
+    elif src_low in ("anilist", "anilist_catalog", "src_anilist_catalog"):
+        target_provider_key = "anilist_catalog"
+        default_source_id = "src_anilist_catalog"
+        default_source_name = "AniList + Ani.zip"
+        default_kinds = ["ANIME", "DONGHUA", "MOVIE"]
+        lookup_keys = [str(ext_num) if ext_num is not None else ext_raw]
+    elif src_low in ("tvmaze", "tvmaze_catalog", "src_tvmaze_catalog"):
+        target_provider_key = "tvmaze_catalog"
+        default_source_id = "src_tvmaze_catalog"
+        default_source_name = "TVmaze (Сериалы)"
+        default_kinds = ["SERIES", "DORAMA"]
+        lookup_keys = [str(ext_num) if ext_num is not None else ext_raw]
+    elif src_low in ("kinopoisk", "kp", "kinopoisk_catalog", "src_kinopoisk_catalog"):
+        target_provider_key = "kinopoisk_catalog"
+        default_source_id = "src_kinopoisk_catalog"
+        default_source_name = "Kinopoisk Unofficial"
+        default_kinds = ["MOVIE", "SERIES", "ANIME", "DORAMA"]
         lookup_keys = [str(ext_num) if ext_num is not None else ext_raw]
     elif src_low in ("aniliberty", "online_extractors", "src_online_extractors"):
         target_provider_key = "online_extractors"
@@ -1475,7 +1551,16 @@ async def sync_source_catalog(
             target_kinds = list(dict.fromkeys(kinds))
         else:
             target_kinds = ["ANIME"] if (not kinds or "ANIME" in kinds) else []
-    elif pkey in ("stremio_addon", "tmdb_catalog", "shikimori_catalog"):
+    elif pkey in (
+        "stremio_addon",
+        "tmdb_catalog",
+        "shikimori_catalog",
+        "anilist_catalog",
+        "tvmaze_catalog",
+        "kinopoisk_catalog",
+        "playlist_provider",
+        "custom_http",
+    ):
         target_kinds = list(dict.fromkeys(kinds)) if kinds else [None]
     else:
         target_kinds = [None]

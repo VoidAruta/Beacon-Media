@@ -303,7 +303,11 @@ class CatalogHarvester:
         playable_sources = await self.db.fetchall(
             """
             SELECT * FROM sources
-            WHERE enabled = 1 AND provider_key IN ('online_extractors', 'stremio_addon', 'lampac_bridge')
+            WHERE enabled = 1
+              AND provider_key IN (
+                  'online_extractors', 'stremio_addon', 'lampac_bridge',
+                  'playlist_provider', 'torznab', 'jacred', 'torrent_rss'
+              )
             ORDER BY COALESCE(stream_priority, priority) ASC, priority ASC
             """
         )
@@ -312,8 +316,12 @@ class CatalogHarvester:
 
         found_playable = False
         probed_online = False
+        has_torrent_indexers = False
         for src in playable_sources:
             pkey = str(src["provider_key"])
+            if pkey in ("torznab", "jacred", "torrent_rss"):
+                has_torrent_indexers = True
+                continue
             provider = self.registry.get(pkey)
             if provider is None:
                 continue
@@ -347,9 +355,30 @@ class CatalogHarvester:
                 except Exception:
                     continue
             elif pkey in ("stremio_addon", "lampac_bridge") and ext_ids and ext_ids.imdb_id:
-                # Stremio / Lampac addons resolve by imdb_id if present
                 found_playable = True
                 break
+            elif pkey == "playlist_provider":
+                found_playable = True
+                break
+
+        # Smart Showcase check: also probe live torrent indexers (seeders >= 1) when online extractors didn't match
+        if not found_playable and has_torrent_indexers:
+            probed_online = True
+            try:
+                from app.services.torrserver import TorrentResolverService
+
+                found_playable = await asyncio.wait_for(
+                    TorrentResolverService.probe_title_has_live_torrent(
+                        self.db,
+                        self.registry,
+                        title_row=dict(row),
+                        min_seeders=1,
+                        timeout_sec=5.0,
+                    ),
+                    timeout=6.0,
+                )
+            except Exception:
+                pass
 
         new_status = "verified" if found_playable else ("unavailable" if probed_online else "unknown")
         if new_status != "unknown":

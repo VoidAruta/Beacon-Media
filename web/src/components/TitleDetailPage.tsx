@@ -4,12 +4,15 @@ import {
   ArrowLeft,
   Check,
   Download,
+  FileVideo,
   HardDrive,
   Link2,
   Loader2,
+  Magnet,
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   Trash2,
   X,
 } from 'lucide-react';
@@ -19,6 +22,9 @@ import type {
   TitleCard,
   TitleDetail,
   TitleStreamsInfo,
+  TorrentCandidate,
+  TorrentResolveResult,
+  TorrServerFile,
   WebListStatus,
 } from '../types';
 import { PosterImage } from './PosterImage';
@@ -40,6 +46,15 @@ interface TitleDetailPageProps {
     episodeId: string;
     studioName?: string;
     audioType?: 'DUB' | 'SUB' | 'ORIGINAL';
+  }) => void;
+  onPlayTorrent?: (opts: {
+    resolved: TorrentResolveResult;
+    titleId: string;
+    displayTitle: string;
+    displaySubtitle: string;
+    candidate: TorrentCandidate;
+    season?: number;
+    episode?: number;
   }) => void;
   onListChanged?: () => void;
 }
@@ -64,6 +79,7 @@ export function TitleDetailPage({
   onBack,
   onOpenRelated,
   onPlayEpisode,
+  onPlayTorrent,
   onListChanged,
 }: TitleDetailPageProps) {
   const [detail, setDetail] = useState<TitleDetail | null>(null);
@@ -84,6 +100,21 @@ export function TitleDetailPage({
   const [matchCandidates, setMatchCandidates] = useState<MatchCandidate[]>([]);
   const [matchSaving, setMatchSaving] = useState(false);
   const [matchBanner, setMatchBanner] = useState<string | null>(null);
+
+  // Page section tab ('overview' vs 'torrents') + Torrents list/resolve state
+  const [detailTab, setDetailTab] = useState<'overview' | 'torrents'>('overview');
+  const [torrentsLoading, setTorrentsLoading] = useState(false);
+  const [torrentsError, setTorrentsError] = useState<string | null>(null);
+  const [torrentsList, setTorrentsList] = useState<TorrentCandidate[]>([]);
+  const [torrentsServerReady, setTorrentsServerReady] = useState(true);
+  const [torrentSort, setTorrentSort] = useState<'seeders' | 'quality' | 'size'>('seeders');
+  const [torrentRawOnly, setTorrentRawOnly] = useState(false);
+  const [torrentQueryInput, setTorrentQueryInput] = useState('');
+  const [resolvingMagnetKey, setResolvingMagnetKey] = useState<string | null>(null);
+  const [packPickerState, setPackPickerState] = useState<{
+    candidate: TorrentCandidate;
+    resolved: TorrentResolveResult;
+  } | null>(null);
 
   const loadStreams = useCallback(
     async (tid: string) => {
@@ -122,6 +153,10 @@ export function TitleDetailPage({
     setLoadError(null);
     setMatcherOpen(false);
     setMatchBanner(null);
+    setDetailTab('overview');
+    setTorrentsList([]);
+    setTorrentsError(null);
+    setPackPickerState(null);
     window.scrollTo({ top: 0, behavior: 'auto' });
 
     // Independent request #2: fetch streams/voiceovers in parallel immediately when titleId is known
@@ -209,6 +244,80 @@ export function TitleDetailPage({
     }, 2000);
     return () => window.clearInterval(id);
   }, [hasActiveDownloads, reloadDetail, onListChanged]);
+
+  async function loadTorrents(overrideRawOnly?: boolean, overrideQuery?: string) {
+    if (!detail) return;
+    setTorrentsLoading(true);
+    setTorrentsError(null);
+    const useRaw = overrideRawOnly !== undefined ? overrideRawOnly : torrentRawOnly;
+    const useQ = (overrideQuery !== undefined ? overrideQuery : torrentQueryInput).trim() || undefined;
+    try {
+      const res = await api.getTitleTorrents(detail.title_id, {
+        season: detail.type === 'SERIES' ? activeSeason : undefined,
+        raw_only: useRaw,
+        q: useQ,
+      });
+      setTorrentsList(res.items || []);
+      setTorrentsServerReady(Boolean(res.torrserver_configured));
+    } catch (err) {
+      setTorrentsError(err instanceof Error ? err.message : 'Не удалось загрузить торренты');
+    } finally {
+      setTorrentsLoading(false);
+    }
+  }
+
+  async function handlePlayTorrentCandidate(
+    cand: TorrentCandidate,
+    selectedFile?: TorrServerFile,
+  ) {
+    if (!detail) return;
+    const key = cand.info_hash || cand.link || cand.title;
+    setResolvingMagnetKey(key);
+    setTorrentsError(null);
+    try {
+      const resolved = await api.resolveTorrentPlayback({
+        link: cand.link,
+        title_id: detail.title_id,
+        title: detail.title,
+        poster: detail.poster_url || undefined,
+        season: detail.type === 'SERIES' ? activeSeason : undefined,
+        episode: cand.episode ?? undefined,
+        file_idx: cand.file_idx ?? undefined,
+        selected_file_id: selectedFile?.id,
+      });
+      if (!selectedFile && resolved.files.length > 1 && !cand.file_idx) {
+        setPackPickerState({ candidate: cand, resolved });
+        return;
+      }
+      setPackPickerState(null);
+      onPlayTorrent?.({
+        resolved,
+        titleId: detail.title_id,
+        displayTitle: detail.title,
+        displaySubtitle: `${cand.quality}${cand.tracker ? ` · ${cand.tracker}` : ''}`,
+        candidate: cand,
+        season: detail.type === 'SERIES' ? activeSeason : undefined,
+        episode: selectedFile?.episode ?? cand.episode ?? undefined,
+      });
+    } catch (err) {
+      setTorrentsError(
+        err instanceof Error ? err.message : 'Ошибка запуска торрента через TorrServer',
+      );
+    } finally {
+      setResolvingMagnetKey(null);
+    }
+  }
+
+  const sortedTorrents = [...torrentsList].sort((a, b) => {
+    if (torrentSort === 'quality') {
+      const score = (c: TorrentCandidate) =>
+        (c.resolution_height || 0) + (c.is_raw_original ? 250 : 0);
+      if (score(b) !== score(a)) return score(b) - score(a);
+    } else if (torrentSort === 'size') {
+      if (b.size_bytes !== a.size_bytes) return b.size_bytes - a.size_bytes;
+    }
+    return b.seeders - a.seeders || b.resolution_height - a.resolution_height;
+  });
 
   async function handleOpenMatchPicker() {
     if (!detail) return;
@@ -678,8 +787,201 @@ export function TitleDetailPage({
           </div>
         </section>
 
+        {/* Detail Page Tabs: Обзор и серии vs Торренты */}
+        <div className="flex items-center gap-2 border-b border-white/[0.08] pb-3">
+          <button
+            type="button"
+            onClick={() => setDetailTab('overview')}
+            className={`h-9 px-4 rounded-xl text-xs font-medium cursor-pointer transition-colors ${
+              detailTab === 'overview'
+                ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                : 'bg-[#181C23] border border-white/[0.08] text-slate-300 hover:text-white'
+            }`}
+          >
+            Обзор и серии
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDetailTab('torrents');
+              if (torrentsList.length === 0 && detail && !torrentsLoading) {
+                void loadTorrents();
+              }
+            }}
+            className={`h-9 px-4 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+              detailTab === 'torrents'
+                ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                : 'bg-[#181C23] border border-white/[0.08] text-slate-300 hover:text-white'
+            }`}
+          >
+            <Magnet className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Торренты{torrentsList.length > 0 ? ` (${torrentsList.length})` : ''}</span>
+          </button>
+        </div>
+
+        {/* Torrents Tab */}
+        {detailTab === 'torrents' && (
+          <section className="space-y-4">
+            {!torrentsServerReady && (
+              <div className="px-4 py-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
+                TorrServer не настроен — укажите адрес TorrServer в <strong>Настройки → Торрент-движок</strong>, чтобы запускать торренты прямо в плеере.
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'seeders', label: 'По сидам' },
+                    { id: 'quality', label: 'По качеству (4K / 1080p / RAW)' },
+                    { id: 'size', label: 'По размеру' },
+                  ] as const
+                ).map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => setTorrentSort(s.id)}
+                    className={`h-8 px-3 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
+                      torrentSort === s.id
+                        ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                        : 'bg-[#181C23] border border-white/[0.08] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !torrentRawOnly;
+                    setTorrentRawOnly(next);
+                    void loadTorrents(next);
+                  }}
+                  className={`h-8 px-3 rounded-lg text-xs font-medium cursor-pointer border transition-colors ${
+                    torrentRawOnly
+                      ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                      : 'bg-[#181C23] border-white/[0.08] text-slate-300 hover:text-white'
+                  }`}
+                >
+                  RAW / Original
+                </button>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void loadTorrents();
+                }}
+                className="flex items-center gap-2"
+              >
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={torrentQueryInput}
+                    onChange={(e) => setTorrentQueryInput(e.target.value)}
+                    placeholder="Уточнить запрос..."
+                    className="h-8 pl-8 pr-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white placeholder:text-slate-500"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={torrentsLoading}
+                  className="h-8 px-3 rounded-lg bg-white/[0.08] hover:bg-white/14 text-xs text-white cursor-pointer"
+                >
+                  {torrentsLoading ? 'Поиск...' : 'Найти'}
+                </button>
+              </form>
+            </div>
+
+            {torrentsError && (
+              <div className="px-4 py-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200">
+                {torrentsError}
+              </div>
+            )}
+
+            {torrentsLoading ? (
+              <div className="py-12 flex items-center justify-center gap-2 text-sm text-slate-400">
+                <Loader2 className="w-4 h-4 animate-spin text-[#E8A838]" />
+                <span>Поиск раздач в Torznab, JacRed, Nyaa RSS и Stremio...</span>
+              </div>
+            ) : sortedTorrents.length === 0 ? (
+              <div className="py-10 px-5 rounded-2xl bg-[#181C23] border border-white/[0.08] text-center space-y-2">
+                <p className="text-sm text-slate-300">Торренты не найдены.</p>
+                <p className="text-xs text-slate-500">
+                  Подключите Torznab (Jackett/Prowlarr), JacRed или Nyaa RSS во вкладке «Источники и логи».
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {sortedTorrents.map((cand) => {
+                  const key = cand.info_hash || cand.link || cand.title;
+                  const isBusy = resolvingMagnetKey === key;
+                  return (
+                    <div
+                      key={`${cand.source_id}:${key}`}
+                      className="rounded-xl bg-[#181C23] border border-white/[0.08] hover:border-white/20 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-1.5">
+                        <div className="text-sm font-medium text-white break-words">
+                          {cand.title}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="px-2 py-0.5 rounded bg-[#E8A838]/20 text-[#F2B84B] font-semibold">
+                            {cand.quality}
+                          </span>
+                          {cand.is_raw_original && (
+                            <span className="px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 font-medium">
+                              RAW / Original
+                            </span>
+                          )}
+                          {cand.audio_tags
+                            .filter((t) => t !== 'RAW / Original')
+                            .map((tag) => (
+                              <span
+                                key={tag}
+                                className="px-2 py-0.5 rounded bg-white/[0.06] text-slate-300"
+                              >
+                                {tag}
+                              </span>
+                            ))}
+                          <span className="text-slate-400">
+                            {cand.tracker || cand.source_name}
+                          </span>
+                          <span className="font-mono tabular-nums text-emerald-400">
+                            ▲ {cand.seeders} сид.
+                          </span>
+                          <span className="font-mono tabular-nums text-slate-400">
+                            {cand.size_label}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handlePlayTorrentCandidate(cand)}
+                          className="h-9 px-3.5 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                        >
+                          {isBusy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                          )}
+                          <span>{isBusy ? 'Подключение...' : 'Смотреть'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
         {/* Synopsis & Cast (or Skeleton while metadata finishes loading) */}
-        {loading && !detail ? (
+        {detailTab === 'overview' && (loading && !detail ? (
           <section className="space-y-2.5 max-w-4xl animate-pulse">
             <div className="h-4 w-28 rounded bg-white/[0.08]" />
             <div className="h-4 w-full rounded bg-white/[0.06]" />
@@ -695,7 +997,7 @@ export function TitleDetailPage({
               <p className="text-xs text-slate-400 pt-1">В ролях: {detail.cast_text}</p>
             )}
           </section>
-        )}
+        ))}
 
         {cacheMessage && (
           <div className="px-4 py-2.5 rounded-xl bg-[#181C23] border border-[#E8A838]/35 text-xs text-slate-100">
@@ -704,7 +1006,7 @@ export function TitleDetailPage({
         )}
 
         {/* Seasons & Episodes Grid (or Skeleton while loading series) */}
-        {loading && !detail && previewCard.type === 'SERIES' ? (
+        {detailTab === 'overview' && (loading && !detail && previewCard.type === 'SERIES' ? (
           <section className="space-y-4 animate-pulse">
             <div className="h-6 w-44 rounded bg-white/[0.08]" />
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -874,7 +1176,7 @@ export function TitleDetailPage({
               })}
             </div>
           </section>
-        )}
+        ))}
 
         {/* Related Seasons / Sequels Shelf */}
         {detail?.related_titles && detail.related_titles.length > 0 && (
@@ -911,6 +1213,67 @@ export function TitleDetailPage({
           </section>
         )}
       </div>
+
+      {/* Pack File Picker Modal (for season packs with multiple video files) */}
+      {packPickerState && detail && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Выбор файла из торрент-раздачи"
+        >
+          <div className="w-full max-w-2xl bg-[#181C23] border border-white/12 rounded-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-white">Выбор файла в раздаче</h3>
+                <p className="text-xs text-slate-400 mt-0.5 truncate">
+                  {packPickerState.candidate.title}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPackPickerState(null)}
+                aria-label="Закрыть выбор файла"
+                className="w-8 h-8 rounded-lg bg-white/[0.06] hover:bg-white/12 flex items-center justify-center text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-2">
+              {packPickerState.resolved.files.map((f) => {
+                const isRecommended = packPickerState.resolved.selected_file_id === f.id;
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => void handlePlayTorrentCandidate(packPickerState.candidate, f)}
+                    className={`w-full p-3 rounded-xl border text-left flex items-center justify-between gap-3 cursor-pointer transition-colors ${
+                      isRecommended
+                        ? 'bg-[#E8A838]/12 border-[#E8A838]/60'
+                        : 'bg-[#0F1115] border-white/[0.08] hover:border-[#E8A838]/50'
+                    }`}
+                  >
+                    <div className="min-w-0 flex items-center gap-2.5">
+                      <FileVideo className="w-4 h-4 text-[#E8A838] shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-white truncate">{f.name}</div>
+                        <div className="text-[11px] text-slate-400 font-mono">
+                          {f.season != null && f.episode != null
+                            ? `С${f.season}·Э${f.episode} · `
+                            : ''}
+                          {f.size_label}
+                          {isRecommended ? ' · Автовыбор' : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <Play className="w-4 h-4 text-[#E8A838] shrink-0" />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Manual Release Candidate Picker Modal ("Не тот тайтл?") */}
       {matcherOpen && detail && (

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  Download,
   FolderSearch,
   HardDrive,
   History,
@@ -36,6 +37,10 @@ import type {
   ProfileHistoryData,
   ProxyMode,
   ProxyProfile,
+  SourceCategory,
+  SourceProviderKey,
+  SourceRole,
+  SourcesImportResult,
   SourceTestResult,
   SourceTestSearchResult,
   StremioValidateResult,
@@ -49,23 +54,36 @@ import type {
 import { MarkWatchedModal } from './MarkWatchedModal';
 import { PosterImage } from './PosterImage';
 
-type SourceProviderKey =
-  | 'online_extractors'
-  | 'stremio_addon'
-  | 'lampac_bridge'
-  | 'tmdb_catalog'
-  | 'shikimori_catalog';
+const ROLE_OPTIONS: Array<{ key: SourceRole; label: string }> = [
+  { key: 'metadata', label: 'Метаданные' },
+  { key: 'catalog', label: 'Каталог' },
+  { key: 'streams', label: 'Видеопотоки' },
+  { key: 'schedule', label: 'Расписание' },
+  { key: 'playlists', label: 'Плейлисты' },
+];
+
+const WIZARD_CATEGORIES: Array<{ key: SourceCategory; label: string; subtitle: string }> = [
+  { key: 'metadata', label: 'Метаданные и каталоги', subtitle: 'TMDB, Shikimori, AniList, TVmaze, Kinopoisk' },
+  { key: 'video', label: 'Онлайн-видео', subtitle: 'AniLiberty, HDRezka, Stremio, Lampac' },
+  { key: 'playlist', label: 'Плейлисты / Своё', subtitle: 'M3U8, Xtream Codes, HTTP JSON/RSS' },
+  { key: 'torrents', label: 'Торренты', subtitle: 'Torznab (Jackett/Prowlarr), JacRed, Nyaa RSS' },
+];
 
 interface SourcePreset {
   id: string;
+  category: SourceCategory;
   label: string;
   hint: string;
   provider_key: SourceProviderKey;
   name: string;
   base_url: string;
+  roles: SourceRole[];
   aniliberty_url?: string;
   rezka_url?: string;
   endpoint?: string;
+  playlist_mode?: 'm3u' | 'xtream';
+  http_format?: 'json' | 'rss';
+  nyaa_category?: string;
   catalog_priority: number;
   stream_priority: number;
 }
@@ -73,31 +91,73 @@ interface SourcePreset {
 const SOURCE_PRESETS: SourcePreset[] = [
   {
     id: 'tmdb',
+    category: 'metadata',
     label: 'TMDB',
     hint: 'Каталог фильмов, сериалов и дорам',
     provider_key: 'tmdb_catalog',
     name: 'TMDB Каталог',
     base_url: 'https://api.themoviedb.org/3',
+    roles: ['metadata', 'catalog'],
     catalog_priority: 10,
     stream_priority: 999,
   },
   {
     id: 'shikimori',
+    category: 'metadata',
     label: 'Shikimori',
     hint: 'Каталог аниме и календарь онгоингов',
     provider_key: 'shikimori_catalog',
     name: 'Shikimori Каталог',
     base_url: 'https://shikimori.io/api',
+    roles: ['metadata', 'catalog', 'schedule'],
     catalog_priority: 15,
     stream_priority: 999,
   },
   {
+    id: 'anilist',
+    category: 'metadata',
+    label: 'AniList + Ani.zip',
+    hint: 'GraphQL без ключа + кросс-ID (MAL/IMDb/TMDB/TVDB) и названия серий',
+    provider_key: 'anilist_catalog',
+    name: 'AniList + Ani.zip',
+    base_url: 'https://graphql.anilist.co',
+    roles: ['metadata', 'catalog', 'schedule'],
+    catalog_priority: 18,
+    stream_priority: 999,
+  },
+  {
+    id: 'tvmaze',
+    category: 'metadata',
+    label: 'TVmaze',
+    hint: 'Бесплатный REST-каталог сериалов, график серий и IMDb ID',
+    provider_key: 'tvmaze_catalog',
+    name: 'TVmaze (Сериалы)',
+    base_url: 'https://api.tvmaze.com',
+    roles: ['metadata', 'catalog', 'schedule'],
+    catalog_priority: 22,
+    stream_priority: 999,
+  },
+  {
+    id: 'kinopoisk',
+    category: 'metadata',
+    label: 'Kinopoisk API',
+    hint: 'Русскоязычные метаданные (X-API-KEY, лимит 500/сутки)',
+    provider_key: 'kinopoisk_catalog',
+    name: 'Kinopoisk Unofficial',
+    base_url: 'https://kinopoiskapiunofficial.tech/api/v2.2',
+    roles: ['metadata', 'catalog'],
+    catalog_priority: 12,
+    stream_priority: 999,
+  },
+  {
     id: 'aniliberty',
+    category: 'video',
     label: 'AniLiberty',
     hint: 'Прямые потоки аниме (API v1)',
     provider_key: 'online_extractors',
     name: 'AniLiberty (аниме)',
     base_url: 'https://aniliberty.top/api/v1',
+    roles: ['catalog', 'streams'],
     aniliberty_url: 'https://aniliberty.top/api/v1',
     rezka_url: '',
     catalog_priority: 20,
@@ -105,11 +165,13 @@ const SOURCE_PRESETS: SourcePreset[] = [
   },
   {
     id: 'hdrezka',
+    category: 'video',
     label: 'HDRezka Mirror',
     hint: 'Фильмы, сериалы и дорамы через зеркало',
     provider_key: 'online_extractors',
     name: 'HDRezka Зеркало',
     base_url: 'https://aniliberty.top/api/v1',
+    roles: ['catalog', 'streams'],
     aniliberty_url: 'https://aniliberty.top/api/v1',
     rezka_url: 'https://hdrezka.ag',
     catalog_priority: 25,
@@ -117,23 +179,103 @@ const SOURCE_PRESETS: SourcePreset[] = [
   },
   {
     id: 'stremio',
+    category: 'video',
     label: 'Stremio HTTP-аддон',
     hint: 'Подключение по manifest.json',
     provider_key: 'stremio_addon',
     name: '',
     base_url: '',
+    roles: ['catalog', 'streams'],
     catalog_priority: 30,
     stream_priority: 25,
   },
   {
     id: 'lampac',
+    category: 'video',
     label: 'Lampac Bridge',
     hint: 'Локальный сервер Lampac NextGen',
     provider_key: 'lampac_bridge',
     name: 'Домашний Lampac',
     base_url: 'http://192.168.100.10:9118',
+    roles: ['catalog', 'streams'],
     endpoint: '/lite/rezka',
     catalog_priority: 40,
+    stream_priority: 35,
+  },
+  {
+    id: 'playlist_m3u',
+    category: 'playlist',
+    label: 'M3U / M3U8 Плейлист',
+    hint: 'VOD-фильмы, сериалы (SxxExx) и каналы из M3U8',
+    provider_key: 'playlist_provider',
+    name: 'Мой M3U8 каталог',
+    base_url: '',
+    roles: ['playlists', 'catalog', 'streams'],
+    playlist_mode: 'm3u',
+    catalog_priority: 45,
+    stream_priority: 30,
+  },
+  {
+    id: 'playlist_xtream',
+    category: 'playlist',
+    label: 'Xtream Codes API',
+    hint: 'Подключение VOD и сериалов по хосту, логину и паролю',
+    provider_key: 'playlist_provider',
+    name: 'Xtream VOD',
+    base_url: '',
+    roles: ['playlists', 'catalog', 'streams'],
+    playlist_mode: 'xtream',
+    catalog_priority: 45,
+    stream_priority: 30,
+  },
+  {
+    id: 'custom_http',
+    category: 'playlist',
+    label: 'Свой HTTP JSON / RSS',
+    hint: 'No-Code драйвер: шаблоны URL ({query}, {imdb_id}, {year}) и пути полей',
+    provider_key: 'custom_http',
+    name: 'Свой API / RSS источник',
+    base_url: '',
+    roles: ['catalog', 'streams'],
+    http_format: 'json',
+    catalog_priority: 55,
+    stream_priority: 40,
+  },
+  {
+    id: 'torznab',
+    category: 'torrents',
+    label: 'Torznab (Jackett / Prowlarr)',
+    hint: 'XML API индексатора (поиск по IMDb, TMDB, сезону и серии, сидам и размеру)',
+    provider_key: 'torznab',
+    name: 'Jackett / Prowlarr (Torznab)',
+    base_url: 'http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/api',
+    roles: ['streams', 'catalog'],
+    catalog_priority: 70,
+    stream_priority: 30,
+  },
+  {
+    id: 'jacred',
+    category: 'torrents',
+    label: 'JacRed (JSON API)',
+    hint: 'Быстрый торрент-агрегатор с поиском по IMDb, Кинопоиск ID и русскими озвучками',
+    provider_key: 'jacred',
+    name: 'JacRed',
+    base_url: 'https://jacred.xyz',
+    roles: ['streams', 'catalog'],
+    catalog_priority: 65,
+    stream_priority: 25,
+  },
+  {
+    id: 'nyaa_rss',
+    category: 'torrents',
+    label: 'Nyaa RSS (в т.ч. Anime — Raw)',
+    hint: 'Торрент RSS для аниме (выберите 1_4 Anime — Raw для оригинала без субтитров)',
+    provider_key: 'torrent_rss',
+    name: 'Nyaa Anime Raw RSS',
+    base_url: 'https://nyaa.si',
+    roles: ['streams', 'catalog'],
+    nyaa_category: '1_4',
+    catalog_priority: 75,
     stream_priority: 35,
   },
 ];
@@ -211,10 +353,12 @@ export function CuratorView({
 
   // Sources & metadata sync UI state
   const [addingSource, setAddingSource] = useState(false);
-  const [activePresetId, setActivePresetId] = useState<string>('stremio');
-  const [newSrcType, setNewSrcType] = useState<SourceProviderKey>('stremio_addon');
+  const [wizardCategory, setWizardCategory] = useState<SourceCategory>('metadata');
+  const [activePresetId, setActivePresetId] = useState<string>('anilist');
+  const [newSrcType, setNewSrcType] = useState<SourceProviderKey>('anilist_catalog');
   const [newSrcName, setNewSrcName] = useState('');
   const [newSrcBaseUrl, setNewSrcBaseUrl] = useState('');
+  const [newSrcRoles, setNewSrcRoles] = useState<SourceRole[]>(['metadata', 'catalog']);
   const [newSrcCatalogPriority, setNewSrcCatalogPriority] = useState<number>(30);
   const [newSrcStreamPriority, setNewSrcStreamPriority] = useState<number>(25);
   const [newSrcAniLibertyUrl, setNewSrcAniLibertyUrl] = useState('https://aniliberty.top/api/v1');
@@ -223,7 +367,40 @@ export function CuratorView({
   const [newSrcRezkaFallbackUrls, setNewSrcRezkaFallbackUrls] = useState('');
   const [newSrcEndpoint, setNewSrcEndpoint] = useState('/lite/rezka');
   const [newSrcToken, setNewSrcToken] = useState('');
+  const [newSrcProxyMode, setNewSrcProxyMode] = useState<ProxyMode>('direct');
+  const [newSrcProxyProfileId, setNewSrcProxyProfileId] = useState<string>('');
+  const [newSrcProxyMedia, setNewSrcProxyMedia] = useState<boolean>(false);
+  // Playlist (M3U / Xtream) wizard fields
+  const [newPlMode, setNewPlMode] = useState<'m3u' | 'xtream'>('m3u');
+  const [newPlUrl, setNewPlUrl] = useState('');
+  const [newPlText, setNewPlText] = useState('');
+  const [newXtreamUrl, setNewXtreamUrl] = useState('');
+  const [newXtreamUser, setNewXtreamUser] = useState('');
+  const [newXtreamPass, setNewXtreamPass] = useState('');
+  // Generic HTTP JSON/RSS wizard fields
+  const [newHttpFormat, setNewHttpFormat] = useState<'json' | 'rss'>('json');
+  const [newHttpCatalogTpl, setNewHttpCatalogTpl] = useState('');
+  const [newHttpSearchTpl, setNewHttpSearchTpl] = useState('');
+  const [newHttpStreamTpl, setNewHttpStreamTpl] = useState('');
+  const [newHttpItemsPath, setNewHttpItemsPath] = useState('items');
+  const [newHttpHeadersJson, setNewHttpHeadersJson] = useState('');
+  const [newHttpTitleField, setNewHttpTitleField] = useState('title');
+  const [newHttpPosterField, setNewHttpPosterField] = useState('poster');
+  const [newHttpStreamField, setNewHttpStreamField] = useState('stream_url');
+  const [newHttpYearField, setNewHttpYearField] = useState('year');
+  const [newHttpImdbField, setNewHttpImdbField] = useState('imdb_id');
+  const [newHttpDefaultKind, setNewHttpDefaultKind] = useState('MOVIE');
+  const [newTorrentCats, setNewTorrentCats] = useState('');
+  const [newNyaaCategory, setNewNyaaCategory] = useState('1_4');
   const [submittingSrc, setSubmittingSrc] = useState(false);
+
+  // Sources Export / Import JSON UI state
+  const [exportingSources, setExportingSources] = useState(false);
+  const [importingOpen, setImportingOpen] = useState(false);
+  const [importJsonText, setImportJsonText] = useState('');
+  const [importMode, setImportMode] = useState<'merge' | 'skip_existing'>('merge');
+  const [importingBusy, setImportingBusy] = useState(false);
+  const [importResult, setImportResult] = useState<SourcesImportResult | null>(null);
 
   const [validatingManifest, setValidatingManifest] = useState(false);
   const [manifestValidation, setManifestValidation] = useState<StremioValidateResult | null>(null);
@@ -232,6 +409,8 @@ export function CuratorView({
   const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
   const [editSrcName, setEditSrcName] = useState('');
   const [editSrcBaseUrl, setEditSrcBaseUrl] = useState('');
+  const [editSrcRoles, setEditSrcRoles] = useState<SourceRole[]>([]);
+  const [editSrcToken, setEditSrcToken] = useState('');
   const [editSrcEndpoint, setEditSrcEndpoint] = useState('');
   const [editSrcAniUrl, setEditSrcAniUrl] = useState('');
   const [editSrcRezkaUrl, setEditSrcRezkaUrl] = useState('');
@@ -242,6 +421,10 @@ export function CuratorView({
   const [editSrcProxyMode, setEditSrcProxyMode] = useState<ProxyMode>('direct');
   const [editSrcProxyProfileId, setEditSrcProxyProfileId] = useState<string>('');
   const [editSrcProxyMedia, setEditSrcProxyMedia] = useState<boolean>(false);
+  const [editHttpSearchTpl, setEditHttpSearchTpl] = useState('');
+  const [editHttpCatalogTpl, setEditHttpCatalogTpl] = useState('');
+  const [editHttpItemsPath, setEditHttpItemsPath] = useState('');
+  const [editPlUrl, setEditPlUrl] = useState('');
   const [proxyProfiles, setProxyProfiles] = useState<ProxyProfile[]>([]);
 
   const [testingSourceId, setTestingSourceId] = useState<string | null>(null);
@@ -604,10 +787,12 @@ export function CuratorView({
   }
 
   function applySourcePreset(preset: SourcePreset) {
+    setWizardCategory(preset.category);
     setActivePresetId(preset.id);
     setNewSrcType(preset.provider_key);
     setNewSrcName(preset.name);
     setNewSrcBaseUrl(preset.base_url);
+    setNewSrcRoles(preset.roles);
     setNewSrcCatalogPriority(preset.catalog_priority);
     setNewSrcStreamPriority(preset.stream_priority);
     setNewSrcAniLibertyUrl(preset.aniliberty_url ?? 'https://aniliberty.top/api/v1');
@@ -616,7 +801,94 @@ export function CuratorView({
     setNewSrcRezkaFallbackUrls('');
     setNewSrcEndpoint(preset.endpoint ?? '/lite/rezka');
     setNewSrcToken('');
+    setNewSrcProxyMode('direct');
+    setNewSrcProxyProfileId('');
+    setNewSrcProxyMedia(false);
+    if (preset.playlist_mode) setNewPlMode(preset.playlist_mode);
+    setNewPlUrl('');
+    setNewPlText('');
+    setNewXtreamUrl('');
+    setNewXtreamUser('');
+    setNewXtreamPass('');
+    if (preset.http_format) setNewHttpFormat(preset.http_format);
+    if (preset.nyaa_category) setNewNyaaCategory(preset.nyaa_category);
+    setNewTorrentCats('');
+    setNewHttpCatalogTpl('');
+    setNewHttpSearchTpl('');
+    setNewHttpStreamTpl('');
+    setNewHttpItemsPath('items');
+    setNewHttpHeadersJson('');
     setManifestValidation(null);
+  }
+
+  function toggleRole(list: SourceRole[], role: SourceRole): SourceRole[] {
+    if (list.includes(role)) {
+      return list.length > 1 ? list.filter((r) => r !== role) : list;
+    }
+    return [...list, role];
+  }
+
+  async function handleExportSourcesJson() {
+    setExportingSources(true);
+    try {
+      const bundle = await api.exportSourcesConfig(true);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `beacon-sources-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      notify(`Экспортировано источников: ${bundle.sources.length} (секреты скрыты)`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка экспорта конфигурации');
+    } finally {
+      setExportingSources(false);
+    }
+  }
+
+  async function handleImportSourcesJson(e: FormEvent) {
+    e.preventDefault();
+    const raw = importJsonText.trim();
+    if (!raw) {
+      notify('Вставьте JSON или выберите файл конфигурации');
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      notify('Некорректный JSON-формат');
+      return;
+    }
+    const sourcesList = Array.isArray(parsed)
+      ? parsed
+      : typeof parsed === 'object' && parsed !== null && Array.isArray((parsed as { sources?: unknown }).sources)
+      ? (parsed as { sources: Array<Record<string, unknown>> }).sources
+      : null;
+    if (!sourcesList || sourcesList.length === 0) {
+      notify('В JSON не найден массив sources');
+      return;
+    }
+    setImportingBusy(true);
+    setImportResult(null);
+    try {
+      const res = await api.importSourcesConfig({
+        sources: sourcesList as Array<Record<string, unknown>>,
+        mode: importMode,
+      });
+      setImportResult(res);
+      notify(
+        `Импорт завершён: создано ${res.created}, обновлено ${res.updated}, пропущено ${res.skipped}`,
+      );
+      void loadTabData();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка импорта конфигурации');
+    } finally {
+      setImportingBusy(false);
+    }
   }
 
   async function handleValidateStremio(url: string, target: 'new' | 'edit') {
@@ -665,6 +937,10 @@ export function CuratorView({
       const fallbackUrls = parseMirrorList(newSrcFallbackUrls);
       const rezkaFallbackUrls = parseMirrorList(newSrcRezkaFallbackUrls);
 
+      if (fallbackUrls.length > 0) {
+        config.fallback_urls = fallbackUrls;
+      }
+
       if (newSrcType === 'online_extractors') {
         const aniUrl = newSrcAniLibertyUrl.trim() || 'https://aniliberty.top/api/v1';
         config.aniliberty_url = aniUrl;
@@ -680,8 +956,57 @@ export function CuratorView({
         if (newSrcToken.trim()) config.token = newSrcToken.trim();
       } else if (newSrcType === 'stremio_addon' && newSrcBaseUrl.trim()) {
         config.manifest_url = newSrcBaseUrl.trim();
-      } else if (newSrcType === 'tmdb_catalog' && newSrcToken.trim()) {
+      } else if ((newSrcType === 'tmdb_catalog' || newSrcType === 'kinopoisk_catalog') && newSrcToken.trim()) {
         config.api_key = newSrcToken.trim();
+      } else if (newSrcType === 'torznab') {
+        if (newSrcToken.trim()) config.api_key = newSrcToken.trim();
+        if (newTorrentCats.trim()) config.categories = newTorrentCats.trim();
+      } else if (newSrcType === 'jacred') {
+        if (newSrcToken.trim()) config.api_key = newSrcToken.trim();
+      } else if (newSrcType === 'torrent_rss') {
+        config.nyaa_category = newNyaaCategory || '1_0';
+      } else if (newSrcType === 'playlist_provider') {
+        config.mode = newPlMode;
+        if (newPlMode === 'xtream') {
+          config.xtream_url = newXtreamUrl.trim();
+          config.xtream_username = newXtreamUser.trim();
+          config.xtream_password = newXtreamPass.trim();
+          baseUrlToSave = newXtreamUrl.trim() || null;
+        } else {
+          if (newPlUrl.trim()) {
+            config.playlist_url = newPlUrl.trim();
+            baseUrlToSave = newPlUrl.trim();
+          }
+          if (newPlText.trim()) {
+            config.m3u_text = newPlText;
+          }
+        }
+      } else if (newSrcType === 'custom_http') {
+        config.format = newHttpFormat;
+        if (newHttpCatalogTpl.trim()) config.catalog_url_template = newHttpCatalogTpl.trim();
+        if (newHttpSearchTpl.trim()) config.search_url_template = newHttpSearchTpl.trim();
+        if (newHttpStreamTpl.trim()) config.stream_url_template = newHttpStreamTpl.trim();
+        if (newHttpItemsPath.trim()) config.items_path = newHttpItemsPath.trim();
+        config.default_kind = newHttpDefaultKind;
+        config.field_map = {
+          title: newHttpTitleField.trim() || 'title',
+          poster: newHttpPosterField.trim() || 'poster',
+          stream_url: newHttpStreamField.trim() || 'stream_url',
+          year: newHttpYearField.trim() || 'year',
+          imdb_id: newHttpImdbField.trim() || 'imdb_id',
+        };
+        if (newHttpHeadersJson.trim()) {
+          try {
+            const parsedHeaders = JSON.parse(newHttpHeadersJson);
+            if (parsedHeaders && typeof parsedHeaders === 'object' && !Array.isArray(parsedHeaders)) {
+              config.headers = parsedHeaders;
+            }
+          } catch {
+            notify('Поле «Заголовки HTTP» должно быть валидным JSON-объектом');
+            setSubmittingSrc(false);
+            return;
+          }
+        }
       }
 
       const catPrio = Math.max(1, Math.min(999, Number(newSrcCatalogPriority) || 30));
@@ -692,12 +1017,16 @@ export function CuratorView({
         name: newSrcName.trim(),
         base_url: baseUrlToSave,
         rezka_url: newSrcType === 'online_extractors' ? newSrcRezkaUrl.trim() || null : undefined,
-        fallback_urls: newSrcType === 'online_extractors' ? fallbackUrls : undefined,
+        fallback_urls: fallbackUrls.length > 0 ? fallbackUrls : undefined,
         rezka_fallback_urls: newSrcType === 'online_extractors' ? rezkaFallbackUrls : undefined,
         priority: Math.min(catPrio, strPrio),
         catalog_priority: catPrio,
         stream_priority: strPrio,
+        roles: newSrcRoles,
         enabled: true,
+        proxy_mode: newSrcProxyMode,
+        proxy_profile_id: newSrcProxyProfileId || null,
+        proxy_media: newSrcProxyMedia,
         config,
       });
       setAddingSource(false);
@@ -726,6 +1055,8 @@ export function CuratorView({
       const fallbackUrls = parseMirrorList(editSrcFallbackUrls);
       const rezkaFallbackUrls = parseMirrorList(editSrcRezkaFallbackUrls);
 
+      nextCfg.fallback_urls = fallbackUrls;
+
       if (src.provider_key === 'lampac_bridge' && editSrcEndpoint.trim()) {
         nextCfg.endpoint = editSrcEndpoint.trim();
       }
@@ -741,6 +1072,28 @@ export function CuratorView({
       if (src.provider_key === 'stremio_addon' && editSrcBaseUrl.trim()) {
         nextCfg.manifest_url = editSrcBaseUrl.trim();
       }
+      if (
+        (src.provider_key === 'tmdb_catalog' ||
+          src.provider_key === 'kinopoisk_catalog' ||
+          src.provider_key === 'torznab' ||
+          src.provider_key === 'jacred') &&
+        editSrcToken.trim()
+      ) {
+        nextCfg.api_key = editSrcToken.trim();
+      }
+      if (src.provider_key === 'playlist_provider' && editPlUrl.trim()) {
+        if (String(nextCfg.mode || '') === 'xtream') {
+          nextCfg.xtream_url = editPlUrl.trim();
+        } else {
+          nextCfg.playlist_url = editPlUrl.trim();
+        }
+        nextBaseUrl = editPlUrl.trim();
+      }
+      if (src.provider_key === 'custom_http') {
+        nextCfg.catalog_url_template = editHttpCatalogTpl.trim();
+        nextCfg.search_url_template = editHttpSearchTpl.trim();
+        if (editHttpItemsPath.trim()) nextCfg.items_path = editHttpItemsPath.trim();
+      }
 
       const catPrio = Math.max(1, Math.min(999, Number(editSrcCatalogPriority) || src.catalog_priority || src.priority));
       const strPrio = Math.max(1, Math.min(999, Number(editSrcStreamPriority) || src.stream_priority || src.priority));
@@ -750,8 +1103,9 @@ export function CuratorView({
         base_url: nextBaseUrl,
         catalog_priority: catPrio,
         stream_priority: strPrio,
+        roles: editSrcRoles.length > 0 ? editSrcRoles : undefined,
         rezka_url: src.provider_key === 'online_extractors' ? editSrcRezkaUrl.trim() : undefined,
-        fallback_urls: src.provider_key === 'online_extractors' ? fallbackUrls : undefined,
+        fallback_urls: fallbackUrls,
         rezka_fallback_urls: src.provider_key === 'online_extractors' ? rezkaFallbackUrls : undefined,
         proxy_mode: editSrcProxyMode,
         proxy_profile_id: editSrcProxyProfileId,
@@ -2052,37 +2406,180 @@ export function CuratorView({
               <div>
                 <h3 className="text-sm font-semibold text-white">Источники контента и потоков</h3>
                 <p className="text-[11px] text-slate-400">
-                  Раздельный приоритет для каталога и видеопотоков, резервные зеркала и быстрый тест-поиск
+                  Мастер подключения без правки кода, роли, зеркала, прокси и экспорт/импорт конфигурации
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setAddingSource((prev) => {
-                    const next = !prev;
-                    if (next) applySourcePreset(SOURCE_PRESETS[4]);
-                    return next;
-                  });
-                }}
-                className="h-9 px-3 rounded-xl bg-white/[0.06] hover:bg-white/10 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Добавить источник</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={exportingSources}
+                  onClick={() => void handleExportSourcesJson()}
+                  className="h-9 px-3 rounded-xl bg-white/[0.06] hover:bg-white/10 disabled:opacity-50 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#E8A838]" aria-hidden="true" />
+                  <span>{exportingSources ? 'Экспорт...' : 'Экспорт JSON'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportingOpen((prev) => !prev);
+                    setImportResult(null);
+                  }}
+                  className={`h-9 px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                    importingOpen
+                      ? 'bg-[#E8A838]/20 text-[#F2B84B]'
+                      : 'bg-white/[0.06] hover:bg-white/10 text-slate-200'
+                  }`}
+                >
+                  <Upload className="w-3.5 h-3.5 text-[#E8A838]" aria-hidden="true" />
+                  <span>Импорт JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddingSource((prev) => {
+                      const next = !prev;
+                      if (next) {
+                        const first = SOURCE_PRESETS.find((p) => p.category === 'metadata') || SOURCE_PRESETS[0];
+                        applySourcePreset(first);
+                      }
+                      return next;
+                    });
+                  }}
+                  className="h-9 px-3 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Добавить источник</span>
+                </button>
+              </div>
             </div>
 
+            {/* JSON Import Panel */}
+            {importingOpen && (
+              <form
+                onSubmit={handleImportSourcesJson}
+                className="p-4 bg-[#0F1115]/80 border-b border-white/[0.08] space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-white">
+                      Импорт конфигурации источников (JSON)
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Загрузите файл экспорта или вставьте JSON. Замаскированные секреты существующих источников сохраняются.
+                    </div>
+                  </div>
+                  <label className="h-8 px-3 rounded-lg bg-white/[0.08] hover:bg-white/15 text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Выбрать файл .json</span>
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        const text = await file.text();
+                        setImportJsonText(text);
+                      }}
+                    />
+                  </label>
+                </div>
+
+                <textarea
+                  rows={5}
+                  value={importJsonText}
+                  onChange={(e) => setImportJsonText(e.target.value)}
+                  placeholder='{"schema_version": 2, "sources": [...]}'
+                  className="w-full p-3 rounded-xl bg-[#181C23] border border-white/10 text-xs font-mono text-white placeholder:text-slate-500"
+                />
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <select
+                    value={importMode}
+                    onChange={(e) => setImportMode(e.target.value as 'merge' | 'skip_existing')}
+                    className="h-9 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                  >
+                    <option value="merge">Обновлять существующие и добавлять новые</option>
+                    <option value="skip_existing">Только добавлять новые (пропускать существующие)</option>
+                  </select>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={importingBusy || !importJsonText.trim()}
+                      className="h-9 px-4 rounded-lg bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold cursor-pointer"
+                    >
+                      {importingBusy ? 'Импорт...' : 'Импортировать'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setImportingOpen(false)}
+                      className="h-9 px-3 rounded-lg bg-white/[0.06] text-xs text-slate-300 cursor-pointer"
+                    >
+                      Закрыть
+                    </button>
+                  </div>
+                </div>
+
+                {importResult && (
+                  <div className="p-3 rounded-xl bg-[#181C23] border border-white/10 text-xs space-y-1">
+                    <div className="text-emerald-300 tabular-nums">
+                      Создано: {importResult.created} · Обновлено: {importResult.updated} · Пропущено:{' '}
+                      {importResult.skipped}
+                    </div>
+                    {importResult.errors.length > 0 && (
+                      <div className="text-amber-300 space-y-0.5">
+                        {importResult.errors.map((err, i) => (
+                          <div key={i}>• {err}</div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </form>
+            )}
+
+            {/* Tabbed No-Code Add Source Wizard */}
             {addingSource && (
               <form
                 onSubmit={handleCreateSource}
                 className="p-4 bg-[#0F1115]/70 border-b border-white/[0.08] space-y-4"
               >
-                {/* 1-Click Presets */}
+                {/* 3 Role Category Tabs */}
+                <div className="flex flex-wrap gap-1.5 p-1 rounded-xl bg-[#181C23] border border-white/[0.08]">
+                  {WIZARD_CATEGORIES.map((cat) => {
+                    const isActive = wizardCategory === cat.key;
+                    return (
+                      <button
+                        key={cat.key}
+                        type="button"
+                        onClick={() => {
+                          setWizardCategory(cat.key);
+                          const firstInCat = SOURCE_PRESETS.find((p) => p.category === cat.key);
+                          if (firstInCat) applySourcePreset(firstInCat);
+                        }}
+                        className={`flex-1 min-w-[160px] px-3 py-2 rounded-lg text-left transition cursor-pointer ${
+                          isActive
+                            ? 'bg-[#E8A838] text-[#0F1115]'
+                            : 'text-slate-300 hover:bg-white/[0.05] hover:text-white'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{cat.label}</div>
+                        <div className={`text-[10px] ${isActive ? 'text-[#0F1115]/80' : 'text-slate-500'}`}>
+                          {cat.subtitle}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Presets inside Selected Category */}
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-medium text-slate-400">
-                    Быстрый пресет источника (1 клик)
+                    Выберите драйвер / шаблон
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {SOURCE_PRESETS.map((preset) => {
+                    {SOURCE_PRESETS.filter((p) => p.category === wizardCategory).map((preset) => {
                       const isActive = activePresetId === preset.id;
                       return (
                         <button
@@ -2101,12 +2598,17 @@ export function CuratorView({
                       );
                     })}
                   </div>
+                  {SOURCE_PRESETS.find((p) => p.id === activePresetId)?.hint && (
+                    <div className="text-[11px] text-slate-400">
+                      {SOURCE_PRESETS.find((p) => p.id === activePresetId)?.hint}
+                    </div>
+                  )}
                 </div>
 
                 {/* Common Row: Provider Type, Name, Separate Priorities */}
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Тип провайдера</label>
+                    <label className="block text-[11px] text-slate-400 mb-1">Драйвер</label>
                     <select
                       value={newSrcType}
                       onChange={(e) => {
@@ -2115,11 +2617,19 @@ export function CuratorView({
                       }}
                       className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
                     >
-                      <option value="stremio_addon">Stremio HTTP-аддон (manifest.json)</option>
+                      <option value="tmdb_catalog">TMDB Каталог</option>
+                      <option value="shikimori_catalog">Shikimori Каталог</option>
+                      <option value="anilist_catalog">AniList + Ani.zip (GraphQL)</option>
+                      <option value="tvmaze_catalog">TVmaze (Сериалы и график)</option>
+                      <option value="kinopoisk_catalog">Kinopoisk Unofficial API</option>
                       <option value="online_extractors">Онлайн-экстракторы (AniLiberty / HDRezka)</option>
+                      <option value="stremio_addon">Stremio HTTP-аддон (manifest.json)</option>
                       <option value="lampac_bridge">Lampac NextGen Bridge</option>
-                      <option value="tmdb_catalog">TMDB Каталог (метаданные)</option>
-                      <option value="shikimori_catalog">Shikimori Каталог (аниме)</option>
+                      <option value="playlist_provider">M3U8 / Xtream Codes Плейлист</option>
+                      <option value="custom_http">Свой HTTP JSON / RSS (No-Code)</option>
+                      <option value="torznab">Torznab (Jackett / Prowlarr)</option>
+                      <option value="jacred">JacRed (Торрент-агрегатор)</option>
+                      <option value="torrent_rss">Torrent RSS / Nyaa RSS</option>
                     </select>
                   </div>
                   <div>
@@ -2131,13 +2641,7 @@ export function CuratorView({
                       placeholder={
                         newSrcType === 'stremio_addon'
                           ? 'Автозаполнится из manifest.json'
-                          : newSrcType === 'lampac_bridge'
-                          ? 'Домашний Lampac'
-                          : newSrcType === 'tmdb_catalog'
-                          ? 'TMDB Каталог'
-                          : newSrcType === 'shikimori_catalog'
-                          ? 'Shikimori Каталог'
-                          : 'HDRezka / AniLiberty'
+                          : 'Название источника'
                       }
                       className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
                     />
@@ -2170,7 +2674,7 @@ export function CuratorView({
                   </div>
                 </div>
 
-                {/* Provider-Specific Clean Inputs (Zero Raw JSON) */}
+                {/* Provider-Specific Clean Forms */}
                 {newSrcType === 'online_extractors' && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
@@ -2316,7 +2820,7 @@ export function CuratorView({
                     <div>
                       <label className="block text-[11px] text-slate-400 mb-1">Token (опц.)</label>
                       <input
-                        type="text"
+                        type="password"
                         value={newSrcToken}
                         onChange={(e) => setNewSrcToken(e.target.value)}
                         className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
@@ -2325,7 +2829,11 @@ export function CuratorView({
                   </div>
                 )}
 
-                {(newSrcType === 'tmdb_catalog' || newSrcType === 'shikimori_catalog') && (
+                {(newSrcType === 'tmdb_catalog' ||
+                  newSrcType === 'shikimori_catalog' ||
+                  newSrcType === 'anilist_catalog' ||
+                  newSrcType === 'tvmaze_catalog' ||
+                  newSrcType === 'kinopoisk_catalog') && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[11px] text-slate-400 mb-1">
@@ -2338,27 +2846,469 @@ export function CuratorView({
                         placeholder={
                           newSrcType === 'tmdb_catalog'
                             ? 'https://api.themoviedb.org/3'
-                            : 'https://shikimori.io/api'
+                            : newSrcType === 'shikimori_catalog'
+                            ? 'https://shikimori.io/api'
+                            : newSrcType === 'anilist_catalog'
+                            ? 'https://graphql.anilist.co'
+                            : newSrcType === 'tvmaze_catalog'
+                            ? 'https://api.tvmaze.com'
+                            : 'https://kinopoiskapiunofficial.tech/api/v2.2'
                         }
                         className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
                       />
                     </div>
-                    {newSrcType === 'tmdb_catalog' && (
+                    {(newSrcType === 'tmdb_catalog' || newSrcType === 'kinopoisk_catalog') && (
                       <div>
                         <label className="block text-[11px] text-slate-400 mb-1">
-                          TMDB API Key (опц., если не задан в .env)
+                          {newSrcType === 'kinopoisk_catalog'
+                            ? 'X-API-KEY (Kinopoisk Unofficial, лимит 500/сутки)'
+                            : 'TMDB API Key (опц., если не задан в .env)'}
                         </label>
                         <input
                           type="password"
                           value={newSrcToken}
                           onChange={(e) => setNewSrcToken(e.target.value)}
-                          placeholder="Используется системный TMDB_API_KEY"
+                          placeholder={
+                            newSrcType === 'kinopoisk_catalog'
+                              ? 'Вставьте ключ с kinopoiskapiunofficial.tech'
+                              : 'Используется системный TMDB_API_KEY'
+                          }
                           className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
                         />
                       </div>
                     )}
+                    {newSrcType === 'anilist_catalog' && (
+                      <div className="flex items-end pb-2 text-[11px] text-emerald-300">
+                        Работает без API-ключа · автоматический кросс-маппинг через api.ani.zip (MAL/IMDb/TMDB/TVDB)
+                      </div>
+                    )}
+                    {newSrcType === 'tvmaze_catalog' && (
+                      <div className="flex items-end pb-2 text-[11px] text-emerald-300">
+                        Бесплатный REST API без ключа · серии, даты выхода и IMDb ID
+                      </div>
+                    )}
                   </div>
                 )}
+
+                {newSrcType === 'playlist_provider' && (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setNewPlMode('m3u')}
+                        className={`h-8 px-3 rounded-lg text-xs font-medium cursor-pointer border ${
+                          newPlMode === 'm3u'
+                            ? 'bg-[#E8A838]/20 border-[#E8A838]/60 text-[#F2B84B]'
+                            : 'bg-[#181C23] border-white/10 text-slate-300'
+                        }`}
+                      >
+                        M3U / M3U8 URL или текст
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNewPlMode('xtream')}
+                        className={`h-8 px-3 rounded-lg text-xs font-medium cursor-pointer border ${
+                          newPlMode === 'xtream'
+                            ? 'bg-[#E8A838]/20 border-[#E8A838]/60 text-[#F2B84B]'
+                            : 'bg-[#181C23] border-white/10 text-slate-300'
+                        }`}
+                      >
+                        Xtream Codes API
+                      </button>
+                    </div>
+
+                    {newPlMode === 'm3u' ? (
+                      <div className="space-y-2.5">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            Ссылка на плейлист M3U / M3U8
+                          </label>
+                          <input
+                            type="url"
+                            value={newPlUrl}
+                            onChange={(e) => setNewPlUrl(e.target.value)}
+                            placeholder="https://example.com/vod-playlist.m3u8"
+                            className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            Или вставьте содержимое #EXTM3U напрямую (опц.)
+                          </label>
+                          <textarea
+                            rows={3}
+                            value={newPlText}
+                            onChange={(e) => setNewPlText(e.target.value)}
+                            placeholder={'#EXTM3U\n#EXTINF:-1 group-title="Movies",Inception (2010)\nhttps://cdn.example.com/inception.m3u8'}
+                            className="w-full p-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white placeholder:text-slate-500"
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            URL сервера Xtream
+                          </label>
+                          <input
+                            type="url"
+                            value={newXtreamUrl}
+                            onChange={(e) => setNewXtreamUrl(e.target.value)}
+                            placeholder="http://xtream.example.com:8080"
+                            className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Логин</label>
+                          <input
+                            type="text"
+                            value={newXtreamUser}
+                            onChange={(e) => setNewXtreamUser(e.target.value)}
+                            className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Пароль</label>
+                          <input
+                            type="password"
+                            value={newXtreamPass}
+                            onChange={(e) => setNewXtreamPass(e.target.value)}
+                            className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {newSrcType === 'custom_http' && (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">Формат ответа</label>
+                        <select
+                          value={newHttpFormat}
+                          onChange={(e) => setNewHttpFormat(e.target.value as 'json' | 'rss')}
+                          className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                        >
+                          <option value="json">JSON API (JSONPath)</option>
+                          <option value="rss">RSS / Atom XML</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          Путь к списку ({newHttpFormat === 'json' ? 'напр. data.items' : 'напр. channel/item'})
+                        </label>
+                        <input
+                          type="text"
+                          value={newHttpItemsPath}
+                          onChange={(e) => setNewHttpItemsPath(e.target.value)}
+                          placeholder={newHttpFormat === 'json' ? 'data.items' : 'item'}
+                          className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">Тип контента по умолчанию</label>
+                        <select
+                          value={newHttpDefaultKind}
+                          onChange={(e) => setNewHttpDefaultKind(e.target.value)}
+                          className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                        >
+                          <option value="MOVIE">Фильмы</option>
+                          <option value="SERIES">Сериалы</option>
+                          <option value="ANIME">Аниме</option>
+                          <option value="DORAMA">Дорамы</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          URL-шаблон каталога (поддерживает {'{page}'})
+                        </label>
+                        <input
+                          type="text"
+                          value={newHttpCatalogTpl}
+                          onChange={(e) => setNewHttpCatalogTpl(e.target.value)}
+                          placeholder="https://api.example.com/catalog?page={page}"
+                          className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          URL-шаблон поиска ({'{query}'}, {'{imdb_id}'}, {'{year}'})
+                        </label>
+                        <input
+                          type="text"
+                          value={newHttpSearchTpl}
+                          onChange={(e) => setNewHttpSearchTpl(e.target.value)}
+                          placeholder="https://api.example.com/search?q={query}&imdb={imdb_id}"
+                          className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          URL-шаблон потока (опц.: {'{imdb_id}'}, {'{season}'}, {'{episode}'})
+                        </label>
+                        <input
+                          type="text"
+                          value={newHttpStreamTpl}
+                          onChange={(e) => setNewHttpStreamTpl(e.target.value)}
+                          placeholder="https://api.example.com/stream?imdb={imdb_id}&s={season}&e={episode}"
+                          className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          HTTP-заголовки JSON (опц.)
+                        </label>
+                        <input
+                          type="text"
+                          value={newHttpHeadersJson}
+                          onChange={(e) => setNewHttpHeadersJson(e.target.value)}
+                          placeholder='{"X-API-KEY": "..."}'
+                          className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-1">Поле title</label>
+                        <input
+                          type="text"
+                          value={newHttpTitleField}
+                          onChange={(e) => setNewHttpTitleField(e.target.value)}
+                          className="w-full h-8 px-2 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-1">Поле poster</label>
+                        <input
+                          type="text"
+                          value={newHttpPosterField}
+                          onChange={(e) => setNewHttpPosterField(e.target.value)}
+                          className="w-full h-8 px-2 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-1">Поле stream_url</label>
+                        <input
+                          type="text"
+                          value={newHttpStreamField}
+                          onChange={(e) => setNewHttpStreamField(e.target.value)}
+                          className="w-full h-8 px-2 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-1">Поле year</label>
+                        <input
+                          type="text"
+                          value={newHttpYearField}
+                          onChange={(e) => setNewHttpYearField(e.target.value)}
+                          className="w-full h-8 px-2 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-1">Поле imdb_id</label>
+                        <input
+                          type="text"
+                          value={newHttpImdbField}
+                          onChange={(e) => setNewHttpImdbField(e.target.value)}
+                          className="w-full h-8 px-2 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {newSrcType === 'torznab' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        URL Torznab API (Jackett / Prowlarr)
+                      </label>
+                      <input
+                        type="url"
+                        value={newSrcBaseUrl}
+                        onChange={(e) => setNewSrcBaseUrl(e.target.value)}
+                        placeholder="http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/api"
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">API-ключ Torznab</label>
+                      <input
+                        type="password"
+                        value={newSrcToken}
+                        onChange={(e) => setNewSrcToken(e.target.value)}
+                        placeholder="Ключ Jackett / Prowlarr"
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Категории Torznab (опц., напр. 2000,5000,5070)
+                      </label>
+                      <input
+                        type="text"
+                        value={newTorrentCats}
+                        onChange={(e) => setNewTorrentCats(e.target.value)}
+                        placeholder="2000,5000,5070"
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white font-mono"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {newSrcType === 'jacred' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">URL JacRed / зеркала</label>
+                      <input
+                        type="url"
+                        value={newSrcBaseUrl}
+                        onChange={(e) => setNewSrcBaseUrl(e.target.value)}
+                        placeholder="https://jacred.xyz"
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">API Key (опционально)</label>
+                      <input
+                        type="password"
+                        value={newSrcToken}
+                        onChange={(e) => setNewSrcToken(e.target.value)}
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {newSrcType === 'torrent_rss' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        URL Nyaa / зеркала или RSS-ленты
+                      </label>
+                      <input
+                        type="text"
+                        value={newSrcBaseUrl}
+                        onChange={(e) => setNewSrcBaseUrl(e.target.value)}
+                        placeholder="https://nyaa.si или https://feed.example.com/rss?q={query}"
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Категория Nyaa</label>
+                      <select
+                        value={newNyaaCategory}
+                        onChange={(e) => setNewNyaaCategory(e.target.value)}
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      >
+                        <option value="1_4">Anime — Raw (японский оригинал без субтитров)</option>
+                        <option value="1_0">Anime — Все категории</option>
+                        <option value="1_2">Anime — English-translated</option>
+                        <option value="1_3">Anime — Non-English-translated</option>
+                        <option value="4_4">Live Action — Raw</option>
+                        <option value="0_0">Все категории</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                {/* Common Fallback Mirrors (for non-online_extractors where it isn't already shown above) */}
+                {newSrcType !== 'online_extractors' && (
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Резервные зеркала / fallback_urls (через запятую, опц.)
+                    </label>
+                    <input
+                      type="text"
+                      value={newSrcFallbackUrls}
+                      onChange={(e) => setNewSrcFallbackUrls(e.target.value)}
+                      placeholder="https://mirror1.example.com, https://mirror2.example.com"
+                      className="w-full h-9 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                    />
+                  </div>
+                )}
+
+                {/* Roles & Proxy Split-Routing */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-white/[0.06]">
+                  <div>
+                    <div className="text-[11px] text-slate-400 mb-1.5">Роли источника</div>
+                    <div className="flex flex-wrap gap-2">
+                      {ROLE_OPTIONS.map((roleOpt) => {
+                        const checked = newSrcRoles.includes(roleOpt.key);
+                        return (
+                          <label
+                            key={roleOpt.key}
+                            className={`h-8 px-2.5 rounded-lg border text-xs inline-flex items-center gap-1.5 cursor-pointer select-none ${
+                              checked
+                                ? 'bg-[#E8A838]/15 border-[#E8A838]/50 text-[#F2B84B]'
+                                : 'bg-[#181C23] border-white/10 text-slate-300'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => setNewSrcRoles((prev) => toggleRole(prev, roleOpt.key))}
+                              className="accent-[#E8A838]"
+                            />
+                            <span>{roleOpt.label}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Прокси</label>
+                      <select
+                        value={newSrcProxyMode}
+                        onChange={(e) => setNewSrcProxyMode(e.target.value as ProxyMode)}
+                        className="w-full h-9 px-2 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      >
+                        <option value="direct">Напрямую</option>
+                        <option value="proxy">Через прокси</option>
+                        <option value="auto_fallback">Авто-фоллбэк</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Профиль</label>
+                      <select
+                        disabled={newSrcProxyMode === 'direct'}
+                        value={newSrcProxyProfileId}
+                        onChange={(e) => setNewSrcProxyProfileId(e.target.value)}
+                        className="w-full h-9 px-2 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white disabled:opacity-45"
+                      >
+                        <option value="">По умолчанию</option>
+                        {proxyProfiles.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex items-end pb-1.5">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          disabled={newSrcProxyMode === 'direct'}
+                          checked={newSrcProxyMedia}
+                          onChange={(e) => setNewSrcProxyMedia(e.target.checked)}
+                          className="accent-[#E8A838] disabled:opacity-40"
+                        />
+                        <span>+ видео</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
 
                 <div className="flex items-center gap-2">
                   <button
@@ -2410,6 +3360,13 @@ export function CuratorView({
                             {src.is_metadata_only && (
                               <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[10px]">
                                 Метаданные
+                              </span>
+                            )}
+                            {src.roles && src.roles.length > 0 && (
+                              <span className="px-2 py-0.5 rounded bg-white/[0.05] text-slate-300 text-[10px]">
+                                {src.roles
+                                  .map((r) => ROLE_OPTIONS.find((o) => o.key === r)?.label || r)
+                                  .join(' · ')}
                               </span>
                             )}
                             {src.proxy_mode && src.proxy_mode !== 'direct' && (
@@ -2569,6 +3526,8 @@ export function CuratorView({
                                   setEditManifestValidation(null);
                                   setEditSrcName(src.name);
                                   setEditSrcBaseUrl(src.base_url || '');
+                                  setEditSrcRoles(src.roles && src.roles.length > 0 ? src.roles : ['catalog']);
+                                  setEditSrcToken('');
                                   setEditSrcEndpoint(String(src.config?.endpoint || '/lite/rezka'));
                                   setEditSrcAniUrl(
                                     String(
@@ -2583,6 +3542,12 @@ export function CuratorView({
                                   setEditSrcFallbackUrls(formatMirrorList(src.config?.fallback_urls));
                                   setEditSrcRezkaFallbackUrls(
                                     formatMirrorList(src.config?.rezka_fallback_urls),
+                                  );
+                                  setEditHttpCatalogTpl(String(src.config?.catalog_url_template || ''));
+                                  setEditHttpSearchTpl(String(src.config?.search_url_template || ''));
+                                  setEditHttpItemsPath(String(src.config?.items_path || 'items'));
+                                  setEditPlUrl(
+                                    String(src.config?.playlist_url || src.config?.xtream_url || src.base_url || ''),
                                   );
                                   setEditSrcCatalogPriority(catPrio);
                                   setEditSrcStreamPriority(strPrio);
@@ -2882,6 +3847,67 @@ export function CuratorView({
                                 </div>
                               )}
                             </div>
+                          ) : src.provider_key === 'playlist_provider' ? (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] text-slate-400 mb-1">
+                                  URL плейлиста / Xtream сервера
+                                </label>
+                                <input
+                                  type="url"
+                                  value={editPlUrl}
+                                  onChange={(e) => setEditPlUrl(e.target.value)}
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-slate-400 mb-1">
+                                  Резервные зеркала (через запятую)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editSrcFallbackUrls}
+                                  onChange={(e) => setEditSrcFallbackUrls(e.target.value)}
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                                />
+                              </div>
+                            </div>
+                          ) : src.provider_key === 'custom_http' ? (
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] text-slate-400 mb-1">
+                                  URL-шаблон каталога
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editHttpCatalogTpl}
+                                  onChange={(e) => setEditHttpCatalogTpl(e.target.value)}
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-slate-400 mb-1">
+                                  URL-шаблон поиска
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editHttpSearchTpl}
+                                  onChange={(e) => setEditHttpSearchTpl(e.target.value)}
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-slate-400 mb-1">
+                                  Путь к элементам (items_path)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editHttpItemsPath}
+                                  onChange={(e) => setEditHttpItemsPath(e.target.value)}
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                                />
+                              </div>
+                            </div>
                           ) : (
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                               <div>
@@ -2895,7 +3921,7 @@ export function CuratorView({
                                   className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
                                 />
                               </div>
-                              {src.provider_key === 'lampac_bridge' && (
+                              {src.provider_key === 'lampac_bridge' ? (
                                 <div>
                                   <label className="block text-[11px] text-slate-400 mb-1">
                                     Эндпоинт Lampac
@@ -2907,9 +3933,65 @@ export function CuratorView({
                                     className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
                                   />
                                 </div>
+                              ) : src.provider_key === 'tmdb_catalog' ||
+                                src.provider_key === 'kinopoisk_catalog' ||
+                                src.provider_key === 'torznab' ||
+                                src.provider_key === 'jacred' ? (
+                                <div>
+                                  <label className="block text-[11px] text-slate-400 mb-1">
+                                    Новый API-ключ (оставьте пустым, чтобы не менять)
+                                  </label>
+                                  <input
+                                    type="password"
+                                    value={editSrcToken}
+                                    onChange={(e) => setEditSrcToken(e.target.value)}
+                                    placeholder="••••••••"
+                                    className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                                  />
+                                </div>
+                              ) : (
+                                <div>
+                                  <label className="block text-[11px] text-slate-400 mb-1">
+                                    Резервные зеркала (через запятую)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={editSrcFallbackUrls}
+                                    onChange={(e) => setEditSrcFallbackUrls(e.target.value)}
+                                    className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                                  />
+                                </div>
                               )}
                             </div>
                           )}
+
+                          {/* Roles in inline editor */}
+                          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/[0.06]">
+                            <span className="text-[11px] text-slate-400">Роли:</span>
+                            {ROLE_OPTIONS.map((roleOpt) => {
+                              const checked = editSrcRoles.includes(roleOpt.key);
+                              return (
+                                <label
+                                  key={roleOpt.key}
+                                  className={`h-7 px-2 rounded-lg border text-[11px] inline-flex items-center gap-1 cursor-pointer select-none ${
+                                    checked
+                                      ? 'bg-[#E8A838]/15 border-[#E8A838]/50 text-[#F2B84B]'
+                                      : 'bg-[#181C23] border-white/10 text-slate-300'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setEditSrcRoles((prev) => toggleRole(prev, roleOpt.key))
+                                    }
+                                    className="accent-[#E8A838]"
+                                  />
+                                  <span>{roleOpt.label}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
 
                           {/* Split-routing proxy settings for this source */}
                           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1 border-t border-white/[0.06]">

@@ -100,6 +100,9 @@ async def get_title_external_ids(
         kp_id=int(row["kp_id"]) if row["kp_id"] is not None else None,
         shikimori_id=str(row["shikimori_id"]) if row["shikimori_id"] else None,
         mal_id=int(row["mal_id"]) if ("mal_id" in keys and row["mal_id"] is not None) else None,
+        anilist_id=int(row["anilist_id"]) if ("anilist_id" in keys and row["anilist_id"] is not None) else None,
+        thetvdb_id=int(row["thetvdb_id"]) if ("thetvdb_id" in keys and row["thetvdb_id"] is not None) else None,
+        tvmaze_id=int(row["tvmaze_id"]) if ("tvmaze_id" in keys and row["tvmaze_id"] is not None) else None,
         aniliberty_alias=str(row["aniliberty_alias"]) if row["aniliberty_alias"] else None,
         rezka_url=str(row["rezka_url"]) if row["rezka_url"] else None,
         match_source=str(row["match_source"]) if ("match_source" in keys and row["match_source"]) else None,
@@ -122,6 +125,9 @@ async def upsert_title_external_ids(
     kp_id: int | None = None,
     shikimori_id: str | None = None,
     mal_id: int | None = None,
+    anilist_id: int | None = None,
+    thetvdb_id: int | None = None,
+    tvmaze_id: int | None = None,
     aniliberty_alias: str | None = None,
     rezka_url: str | None = None,
     match_source: str | None = None,
@@ -138,6 +144,9 @@ async def upsert_title_external_ids(
             kp_id,
             shikimori_id,
             mal_id,
+            anilist_id,
+            thetvdb_id,
+            tvmaze_id,
             aniliberty_alias,
             rezka_url,
             match_source,
@@ -152,9 +161,10 @@ async def upsert_title_external_ids(
             """
             INSERT INTO title_external_ids (
                 title_id, tmdb_id, tmdb_media_type, imdb_id, kp_id,
-                shikimori_id, mal_id, aniliberty_alias, rezka_url,
+                shikimori_id, mal_id, anilist_id, thetvdb_id, tvmaze_id,
+                aniliberty_alias, rezka_url,
                 match_source, match_label, match_confidence, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(title_id) DO UPDATE SET
                 tmdb_id = COALESCE(excluded.tmdb_id, title_external_ids.tmdb_id),
                 tmdb_media_type = COALESCE(excluded.tmdb_media_type, title_external_ids.tmdb_media_type),
@@ -162,6 +172,9 @@ async def upsert_title_external_ids(
                 kp_id = COALESCE(excluded.kp_id, title_external_ids.kp_id),
                 shikimori_id = COALESCE(excluded.shikimori_id, title_external_ids.shikimori_id),
                 mal_id = COALESCE(excluded.mal_id, title_external_ids.mal_id),
+                anilist_id = COALESCE(excluded.anilist_id, title_external_ids.anilist_id),
+                thetvdb_id = COALESCE(excluded.thetvdb_id, title_external_ids.thetvdb_id),
+                tvmaze_id = COALESCE(excluded.tvmaze_id, title_external_ids.tvmaze_id),
                 aniliberty_alias = excluded.aniliberty_alias,
                 rezka_url = excluded.rezka_url,
                 match_source = excluded.match_source,
@@ -177,6 +190,9 @@ async def upsert_title_external_ids(
                 kp_id,
                 shikimori_id,
                 mal_id,
+                anilist_id,
+                thetvdb_id,
+                tvmaze_id,
                 aniliberty_alias,
                 rezka_url,
                 match_source,
@@ -191,9 +207,10 @@ async def upsert_title_external_ids(
         """
         INSERT INTO title_external_ids (
             title_id, tmdb_id, tmdb_media_type, imdb_id, kp_id,
-            shikimori_id, mal_id, aniliberty_alias, rezka_url,
+            shikimori_id, mal_id, anilist_id, thetvdb_id, tvmaze_id,
+            aniliberty_alias, rezka_url,
             match_source, match_label, match_confidence, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(title_id) DO UPDATE SET
             tmdb_id = COALESCE(excluded.tmdb_id, title_external_ids.tmdb_id),
             tmdb_media_type = COALESCE(excluded.tmdb_media_type, title_external_ids.tmdb_media_type),
@@ -201,6 +218,9 @@ async def upsert_title_external_ids(
             kp_id = COALESCE(excluded.kp_id, title_external_ids.kp_id),
             shikimori_id = COALESCE(excluded.shikimori_id, title_external_ids.shikimori_id),
             mal_id = COALESCE(excluded.mal_id, title_external_ids.mal_id),
+            anilist_id = COALESCE(excluded.anilist_id, title_external_ids.anilist_id),
+            thetvdb_id = COALESCE(excluded.thetvdb_id, title_external_ids.thetvdb_id),
+            tvmaze_id = COALESCE(excluded.tvmaze_id, title_external_ids.tvmaze_id),
             aniliberty_alias = COALESCE(excluded.aniliberty_alias, title_external_ids.aniliberty_alias),
             rezka_url = COALESCE(excluded.rezka_url, title_external_ids.rezka_url),
             match_source = COALESCE(excluded.match_source, title_external_ids.match_source),
@@ -216,6 +236,9 @@ async def upsert_title_external_ids(
             kp_id,
             shikimori_id,
             mal_id,
+            anilist_id,
+            thetvdb_id,
+            tvmaze_id,
             aniliberty_alias,
             rezka_url,
             match_source,
@@ -237,84 +260,12 @@ async def _find_existing_title_id(
     t: MediaTitleDTO,
     source_id: str,
 ) -> str:
-    ext = t.external_ids or {}
-    if ext.get("tmdb_id") is not None:
-        row = await db.fetchone(
-            "SELECT title_id FROM title_external_ids WHERE tmdb_id = ? AND (tmdb_media_type = ? OR tmdb_media_type IS NULL)",
-            (int(ext["tmdb_id"]), ext.get("tmdb_media_type")),
-        )
-        if row is not None:
-            return str(row["title_id"])
-    if ext.get("imdb_id"):
-        row = await db.fetchone(
-            "SELECT title_id FROM title_external_ids WHERE imdb_id = ?",
-            (str(ext["imdb_id"]),),
-        )
-        if row is not None:
-            return str(row["title_id"])
-    if ext.get("kp_id") is not None:
-        row = await db.fetchone(
-            "SELECT title_id FROM title_external_ids WHERE kp_id = ?",
-            (int(ext["kp_id"]),),
-        )
-        if row is not None:
-            return str(row["title_id"])
-    if ext.get("shikimori_id"):
-        row = await db.fetchone(
-            "SELECT title_id FROM title_external_ids WHERE shikimori_id = ?",
-            (str(ext["shikimori_id"]),),
-        )
-        if row is not None:
-            return str(row["title_id"])
-    if ext.get("mal_id") is not None:
-        row = await db.fetchone(
-            "SELECT title_id FROM title_external_ids WHERE mal_id = ?",
-            (int(ext["mal_id"]),),
-        )
-        if row is not None:
-            return str(row["title_id"])
-    if ext.get("aniliberty_alias"):
-        row = await db.fetchone(
-            "SELECT title_id FROM title_external_ids WHERE aniliberty_alias = ?",
-            (str(ext["aniliberty_alias"]),),
-        )
-        if row is not None:
-            return str(row["title_id"])
-    if ext.get("rezka_url"):
-        row = await db.fetchone(
-            "SELECT title_id FROM title_external_ids WHERE rezka_url = ?",
-            (str(ext["rezka_url"]),),
-        )
-        if row is not None:
-            return str(row["title_id"])
-    row = await db.fetchone(
-        "SELECT title_id FROM titles WHERE source_id = ? AND external_id = ?",
-        (source_id, t.external_id),
-    )
-    if row is not None:
-        return str(row["title_id"])
+    from app.services.deduplicator import TitleDeduplicator
 
-    # Deduplication fallback by normalized title + exact year + content type
-    if t.year and t.year > 1900:
-        cand_norms = {
-            _norm_dedup_name(n)
-            for n in (t.title, t.original_title, t.romaji_title)
-            if n and len(_norm_dedup_name(n)) >= 3
-        }
-        if cand_norms:
-            same_year_rows = await db.fetchall(
-                "SELECT title_id, title, original_title, romaji_title FROM titles WHERE year = ? AND type = ? LIMIT 80",
-                (int(t.year), t.type),
-            )
-            for sr in same_year_rows:
-                sr_norms = {
-                    _norm_dedup_name(sr[col])
-                    for col in ("title", "original_title", "romaji_title")
-                    if sr[col]
-                }
-                if cand_norms & sr_norms:
-                    return str(sr["title_id"])
-    return t.title_id
+    resolved, _matched, _reason = await TitleDeduplicator.find_canonical_title_id(
+        db, t, source_id
+    )
+    return resolved
 
 
 async def upsert_catalog_titles(
@@ -325,14 +276,23 @@ async def upsert_catalog_titles(
     source_id: str,
     cache_images: bool = False,
 ) -> int:
-    """Persist up to 25 MediaTitleDTO cards sequentially with WebP poster compression & external IDs."""
+    """Persist up to 25 MediaTitleDTO cards sequentially with unified entity resolution & priority merge."""
     if not titles:
         return 0
+    from app.services.deduplicator import TitleDeduplicator
+
     now_str = now_iso()
     count = 0
 
     for t in titles[:MAX_CATALOG_BATCH_LIMIT]:
-        resolved_title_id = await _find_existing_title_id(db, t, source_id)
+        resolved_title_id, matched_existing, _reason = await TitleDeduplicator.find_canonical_title_id(
+            db, t, source_id
+        )
+        incoming_wins = True
+        if matched_existing:
+            incoming_wins = await TitleDeduplicator.should_incoming_override_metadata(
+                db, resolved_title_id, source_id
+            )
         poster_url: str | None = None
         backdrop_url: str | None = None
 
@@ -375,20 +335,10 @@ async def upsert_catalog_titles(
             country_label=t.country_label,
         )
         p_stat = t.playable_status if t.playable_status in ("unknown", "verified", "unavailable") else "unknown"
-        await db.execute(
-            """
-            INSERT INTO titles (
-                title_id, type, content_kind, title, original_title, romaji_title,
-                search_text, year, duration_minutes, seasons_count, country_label,
-                genres_label, rating, short_tagline, short_description, cast_text,
-                series_status, air_day_of_week, next_episode_at,
-                poster_url, backdrop_url, poster_source_url, backdrop_source_url,
-                is_calibration_blitz, blitz_short_line, source_id, external_id,
-                original_language, release_date, vote_count, popularity, playable_status,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(title_id) DO UPDATE SET
-                title = excluded.title,
+
+        if incoming_wins:
+            conflict_sql = """
+                title = CASE WHEN length(trim(excluded.title)) > 0 THEN excluded.title ELSE titles.title END,
                 original_title = COALESCE(excluded.original_title, titles.original_title),
                 romaji_title = COALESCE(excluded.romaji_title, titles.romaji_title),
                 search_text = excluded.search_text,
@@ -412,7 +362,50 @@ async def upsert_catalog_titles(
                     WHEN excluded.playable_status != 'unknown' THEN excluded.playable_status
                     ELSE titles.playable_status
                 END,
+                source_id = excluded.source_id,
                 updated_at = excluded.updated_at
+            """
+        else:
+            # Lower-priority source: enrich ONLY missing fields without overwriting canonical metadata
+            conflict_sql = """
+                original_title = COALESCE(titles.original_title, excluded.original_title),
+                romaji_title = COALESCE(titles.romaji_title, excluded.romaji_title),
+                seasons_count = MAX(titles.seasons_count, excluded.seasons_count),
+                rating = CASE WHEN titles.rating > 0 THEN titles.rating ELSE excluded.rating END,
+                short_tagline = CASE WHEN length(titles.short_tagline) > 0 THEN titles.short_tagline ELSE excluded.short_tagline END,
+                short_description = CASE WHEN length(titles.short_description) > 0 THEN titles.short_description ELSE excluded.short_description END,
+                air_day_of_week = COALESCE(titles.air_day_of_week, excluded.air_day_of_week),
+                next_episode_at = COALESCE(titles.next_episode_at, excluded.next_episode_at),
+                poster_url = COALESCE(titles.poster_url, excluded.poster_url),
+                backdrop_url = COALESCE(titles.backdrop_url, excluded.backdrop_url),
+                poster_source_url = COALESCE(titles.poster_source_url, excluded.poster_source_url),
+                backdrop_source_url = COALESCE(titles.backdrop_source_url, excluded.backdrop_source_url),
+                original_language = COALESCE(titles.original_language, excluded.original_language),
+                release_date = COALESCE(titles.release_date, excluded.release_date),
+                vote_count = MAX(titles.vote_count, excluded.vote_count),
+                popularity = MAX(titles.popularity, excluded.popularity),
+                playable_status = CASE
+                    WHEN titles.playable_status = 'verified' THEN 'verified'
+                    WHEN excluded.playable_status != 'unknown' THEN excluded.playable_status
+                    ELSE titles.playable_status
+                END,
+                updated_at = excluded.updated_at
+            """
+
+        await db.execute(
+            f"""
+            INSERT INTO titles (
+                title_id, type, content_kind, title, original_title, romaji_title,
+                search_text, year, duration_minutes, seasons_count, country_label,
+                genres_label, rating, short_tagline, short_description, cast_text,
+                series_status, air_day_of_week, next_episode_at,
+                poster_url, backdrop_url, poster_source_url, backdrop_source_url,
+                is_calibration_blitz, blitz_short_line, source_id, external_id,
+                original_language, release_date, vote_count, popularity, playable_status,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(title_id) DO UPDATE SET
+            {conflict_sql}
             """,
             (
                 resolved_title_id,
@@ -456,12 +449,15 @@ async def upsert_catalog_titles(
         await upsert_title_external_ids(
             db,
             resolved_title_id,
-            tmdb_id=int(ext["tmdb_id"]) if ext.get("tmdb_id") is not None else None,
+            tmdb_id=int(ext["tmdb_id"]) if ext.get("tmdb_id") is not None and str(ext["tmdb_id"]).isdigit() else None,
             tmdb_media_type=str(ext["tmdb_media_type"]) if ext.get("tmdb_media_type") else None,
             imdb_id=str(ext["imdb_id"]) if ext.get("imdb_id") else None,
-            kp_id=int(ext["kp_id"]) if ext.get("kp_id") is not None else None,
+            kp_id=int(ext["kp_id"]) if ext.get("kp_id") is not None and str(ext["kp_id"]).isdigit() else None,
             shikimori_id=str(ext["shikimori_id"]) if ext.get("shikimori_id") else None,
             mal_id=int(ext["mal_id"]) if ext.get("mal_id") is not None and str(ext["mal_id"]).isdigit() else None,
+            anilist_id=int(ext["anilist_id"]) if ext.get("anilist_id") is not None and str(ext["anilist_id"]).isdigit() else None,
+            thetvdb_id=int(ext["thetvdb_id"]) if ext.get("thetvdb_id") is not None and str(ext["thetvdb_id"]).isdigit() else None,
+            tvmaze_id=int(ext["tvmaze_id"]) if ext.get("tvmaze_id") is not None and str(ext["tvmaze_id"]).isdigit() else None,
             aniliberty_alias=str(ext["aniliberty_alias"]) if ext.get("aniliberty_alias") else None,
             rezka_url=str(ext["rezka_url"]) if ext.get("rezka_url") else None,
             match_source=str(ext["match_source"]) if ext.get("match_source") else None,

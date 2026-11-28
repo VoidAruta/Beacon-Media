@@ -14,6 +14,7 @@ from app.api.web_v1.auth import require_web_auth
 from app.core.content_filter import (
     DEFAULT_ALLOWED_LANGUAGES,
     DEFAULT_EXCLUDED_LANGUAGES,
+    VIDEO_FIRST_PROVIDER_KEYS,
     ext_to_dict,
     get_harvester_content_filter,
     infer_original_language,
@@ -31,6 +32,7 @@ from app.services.catalog_sync import (
 )
 from app.services.playback_service import PlaybackService
 from app.services.recommender import apply_title_event_delta
+from app.services.torrserver import TorrentResolverService
 from app.services.watcher import check_new_episodes_once
 
 router = APIRouter(
@@ -128,25 +130,29 @@ async def _load_profile_display_prefs(db: Any, profile_id: str) -> dict[str, Any
     excluded_languages: list[str] = list(global_filter.get("excluded_languages") or DEFAULT_EXCLUDED_LANGUAGES)
     require_ru_en_meta = bool(global_filter.get("require_ru_en_metadata", True))
     prefer_anime_original_no_subs = False
+    catalog_mode = "smart"
     try:
         row = await db.fetchone(
             """
-            SELECT preferred_languages_json, require_ru_en_metadata, prefer_anime_original_no_subs
+            SELECT *
             FROM profiles
             WHERE profile_id = ?
             """,
             (profile_id,),
         )
         if row is not None:
-            raw_langs = row["preferred_languages_json"]
+            keys = row.keys()
+            raw_langs = row["preferred_languages_json"] if "preferred_languages_json" in keys else None
             if raw_langs:
                 parsed = json.loads(str(raw_langs))
                 if isinstance(parsed, list) and parsed:
                     preferred_languages = [str(x).strip().lower() for x in parsed if str(x).strip()]
-            if row["require_ru_en_metadata"] is not None:
+            if "require_ru_en_metadata" in keys and row["require_ru_en_metadata"] is not None:
                 require_ru_en_meta = bool(int(row["require_ru_en_metadata"]))
-            if row["prefer_anime_original_no_subs"] is not None:
+            if "prefer_anime_original_no_subs" in keys and row["prefer_anime_original_no_subs"] is not None:
                 prefer_anime_original_no_subs = bool(int(row["prefer_anime_original_no_subs"]))
+            if "catalog_mode" in keys and row["catalog_mode"] in ("playable_only", "smart", "all"):
+                catalog_mode = str(row["catalog_mode"])
     except Exception:
         pass
     return {
@@ -154,6 +160,7 @@ async def _load_profile_display_prefs(db: Any, profile_id: str) -> dict[str, Any
         "excluded_languages": excluded_languages,
         "require_ru_en_metadata": require_ru_en_meta,
         "prefer_anime_original_no_subs": prefer_anime_original_no_subs,
+        "catalog_mode": catalog_mode,
     }
 
 
@@ -231,11 +238,15 @@ async def cinema_home(
     request: Request,
     profile_id: str | None = Query(default=None),
     lang: str | None = Query(default=None),
-    playable_only: bool = Query(default=True),
+    playable_only: bool | None = Query(default=None),
+    catalog_mode: Literal["playable_only", "smart", "all"] | None = Query(default=None),
 ) -> dict[str, Any]:
     db = request.app.state.db
     pid = await _resolve_profile_id(request, profile_id)
     prefs = await _load_profile_display_prefs(db, pid)
+    eff_mode = catalog_mode or (
+        "all" if playable_only is False else str(prefs.get("catalog_mode") or "smart")
+    )
 
     # New episodes shelf: ONLY titles actively followed/watched by this user that received a new episode
     new_ep_rows = await db.fetchall(
@@ -344,10 +355,89 @@ async def cinema_home(
             allowed_languages=None if lang else prefs["preferred_languages"],
             excluded_languages=prefs["excluded_languages"],
             require_ru_en_meta=prefs["require_ru_en_metadata"],
-            playable_only=playable_only,
+            catalog_mode=eff_mode,
+            is_video_first=bool(
+                c.get("is_cached") or str(c.get("provider_key") or "") in VIDEO_FIRST_PROVIDER_KEYS
+            ),
             upcoming_only=False,
         )
     ]
+
+    # Video-First shelf: "Новинки в доступе прямо сейчас" (verified / cached / Video-First + fresh torrent matches)
+    ready_releases: list[dict[str, Any]] = []
+    seen_ready_ids: set[str] = set()
+    if _allow_network_providers(request):
+        try:
+            fresh_torrents = await TorrentResolverService.fetch_fresh_torrent_releases(
+                db,
+                request.app.state.provider_registry,
+                timeout_sec=2.5,
+                limit=10,
+            )
+            for ft in fresh_torrents:
+                matched_card: dict[str, Any] | None = None
+                if ft.imdb_id:
+                    ext_row = await db.fetchone(
+                        "SELECT title_id FROM title_external_ids WHERE lower(imdb_id) = lower(?) LIMIT 1",
+                        (ft.imdb_id,),
+                    )
+                    if ext_row is not None:
+                        matched_card = next(
+                            (c for c in raw_cards if c["title_id"] == str(ext_row["title_id"])),
+                            None,
+                        )
+                if matched_card is None:
+                    ft_low = re.sub(r"[^\wа-яё]+", "", ft.title.casefold(), flags=re.UNICODE)
+                    for c in raw_cards:
+                        if c["is_upcoming"]:
+                            continue
+                        t_norm = re.sub(r"[^\wа-яё]+", "", str(c["title"] or "").casefold(), flags=re.UNICODE)
+                        o_norm = re.sub(r"[^\wа-яё]+", "", str(c.get("original_title") or "").casefold(), flags=re.UNICODE)
+                        if (len(t_norm) >= 4 and t_norm in ft_low) or (len(o_norm) >= 4 and o_norm in ft_low):
+                            matched_card = c
+                            break
+                if matched_card is not None and matched_card["title_id"] not in seen_ready_ids:
+                    seen_ready_ids.add(matched_card["title_id"])
+                    ready_item = {
+                        **matched_card,
+                        "playable_status": "verified",
+                        "release_badge": f"{ft.quality} · {ft.seeders} сид.",
+                    }
+                    ready_releases.append(ready_item)
+        except Exception:
+            pass
+
+    for c in raw_cards:
+        if len(ready_releases) >= 12:
+            break
+        if c["title_id"] in seen_ready_ids or c["is_upcoming"]:
+            continue
+        is_vf = bool(
+            c.get("is_cached")
+            or c.get("playable_status") == "verified"
+            or str(c.get("provider_key") or "") in VIDEO_FIRST_PROVIDER_KEYS
+        )
+        if is_vf and matches_display_filters(
+            original_language=c.get("original_language"),
+            title=str(c.get("title") or ""),
+            description=str(c.get("short_tagline") or ""),
+            original_title=c.get("original_title"),
+            content_kind=c.get("content_kind"),
+            country_label=c.get("country_label"),
+            series_status=c.get("series_status"),
+            release_date=c.get("release_date"),
+            year=int(c.get("year") or 0),
+            playable_status="verified",
+            selected_lang=lang,
+            allowed_languages=None if lang else prefs["preferred_languages"],
+            excluded_languages=prefs["excluded_languages"],
+            require_ru_en_meta=prefs["require_ru_en_metadata"],
+            catalog_mode="playable_only",
+            is_video_first=True,
+        ):
+            seen_ready_ids.add(c["title_id"])
+            ready_releases.append(c)
+
     spotlight = next(
         (c for c in all_cards if c["content_kind"] in ("ANIME", "DONGHUA", "DORAMA")),
         all_cards[0] if all_cards else None,
@@ -399,7 +489,9 @@ async def cinema_home(
 
     return {
         "profile_id": pid,
+        "catalog_mode": eff_mode,
         "spotlight": spotlight,
+        "ready_releases": ready_releases[:12],
         "new_episodes": new_episodes_shelf,
         "continue_watching": continue_watching,
         "list_counts": list_counts,
@@ -429,6 +521,7 @@ async def cinema_federated_search(
     lang: str | None = Query(default=None),
     playable_only: bool = Query(default=False),
     upcoming_only: bool = Query(default=False),
+    catalog_mode: Literal["playable_only", "smart", "all"] | None = Query(default=None),
     require_ru_en: bool | None = Query(default=None),
 ) -> dict[str, Any]:
     """Hybrid 3-tier search: instant SQLite FTS5 local results + parallel live fallback with write-through."""
@@ -462,6 +555,7 @@ async def cinema_federated_search(
         require_ru_en_meta=prefs["require_ru_en_metadata"] if require_ru_en is None else require_ru_en,
         playable_only=playable_only,
         upcoming_only=upcoming_only,
+        catalog_mode=catalog_mode,
     )
     return {
         "profile_id": pid,
@@ -492,6 +586,7 @@ async def cinema_catalog(
     lang: str | None = Query(default=None),
     playable_only: bool = Query(default=False),
     upcoming_only: bool = Query(default=False),
+    catalog_mode: Literal["playable_only", "smart", "all"] | None = Query(default=None),
     require_ru_en: bool | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=24, ge=1, le=120),
@@ -544,6 +639,7 @@ async def cinema_catalog(
             require_ru_en_meta=eff_require_ru_en,
             playable_only=playable_only,
             upcoming_only=upcoming_only,
+            catalog_mode=catalog_mode,
         )
         items = fed["items"]
         if status:
@@ -651,7 +747,7 @@ async def cinema_catalog(
     cache_key = (
         f"catalog:{pid}:{source}:{kind_up}:{status or ''}:{year or ''}:"
         f"{year_from or ''}:{year_to or ''}:{lang or ''}:{int(playable_only)}:"
-        f"{int(upcoming_only)}:{int(eff_require_ru_en)}:{sort}:{effective_page}:{limit}"
+        f"{int(upcoming_only)}:{catalog_mode or ''}:{int(eff_require_ru_en)}:{sort}:{effective_page}:{limit}"
     )
     if ram_cache is not None and not q and source != "remote":
         cached_resp = ram_cache.get(cache_key)
@@ -686,6 +782,7 @@ async def cinema_catalog(
         require_ru_en_meta=eff_require_ru_en,
         playable_only=playable_only,
         upcoming_only=upcoming_only,
+        catalog_mode=catalog_mode,
     )
     all_years = sorted(
         db_years | {int(c["year"]) for c in live_page["items"] if c.get("year")},

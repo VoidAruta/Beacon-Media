@@ -262,6 +262,9 @@ class TitleExternalIdsDTO:
     kp_id: int | None = None
     shikimori_id: str | None = None
     mal_id: int | None = None
+    anilist_id: int | None = None
+    thetvdb_id: int | None = None
+    tvmaze_id: int | None = None
     aniliberty_alias: str | None = None
     rezka_url: str | None = None
     match_source: str | None = None

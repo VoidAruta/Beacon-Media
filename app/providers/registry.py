@@ -10,37 +10,133 @@ import httpx
 from app.core.time_utils import now_iso
 from app.db.connection import Database
 from app.media.image_cache import ImageCacheService
+from app.providers.anilist_provider import AniListCatalogProvider
 from app.providers.base import BaseMediaProvider
+from app.providers.custom_http_provider import CustomHttpProvider
+from app.providers.kinopoisk_provider import KinopoiskCatalogProvider
 from app.providers.lampac_bridge import LampacBridgeProvider
 from app.providers.metadata_catalog import (
     ShikimoriCatalogProvider,
     TmdbCatalogProvider,
 )
 from app.providers.online_extractors import OnlineExtractorsProvider
+from app.providers.playlist_provider import PlaylistProvider
 from app.providers.seed_demo import (
     SEED_TV_CATEGORIES,
     SEED_TV_CHANNELS,
     SeedDemoProvider,
 )
 from app.providers.stremio_addon import StremioAddonProvider
+from app.providers.torrents import (
+    JacRedProvider,
+    TorrentRssProvider,
+    TorznabProvider,
+)
+from app.providers.tvmaze_provider import TVmazeCatalogProvider
 
 PROVIDER_CATALOG_META: dict[str, dict[str, Any]] = {
+    "tmdb_catalog": {
+        "label": "TMDB (Фильмы, сериалы и дорамы)",
+        "description": "Глобальный каталог метаданных The Movie Database с постерами, рейтингами и IMDb ID",
+        "category": "metadata",
+        "default_roles": ["metadata", "catalog"],
+        "default_kinds": ["MOVIE", "SERIES", "DORAMA", "ANIME", "DONGHUA"],
+        "requires_base_url": False,
+    },
+    "shikimori_catalog": {
+        "label": "Shikimori (Аниме-каталог и онгоинги)",
+        "description": "Русскоязычный каталог аниме, расписание выходов и MAL ID",
+        "category": "metadata",
+        "default_roles": ["metadata", "catalog", "schedule"],
+        "default_kinds": ["ANIME", "DONGHUA", "MOVIE"],
+        "requires_base_url": False,
+    },
+    "anilist_catalog": {
+        "label": "AniList + Ani.zip (GraphQL + Кросс-ID)",
+        "description": "Бесплатный GraphQL-каталог аниме + маппер Ani.zip (anilist_id, mal_id, imdb_id, tmdb_id, thetvdb_id, серии и сиквелы)",
+        "category": "metadata",
+        "default_roles": ["metadata", "catalog", "schedule"],
+        "default_kinds": ["ANIME", "DONGHUA", "MOVIE"],
+        "requires_base_url": False,
+    },
+    "tvmaze_catalog": {
+        "label": "TVmaze (Сериалы и график серий)",
+        "description": "Бесплатный REST API сериалов без ключа: расписание выхода серий, IMDb ID и TheTVDB ID",
+        "category": "metadata",
+        "default_roles": ["metadata", "catalog", "schedule"],
+        "default_kinds": ["SERIES", "DORAMA", "ANIME"],
+        "requires_base_url": False,
+    },
+    "kinopoisk_catalog": {
+        "label": "Kinopoisk Unofficial (RU Каталог)",
+        "description": "Русскоязычный каталог фильмов и сериалов по X-API-KEY с защитой суточного лимита (500 запр./сутки)",
+        "category": "metadata",
+        "default_roles": ["metadata", "catalog"],
+        "default_kinds": ["MOVIE", "SERIES", "ANIME", "DORAMA"],
+        "requires_base_url": False,
+    },
     "online_extractors": {
         "label": "Онлайн-экстракторы (AniLiberty / Kodik / HDRezka)",
         "description": "Прямые ссылки на потоки AniLiberty API v1 (HLS + OP/ED) и адаптеры anime-dl-core / HdRezkaApi",
+        "category": "video",
+        "default_roles": ["catalog", "streams"],
         "default_kinds": ["ANIME", "DONGHUA", "MOVIE", "SERIES", "DORAMA"],
         "requires_base_url": False,
     },
     "stremio_addon": {
         "label": "Stremio Addon (manifest.json)",
         "description": "Лёгкий клиент аддонов Stremio с прямой выдачей H.264/AAC и точечным фильтром смешанных кодеков",
+        "category": "video",
+        "default_roles": ["catalog", "streams"],
         "default_kinds": ["MOVIE", "SERIES", "ANIME"],
         "requires_base_url": True,
     },
     "lampac_bridge": {
         "label": "Lampac NextGen Bridge",
         "description": "Тонкий HTTP-резолвер к внешнему инстансу Lampac (прямые ссылки + прокси-фильтр только для HEVC/4K master)",
+        "category": "video",
+        "default_roles": ["catalog", "streams"],
         "default_kinds": ["MOVIE", "SERIES", "ANIME", "DORAMA"],
+        "requires_base_url": True,
+    },
+    "playlist_provider": {
+        "label": "M3U / Xtream Codes (VOD, сериалы и ТВ)",
+        "description": "Парсер M3U8-плейлистов и Xtream Codes API для VOD-фильмов, сериалов и телеканалов",
+        "category": "playlist",
+        "default_roles": ["catalog", "streams", "playlists"],
+        "default_kinds": ["MOVIE", "SERIES", "ANIME", "DORAMA"],
+        "requires_base_url": False,
+    },
+    "custom_http": {
+        "label": "Generic HTTP JSON / RSS (No-Code)",
+        "description": "Универсальный конструктор источников с URL-шаблонами ({query}, {imdb_id}, {year}), заголовками и JSONPath/XML-путями",
+        "category": "playlist",
+        "default_roles": ["catalog", "streams"],
+        "default_kinds": ["MOVIE", "SERIES", "ANIME", "DORAMA"],
+        "requires_base_url": False,
+    },
+    "torznab": {
+        "label": "Torznab (Jackett / Prowlarr / TheRarBg)",
+        "description": "Стандартный XML API торрент-индексаторов (поиск по IMDb/TMDB/серии, сиды, размер, magnet)",
+        "category": "torrents",
+        "default_roles": ["streams", "catalog"],
+        "default_kinds": ["MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"],
+        "requires_base_url": True,
+    },
+    "jacred": {
+        "label": "JacRed (Торрент-агрегатор)",
+        "description": "Быстрый JSON-поиск раздач по IMDb, Кинопоиск ID и названию с качеством, озвучками и сидами",
+        "category": "torrents",
+        "default_roles": ["streams", "catalog"],
+        "default_kinds": ["MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"],
+        "requires_base_url": True,
+    },
+    "torrent_rss": {
+        "label": "Torrent RSS / Nyaa RSS",
+        "description": "Парсер RSS-лент торрент-трекеров и зеркал Nyaa (включая Anime — Raw для оригинала без субтитров)",
+        "category": "torrents",
+        "default_roles": ["streams", "catalog"],
+        "default_kinds": ["ANIME", "DONGHUA", "MOVIE", "SERIES", "DORAMA"],
         "requires_base_url": True,
     },
 }
@@ -71,6 +167,14 @@ class ProviderRegistry:
                 min_interval_sec=shikimori_min_interval_sec,
             )
         )
+        self.register(AniListCatalogProvider(http_client=http_client))
+        self.register(TVmazeCatalogProvider(http_client=http_client))
+        self.register(KinopoiskCatalogProvider(http_client=http_client))
+        self.register(PlaylistProvider(http_client=http_client))
+        self.register(CustomHttpProvider(http_client=http_client))
+        self.register(TorznabProvider(http_client=http_client))
+        self.register(JacRedProvider(http_client=http_client))
+        self.register(TorrentRssProvider(http_client=http_client))
 
     def register(self, provider: BaseMediaProvider) -> None:
         if getattr(provider, "http_client", None) is None and self._http_client is not None:

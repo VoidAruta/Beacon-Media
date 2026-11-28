@@ -1,6 +1,7 @@
 export type ContentKind = 'MOVIE' | 'SERIES' | 'ANIME' | 'DONGHUA' | 'DORAMA';
 export type WebListStatus = 'NONE' | 'WATCHING' | 'PLANNED' | 'COMPLETED' | 'ON_HOLD' | 'DROPPED';
 export type CuratorTab = 'remote' | 'profile' | 'tv' | 'sources';
+export type CatalogMode = 'playable_only' | 'smart' | 'all';
 
 export interface AuthStatus {
   pin_required: boolean;
@@ -66,6 +67,7 @@ export interface TitleCard {
     external_id: string;
   }>;
   available_voiceovers?: string[];
+  release_badge?: string | null;
 }
 
 export interface SubtitleTrack {
@@ -174,7 +176,9 @@ export interface MatchOverridePayload {
 
 export interface CinemaHomeData {
   profile_id: string;
+  catalog_mode?: CatalogMode;
   spotlight: TitleCard | null;
+  ready_releases?: TitleCard[];
   new_episodes: TitleCard[];
   continue_watching: TitleCard[];
   list_counts: Record<Exclude<WebListStatus, 'NONE'>, number>;
@@ -314,6 +318,7 @@ export interface WebProfileInfo {
   preferred_languages?: string[];
   require_ru_en_metadata?: boolean;
   prefer_anime_original_no_subs?: boolean;
+  catalog_mode?: CatalogMode;
   onboarding_completed: boolean;
   profile_confidence: number;
   content_filters_summary: string;
@@ -383,12 +388,115 @@ export interface DiagnosticRecord {
   created_at: string;
 }
 
+export type SourceProviderKey =
+  | 'online_extractors'
+  | 'stremio_addon'
+  | 'lampac_bridge'
+  | 'tmdb_catalog'
+  | 'shikimori_catalog'
+  | 'anilist_catalog'
+  | 'tvmaze_catalog'
+  | 'kinopoisk_catalog'
+  | 'playlist_provider'
+  | 'custom_http'
+  | 'torznab'
+  | 'jacred'
+  | 'torrent_rss';
+
+export type SourceRole = 'metadata' | 'catalog' | 'streams' | 'schedule' | 'playlists';
+export type SourceCategory = 'metadata' | 'video' | 'playlist' | 'torrents';
+
+export interface TorrServerSettings {
+  enabled: boolean;
+  url: string;
+  username: string;
+  password: string;
+  has_password: boolean;
+  max_torrents: number;
+  auto_cleanup: boolean;
+  prefer_remux_for_mkv: boolean;
+  ffmpeg_available: boolean;
+}
+
+export interface TorrServerTestResult {
+  ok: boolean;
+  ping_ms: number | null;
+  version?: string | null;
+  message: string;
+}
+
+export interface TorrentCandidate {
+  title: string;
+  source_id: string;
+  source_name: string;
+  provider_key: string;
+  magnet?: string | null;
+  info_hash?: string | null;
+  torrent_url?: string | null;
+  file_idx?: number | null;
+  size_bytes: number;
+  size_label: string;
+  seeders: number;
+  peers: number;
+  quality: string;
+  resolution_height: number;
+  audio_tags: string[];
+  is_raw_original: boolean;
+  season?: number | null;
+  episode?: number | null;
+  published_at?: string | null;
+  tracker?: string | null;
+  category?: string | null;
+  link: string;
+}
+
+export interface TorrentSearchResult {
+  title_id: string;
+  query: string;
+  total: number;
+  torrserver_configured: boolean;
+  ffmpeg_available: boolean;
+  sources: Array<{ source: string; count: number; error?: string | null }>;
+  items: TorrentCandidate[];
+}
+
+export interface TorrServerFile {
+  id: number;
+  path: string;
+  name: string;
+  length: number;
+  size_label: string;
+  is_video: boolean;
+  season?: number | null;
+  episode?: number | null;
+}
+
+export interface TorrentResolveResult {
+  ok: boolean;
+  info_hash: string;
+  selected_file_id: number;
+  selected_file: TorrServerFile | null;
+  files: TorrServerFile[];
+  stream_url: string;
+  torrserver_url: string;
+  proxy_stream_url: string;
+  remux_url?: string | null;
+  ffmpeg_available: boolean;
+  is_mkv: boolean;
+  external_links: {
+    http: string;
+    vlc: string;
+    intent: string;
+  };
+}
+
 export interface MediaSourceInfo {
   source_id: string;
   name: string;
   provider_key: string;
   base_url?: string | null;
   content_kinds: string[];
+  roles?: SourceRole[];
   config?: Record<string, unknown>;
   enabled: boolean;
   priority: number;
@@ -399,7 +507,7 @@ export interface MediaSourceInfo {
   last_error?: string | null;
   titles_count: number;
   is_metadata_only?: boolean;
-  capabilities?: Record<string, boolean>;
+  capabilities?: Record<string, unknown>;
   proxy_mode?: ProxyMode;
   proxy_profile_id?: string | null;
   proxy_media?: boolean;
@@ -425,8 +533,49 @@ export interface ProxyTestResult {
 export interface ProviderTypeMeta {
   label: string;
   description: string;
+  category?: SourceCategory;
+  default_roles?: SourceRole[];
   default_kinds: string[];
   requires_base_url: boolean;
+}
+
+export interface DeduplicateResult {
+  ok?: boolean;
+  dry_run: boolean;
+  scanned_titles: number;
+  duplicate_groups: number;
+  merged_titles: number;
+  relinked_episodes: number;
+  samples?: Array<{
+    canonical_title_id: string;
+    canonical_title: string;
+    duplicate_title_id: string;
+    duplicate_title: string;
+    reason: string;
+  }>;
+}
+
+export interface SourcesExportBundle {
+  schema_version: number;
+  exported_at: string;
+  secrets_masked: boolean;
+  sources: Array<Record<string, unknown>>;
+  proxy_profiles?: Array<{
+    id: string;
+    name: string;
+    proxy_url_masked: string;
+    enabled: boolean;
+    is_default: boolean;
+  }>;
+}
+
+export interface SourcesImportResult {
+  ok: boolean;
+  created: number;
+  updated: number;
+  skipped: number;
+  imported_source_ids: string[];
+  errors: string[];
 }
 
 export interface ExtractorStatusItem {

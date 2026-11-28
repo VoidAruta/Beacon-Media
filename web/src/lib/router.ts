@@ -1,4 +1,4 @@
-import type { CuratorTab, TitleCard, WebListStatus } from '../types';
+import type { CatalogMode, CuratorTab, TitleCard, WebListStatus } from '../types';
 
 export type CinemaSection =
   | 'HOME'
@@ -13,7 +13,7 @@ export type CinemaSection =
 
 export type YearRangePreset = 'all' | '2020_2026' | '2010_2019' | 'before_2010';
 export type CatalogSort = 'new' | 'popular' | 'rating';
-export type SettingsSection = 'devices' | 'profiles' | 'content' | 'network' | 'cache';
+export type SettingsSection = 'devices' | 'profiles' | 'content' | 'network' | 'torrents' | 'cache';
 
 export interface CatalogQueryState {
   tab: CinemaSection;
@@ -25,6 +25,7 @@ export interface CatalogQueryState {
   lang?: string;
   playableOnly?: boolean;
   upcomingOnly?: boolean;
+  catalogMode?: CatalogMode;
 }
 
 export type AppRoute =
@@ -79,6 +80,7 @@ const VALID_SETTINGS_SECTIONS = new Set<SettingsSection>([
   'profiles',
   'content',
   'network',
+  'torrents',
   'cache',
 ]);
 
@@ -93,6 +95,7 @@ export function defaultCatalogQuery(): CatalogQueryState {
     lang: '',
     playableOnly: true,
     upcomingOnly: false,
+    catalogMode: undefined,
   };
 }
 
@@ -129,8 +132,13 @@ export function parseCatalogQuery(search: string): CatalogQueryState {
   const playableOnly = rawPlayable === '0' || rawPlayable === 'false' ? false : true;
   const rawUpcoming = sp.get('upcoming');
   const upcomingOnly = rawUpcoming === '1' || rawUpcoming === 'true';
+  const rawCmode = (sp.get('cmode') || '').trim().toLowerCase();
+  const catalogMode: CatalogMode | undefined =
+    rawCmode === 'playable_only' || rawCmode === 'smart' || rawCmode === 'all'
+      ? (rawCmode as CatalogMode)
+      : undefined;
 
-  return { tab, yearRange, year, q, sort, listStatus, lang, playableOnly, upcomingOnly };
+  return { tab, yearRange, year, q, sort, listStatus, lang, playableOnly, upcomingOnly, catalogMode };
 }
 
 export function buildCatalogUrl(state: Partial<CatalogQueryState>): string {
@@ -162,6 +170,9 @@ export function buildCatalogUrl(state: Partial<CatalogQueryState>): string {
   }
   if (merged.upcomingOnly) {
     sp.set('upcoming', '1');
+  }
+  if (merged.catalogMode) {
+    sp.set('cmode', merged.catalogMode);
   }
 
   const qs = sp.toString();

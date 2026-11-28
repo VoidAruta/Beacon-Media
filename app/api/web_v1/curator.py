@@ -24,11 +24,12 @@ from app.core.content_filter import (
     save_harvester_content_filter,
 )
 from app.core.errors import ApiError
-from app.core.proxy_router import resolve_source_proxy_policy
+from app.core.proxy_router import mask_proxy_url, resolve_source_proxy_policy
 from app.core.security import get_recent_auth_failures
 from app.core.time_utils import now_iso, utc_now
 from app.media.stream_proxy import validate_upstream_url
 from app.providers.base import PlaybackContextDTO, TitleExternalIdsDTO
+from app.providers.custom_http_provider import render_url_template
 from app.providers.metadata_catalog import (
     get_title_external_ids,
     sync_metadata_catalog,
@@ -42,6 +43,7 @@ from app.services.catalog_sync import (
     schedule_source_sync,
     sync_source_catalog,
 )
+from app.services.deduplicator import TitleDeduplicator
 from app.services.recommender import apply_title_event_delta
 from app.tv.epg_parser import sync_xmltv_from_url, update_epg_from_bytes
 from app.tv.m3u_parser import (
@@ -87,14 +89,50 @@ class MarkWatchedRequest(BaseModel):
     rating: Literal["LIKED", "NEUTRAL", "DISLIKED"] | None = None
 
 
+ProviderKeyLiteral = Literal[
+    "online_extractors",
+    "stremio_addon",
+    "lampac_bridge",
+    "tmdb_catalog",
+    "shikimori_catalog",
+    "anilist_catalog",
+    "tvmaze_catalog",
+    "kinopoisk_catalog",
+    "playlist_provider",
+    "custom_http",
+    "torznab",
+    "jacred",
+    "torrent_rss",
+]
+
+VALID_SOURCE_ROLES = ("metadata", "catalog", "streams", "schedule", "playlists")
+MASKED_SECRET_SENTINEL = "***MASKED***"
+_SECRET_CONFIG_KEYS = {
+    "api_key",
+    "token",
+    "password",
+    "xtream_password",
+    "secret",
+    "authorization",
+    "cookie",
+    "cookies",
+    "access_token",
+    "client_secret",
+}
+_SECRET_HEADER_NAMES = {
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "apikey",
+    "cookie",
+    "x-auth-token",
+    "x-token",
+    "proxy-authorization",
+}
+
+
 class SourceCreateRequest(BaseModel):
-    provider_key: Literal[
-        "online_extractors",
-        "stremio_addon",
-        "lampac_bridge",
-        "tmdb_catalog",
-        "shikimori_catalog",
-    ]
+    provider_key: ProviderKeyLiteral
     name: str = Field(min_length=1, max_length=120)
     base_url: str | None = None
     rezka_url: str | None = None
@@ -105,6 +143,7 @@ class SourceCreateRequest(BaseModel):
     stream_priority: int | None = Field(default=None, ge=1, le=999)
     enabled: bool = True
     content_kinds: list[str] | None = None
+    roles: list[str] | None = None
     config: dict[str, Any] = Field(default_factory=dict)
     proxy_mode: Literal["direct", "proxy", "auto_fallback"] = "direct"
     proxy_profile_id: str | None = Field(default=None, max_length=64)
@@ -123,10 +162,20 @@ class SourcePatchRequest(BaseModel):
     rezka_fallback_urls: list[str] | None = None
     name: str | None = Field(default=None, min_length=1, max_length=120)
     content_kinds: list[str] | None = None
+    roles: list[str] | None = None
     config: dict[str, Any] | None = None
     proxy_mode: Literal["direct", "proxy", "auto_fallback"] | None = None
     proxy_profile_id: str | None = Field(default=None, max_length=64)
     proxy_media: bool | None = None
+
+
+class CatalogDeduplicateRequest(BaseModel):
+    dry_run: bool = False
+
+
+class SourcesImportRequest(BaseModel):
+    sources: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
+    mode: Literal["merge", "skip_existing"] = "merge"
 
 
 class StremioValidateRequest(BaseModel):
@@ -191,6 +240,7 @@ class ProfilePatchRequest(BaseModel):
     preferred_languages: list[str] | None = None
     require_ru_en_metadata: bool | None = None
     prefer_anime_original_no_subs: bool | None = None
+    catalog_mode: Literal["playable_only", "smart", "all"] | None = None
 
 
 class ContentFilterSettingsRequest(BaseModel):
@@ -838,6 +888,7 @@ async def list_web_profiles(request: Request) -> dict[str, Any]:
                 "preferred_languages": _parse_profile_languages(r),
                 "require_ru_en_metadata": bool(int(r["require_ru_en_metadata"])) if "require_ru_en_metadata" in keys and r["require_ru_en_metadata"] is not None else True,
                 "prefer_anime_original_no_subs": bool(int(r["prefer_anime_original_no_subs"])) if "prefer_anime_original_no_subs" in keys and r["prefer_anime_original_no_subs"] is not None else False,
+                "catalog_mode": str(r["catalog_mode"]) if ("catalog_mode" in keys and r["catalog_mode"] in ("playable_only", "smart", "all")) else "smart",
                 "onboarding_completed": bool(r["onboarding_completed"]),
                 "profile_confidence": float(r["profile_confidence"]),
                 "content_filters_summary": str(r["content_filters_summary"]),
@@ -970,6 +1021,10 @@ async def patch_web_profile(
         updates.append("prefer_anime_original_no_subs = ?")
         params.append(1 if body.prefer_anime_original_no_subs else 0)
 
+    if body.catalog_mode is not None:
+        updates.append("catalog_mode = ?")
+        params.append(body.catalog_mode)
+
     if updates:
         updates.append("updated_at = ?")
         params.append(now_iso())
@@ -991,6 +1046,7 @@ async def patch_web_profile(
         "preferred_languages": _parse_profile_languages(row),
         "require_ru_en_metadata": bool(int(row["require_ru_en_metadata"])) if "require_ru_en_metadata" in keys and row["require_ru_en_metadata"] is not None else True,
         "prefer_anime_original_no_subs": bool(int(row["prefer_anime_original_no_subs"])) if "prefer_anime_original_no_subs" in keys and row["prefer_anime_original_no_subs"] is not None else False,
+        "catalog_mode": str(row["catalog_mode"]) if ("catalog_mode" in keys and row["catalog_mode"] in ("playable_only", "smart", "all")) else "smart",
         "content_filters_summary": str(row["content_filters_summary"]),
         "updated_at": str(row["updated_at"]),
     }
@@ -1456,17 +1512,107 @@ async def get_diagnostics(
     return {"items": [dict(r) for r in rows]}
 
 
+def _normalize_roles(raw_roles: list[str] | None, provider_key: str) -> list[str]:
+    if raw_roles is not None:
+        cleaned = [
+            str(r).strip().lower()
+            for r in raw_roles
+            if str(r).strip().lower() in VALID_SOURCE_ROLES
+        ]
+        if cleaned:
+            return list(dict.fromkeys(cleaned))
+    meta = PROVIDER_CATALOG_META.get(provider_key, {})
+    defaults = meta.get("default_roles")
+    if isinstance(defaults, list) and defaults:
+        return [str(r) for r in defaults if str(r) in VALID_SOURCE_ROLES]
+    return ["catalog"]
+
+
+def _mask_source_config_secrets(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of source config with API keys, tokens, passwords and auth headers masked."""
+    out: dict[str, Any] = {}
+    for k, v in (cfg or {}).items():
+        if str(k).startswith("_"):
+            continue
+        k_low = str(k).strip().lower()
+        if k_low in _SECRET_CONFIG_KEYS:
+            out[k] = MASKED_SECRET_SENTINEL if (v is not None and str(v).strip()) else ""
+        elif k_low == "headers" and isinstance(v, dict):
+            masked_hdrs: dict[str, Any] = {}
+            for hk, hv in v.items():
+                if str(hk).strip().lower() in _SECRET_HEADER_NAMES and str(hv or "").strip():
+                    masked_hdrs[str(hk)] = MASKED_SECRET_SENTINEL
+                else:
+                    masked_hdrs[str(hk)] = hv
+            out[k] = masked_hdrs
+        else:
+            out[k] = v
+    return out
+
+
+def _preserve_masked_secrets(
+    incoming: dict[str, Any],
+    existing: dict[str, Any],
+) -> dict[str, Any]:
+    """If incoming config submits MASKED_SECRET_SENTINEL, preserve the existing stored secret."""
+    merged = dict(incoming or {})
+    for k in list(merged.keys()):
+        k_low = str(k).strip().lower()
+        val = merged[k]
+        if k_low in _SECRET_CONFIG_KEYS and val == MASKED_SECRET_SENTINEL:
+            if k in existing:
+                merged[k] = existing[k]
+            else:
+                merged.pop(k, None)
+        elif k_low == "headers" and isinstance(val, dict):
+            old_hdrs = existing.get("headers") if isinstance(existing.get("headers"), dict) else {}
+            restored_hdrs: dict[str, Any] = {}
+            for hk, hv in val.items():
+                if hv == MASKED_SECRET_SENTINEL and hk in old_hdrs:
+                    restored_hdrs[hk] = old_hdrs[hk]
+                elif hv != MASKED_SECRET_SENTINEL:
+                    restored_hdrs[hk] = hv
+            merged[k] = restored_hdrs
+    return merged
+
+
 def _validate_source_url(url: str, provider_key: str, *, allow_private_global: bool) -> str:
     cleaned = url.strip()
     if not cleaned:
         return ""
-    # Self-hosted LAN bridges explicitly configured by curator are allowed on private IPs
+    # Self-hosted LAN bridges, playlists and custom endpoints explicitly configured by curator are allowed on private IPs
     allow_lan = allow_private_global or provider_key in (
         "lampac_bridge",
         "stremio_addon",
         "online_extractors",
+        "playlist_provider",
+        "custom_http",
+        "torznab",
+        "jacred",
+        "torrent_rss",
     )
     validate_upstream_url(cleaned, allow_private=allow_lan)
+    return cleaned
+
+
+def _validate_template_url(template: str, provider_key: str, *, allow_private_global: bool) -> str:
+    cleaned = template.strip()
+    if not cleaned:
+        return ""
+    sample_rendered = render_url_template(
+        cleaned,
+        {
+            "query": "test",
+            "imdb_id": "tt0137523",
+            "tmdb_id": 550,
+            "year": 2024,
+            "page": 1,
+            "season": 1,
+            "episode": 1,
+            "external_id": "1",
+        },
+    )
+    _validate_source_url(sample_rendered, provider_key, allow_private_global=allow_private_global)
     return cleaned
 
 
@@ -1487,7 +1633,10 @@ def _normalize_url_list(
     cleaned_list: list[str] = []
     seen: set[str] = set()
     for u in items[:10]:
-        valid = _validate_source_url(u, provider_key, allow_private_global=allow_private_global)
+        if provider_key == "custom_http" and "{" in u and "}" in u:
+            valid = _validate_template_url(u, provider_key, allow_private_global=allow_private_global)
+        else:
+            valid = _validate_source_url(u, provider_key, allow_private_global=allow_private_global)
         if valid and valid not in seen:
             seen.add(valid)
             cleaned_list.append(valid)
@@ -1503,14 +1652,22 @@ def _normalize_source_config(
     rezka_fallback_urls: list[str] | None = None,
     allow_private_global: bool,
 ) -> dict[str, Any]:
-    cfg = dict(raw_cfg)
+    cfg = {k: v for k, v in dict(raw_cfg).items() if not str(k).startswith("_")}
     if rezka_url is not None:
         cfg["rezka_url"] = rezka_url.strip()
     if fallback_urls is not None:
         cfg["fallback_urls"] = fallback_urls
     if rezka_fallback_urls is not None:
         cfg["rezka_fallback_urls"] = rezka_fallback_urls
-    for url_key in ("lampac_url", "aniliberty_url", "rezka_url", "rezka_mirror", "manifest_url"):
+    for url_key in (
+        "lampac_url",
+        "aniliberty_url",
+        "rezka_url",
+        "rezka_mirror",
+        "manifest_url",
+        "playlist_url",
+        "xtream_url",
+    ):
         val = cfg.get(url_key)
         if isinstance(val, str):
             cleaned = val.strip()
@@ -1518,8 +1675,18 @@ def _normalize_source_config(
                 cfg[url_key] = _validate_source_url(
                     cleaned, provider_key, allow_private_global=allow_private_global
                 )
-            elif url_key == "rezka_url":
+            elif url_key in ("rezka_url", "playlist_url", "xtream_url"):
                 cfg[url_key] = ""
+    for tpl_key in ("catalog_url_template", "search_url_template", "stream_url_template"):
+        val = cfg.get(tpl_key)
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned:
+                cfg[tpl_key] = _validate_template_url(
+                    cleaned, provider_key, allow_private_global=allow_private_global
+                )
+            else:
+                cfg[tpl_key] = ""
     for list_key in ("fallback_urls", "aniliberty_fallback_urls", "rezka_fallback_urls"):
         if list_key in cfg and cfg[list_key] is not None:
             cfg[list_key] = _normalize_url_list(
@@ -1530,7 +1697,7 @@ def _normalize_source_config(
     return cfg
 
 
-def _serialize_source_row(r: Any, registry: Any) -> dict[str, Any]:
+def _serialize_source_row(r: Any, registry: Any, *, mask_secrets: bool = True) -> dict[str, Any]:
     pkey = str(r["provider_key"])
     keys = r.keys()
     try:
@@ -1544,10 +1711,21 @@ def _serialize_source_row(r: Any, registry: Any) -> dict[str, Any]:
         cfg.setdefault("rezka_url", str(cfg.get("rezka_mirror") or "").strip())
         cfg.setdefault("fallback_urls", cfg.get("aniliberty_fallback_urls") or [])
         cfg.setdefault("rezka_fallback_urls", [])
+    if mask_secrets:
+        cfg = _mask_source_config_secrets(cfg)
     try:
         kinds = json.loads(str(r["content_kinds_json"] or "[]"))
     except Exception:
         kinds = []
+    roles: list[str]
+    if "roles_json" in keys and r["roles_json"]:
+        try:
+            parsed_roles = json.loads(str(r["roles_json"]))
+            roles = _normalize_roles(parsed_roles if isinstance(parsed_roles, list) else None, pkey)
+        except Exception:
+            roles = _normalize_roles(None, pkey)
+    else:
+        roles = _normalize_roles(None, pkey)
     prov = registry.get(pkey)
     extra_caps: dict[str, Any] = {}
     if prov is not None and hasattr(prov, "capabilities_status"):
@@ -1572,6 +1750,7 @@ def _serialize_source_row(r: Any, registry: Any) -> dict[str, Any]:
         "provider_key": pkey,
         "base_url": r["base_url"],
         "content_kinds": kinds,
+        "roles": roles,
         "config": cfg,
         "enabled": bool(r["enabled"]),
         "priority": prio,
@@ -1655,6 +1834,7 @@ async def create_source(
 
     meta = PROVIDER_CATALOG_META.get(body.provider_key, {})
     kinds = body.content_kinds or meta.get("default_kinds") or ["MOVIE", "SERIES"]
+    roles = _normalize_roles(body.roles, body.provider_key)
     source_id = f"src_{body.provider_key}_{secrets.token_hex(3)}"
     now = now_iso()
     cat_prio = body.catalog_priority if body.catalog_priority is not None else body.priority
@@ -1673,12 +1853,12 @@ async def create_source(
     await db.execute(
         """
         INSERT INTO sources (
-            source_id, name, provider_key, base_url, content_kinds_json,
+            source_id, name, provider_key, base_url, content_kinds_json, roles_json,
             enabled, priority, catalog_priority, stream_priority,
             sync_interval_min, config_json, cookies_status,
             proxy_mode, proxy_profile_id, proxy_media,
             last_sync_at, last_error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 720, ?, 'OK', ?, ?, ?, NULL, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 720, ?, 'OK', ?, ?, ?, NULL, NULL, ?, ?)
         """,
         (
             source_id,
@@ -1686,6 +1866,7 @@ async def create_source(
             body.provider_key,
             cleaned_url or None,
             json.dumps(kinds),
+            json.dumps(roles),
             1 if body.enabled else 0,
             body.priority,
             cat_prio,
@@ -1703,6 +1884,276 @@ async def create_source(
     row = await db.fetchone("SELECT * FROM sources WHERE source_id = ?", (source_id,))
     assert row is not None
     return _serialize_source_row(row, registry)
+
+
+@router.get("/sources/export")
+async def export_sources_config(
+    request: Request,
+    include_proxies: bool = Query(default=True),
+) -> dict[str, Any]:
+    """Export all configured non-demo sources as a sanitized JSON bundle (secrets masked)."""
+    db = request.app.state.db
+    registry = request.app.state.provider_registry
+    rows = await db.fetchall(
+        """
+        SELECT * FROM sources
+        WHERE provider_key != 'seed_demo'
+        ORDER BY COALESCE(catalog_priority, priority) ASC, priority ASC, name ASC
+        """
+    )
+    exported_sources: list[dict[str, Any]] = []
+    for r in rows:
+        item = _serialize_source_row(r, registry, mask_secrets=True)
+        exported_sources.append(
+            {
+                "source_id": item["source_id"],
+                "name": item["name"],
+                "provider_key": item["provider_key"],
+                "base_url": item["base_url"],
+                "content_kinds": item["content_kinds"],
+                "roles": item["roles"],
+                "enabled": item["enabled"],
+                "priority": item["priority"],
+                "catalog_priority": item["catalog_priority"],
+                "stream_priority": item["stream_priority"],
+                "proxy_mode": item["proxy_mode"],
+                "proxy_profile_id": item["proxy_profile_id"],
+                "proxy_media": item["proxy_media"],
+                "config": item["config"],
+            }
+        )
+
+    proxy_profiles_out: list[dict[str, Any]] = []
+    if include_proxies:
+        try:
+            p_rows = await db.fetchall(
+                "SELECT id, name, proxy_url, enabled, is_default FROM proxy_profiles ORDER BY is_default DESC, name ASC"
+            )
+            for pr in p_rows:
+                proxy_profiles_out.append(
+                    {
+                        "id": str(pr["id"]),
+                        "name": str(pr["name"]),
+                        "proxy_url_masked": mask_proxy_url(str(pr["proxy_url"] or "")),
+                        "enabled": bool(int(pr["enabled"])),
+                        "is_default": bool(int(pr["is_default"])),
+                    }
+                )
+        except Exception:
+            proxy_profiles_out = []
+
+    return {
+        "schema_version": 2,
+        "exported_at": now_iso(),
+        "secrets_masked": True,
+        "sources": exported_sources,
+        "proxy_profiles": proxy_profiles_out,
+    }
+
+
+@router.post("/sources/import")
+async def import_sources_config(
+    body: SourcesImportRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Import sources from a JSON bundle, validating URLs/provider keys and preserving existing secrets."""
+    db = request.app.state.db
+    registry = request.app.state.provider_registry
+    allow_priv = request.app.state.settings.allow_private_upstream
+
+    created = 0
+    updated = 0
+    skipped = 0
+    errors: list[str] = []
+    imported_ids: list[str] = []
+    now = now_iso()
+
+    for idx, raw_item in enumerate(body.sources):
+        if not isinstance(raw_item, dict):
+            errors.append(f"Элемент #{idx + 1}: неверный формат объекта")
+            continue
+        pkey = str(raw_item.get("provider_key") or "").strip()
+        if pkey == "seed_demo" or pkey not in PROVIDER_CATALOG_META or registry.get(pkey) is None:
+            errors.append(f"Элемент #{idx + 1}: неподдерживаемый провайдер '{pkey}'")
+            continue
+        name = str(raw_item.get("name") or "").strip()[:120]
+        if not name:
+            errors.append(f"Элемент #{idx + 1}: пустое название источника")
+            continue
+
+        raw_sid = str(raw_item.get("source_id") or "").strip()
+        existing = None
+        if raw_sid:
+            existing = await db.fetchone("SELECT * FROM sources WHERE source_id = ?", (raw_sid,))
+        if existing is None:
+            existing = await db.fetchone(
+                "SELECT * FROM sources WHERE provider_key = ? AND lower(name) = lower(?) LIMIT 1",
+                (pkey, name),
+            )
+
+        if existing is not None and body.mode == "skip_existing":
+            skipped += 1
+            continue
+
+        try:
+            raw_base = str(raw_item.get("base_url") or "").strip()
+            cleaned_base = (
+                _validate_source_url(raw_base, pkey, allow_private_global=allow_priv)
+                if raw_base
+                else ""
+            )
+            incoming_cfg = raw_item.get("config") if isinstance(raw_item.get("config"), dict) else {}
+            if existing is not None:
+                try:
+                    existing_cfg = json.loads(str(existing["config_json"] or "{}"))
+                    if not isinstance(existing_cfg, dict):
+                        existing_cfg = {}
+                except Exception:
+                    existing_cfg = {}
+                incoming_cfg = _preserve_masked_secrets(incoming_cfg, existing_cfg)
+            else:
+                # Strip literal masked placeholders on fresh insert
+                incoming_cfg = _preserve_masked_secrets(incoming_cfg, {})
+
+            cfg = _normalize_source_config(
+                incoming_cfg,
+                pkey,
+                allow_private_global=allow_priv,
+            )
+        except Exception as exc:
+            errors.append(f"'{name}': ошибка валидации URL/конфига ({exc})")
+            continue
+
+        meta = PROVIDER_CATALOG_META.get(pkey, {})
+        raw_kinds = raw_item.get("content_kinds")
+        kinds = (
+            [str(k).strip().upper() for k in raw_kinds if str(k).strip()]
+            if isinstance(raw_kinds, list) and raw_kinds
+            else list(meta.get("default_kinds") or ["MOVIE", "SERIES"])
+        )
+        raw_roles = raw_item.get("roles")
+        roles = _normalize_roles(raw_roles if isinstance(raw_roles, list) else None, pkey)
+
+        try:
+            prio = max(1, min(999, int(raw_item.get("priority", 50))))
+        except Exception:
+            prio = 50
+        try:
+            cat_prio = max(1, min(999, int(raw_item.get("catalog_priority", prio))))
+        except Exception:
+            cat_prio = prio
+        try:
+            stream_prio = max(1, min(999, int(raw_item.get("stream_priority", prio))))
+        except Exception:
+            stream_prio = prio
+
+        enabled = bool(raw_item.get("enabled", True))
+        proxy_mode = str(raw_item.get("proxy_mode") or "direct")
+        if proxy_mode not in ("direct", "proxy", "auto_fallback"):
+            proxy_mode = "direct"
+        proxy_media = bool(raw_item.get("proxy_media", False))
+        proxy_profile_id: str | None = None
+        raw_ppid = str(raw_item.get("proxy_profile_id") or "").strip()
+        if raw_ppid:
+            p_exists = await db.fetchone("SELECT id FROM proxy_profiles WHERE id = ?", (raw_ppid,))
+            if p_exists is not None:
+                proxy_profile_id = raw_ppid
+
+        if existing is not None:
+            sid = str(existing["source_id"])
+            await db.execute(
+                """
+                UPDATE sources
+                SET name = ?, base_url = ?, content_kinds_json = ?, roles_json = ?,
+                    enabled = ?, priority = ?, catalog_priority = ?, stream_priority = ?,
+                    config_json = ?, proxy_mode = ?, proxy_profile_id = ?, proxy_media = ?,
+                    updated_at = ?
+                WHERE source_id = ?
+                """,
+                (
+                    name,
+                    cleaned_base or None,
+                    json.dumps(kinds),
+                    json.dumps(roles),
+                    1 if enabled else 0,
+                    prio,
+                    cat_prio,
+                    stream_prio,
+                    json.dumps(cfg, ensure_ascii=False),
+                    proxy_mode,
+                    proxy_profile_id,
+                    1 if proxy_media else 0,
+                    now,
+                    sid,
+                ),
+            )
+            updated += 1
+            imported_ids.append(sid)
+        else:
+            sid = (
+                raw_sid
+                if (raw_sid and re.fullmatch(r"[A-Za-z0-9._-]{3,64}", raw_sid) and raw_sid != "src_seed_demo")
+                else f"src_{pkey}_{secrets.token_hex(3)}"
+            )
+            await db.execute(
+                """
+                INSERT INTO sources (
+                    source_id, name, provider_key, base_url, content_kinds_json, roles_json,
+                    enabled, priority, catalog_priority, stream_priority,
+                    sync_interval_min, config_json, cookies_status,
+                    proxy_mode, proxy_profile_id, proxy_media,
+                    last_sync_at, last_error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 720, ?, 'OK', ?, ?, ?, NULL, NULL, ?, ?)
+                """,
+                (
+                    sid,
+                    name,
+                    pkey,
+                    cleaned_base or None,
+                    json.dumps(kinds),
+                    json.dumps(roles),
+                    1 if enabled else 0,
+                    prio,
+                    cat_prio,
+                    stream_prio,
+                    json.dumps(cfg, ensure_ascii=False),
+                    proxy_mode,
+                    proxy_profile_id,
+                    1 if proxy_media else 0,
+                    now,
+                    now,
+                ),
+            )
+            created += 1
+            imported_ids.append(sid)
+
+    if created or updated:
+        await db.execute("DELETE FROM stream_cache")
+        _invalidate_ram_cache(request)
+
+    return {
+        "ok": len(errors) == 0,
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+        "imported_source_ids": imported_ids,
+        "errors": errors,
+    }
+
+
+@router.post("/catalog/deduplicate")
+async def deduplicate_catalog_endpoint(
+    request: Request,
+    body: CatalogDeduplicateRequest | None = None,
+) -> dict[str, Any]:
+    """Find and merge duplicate titles in SQLite without losing watch progress, lists, or episodes."""
+    db = request.app.state.db
+    dry_run = bool(body.dry_run) if body is not None else False
+    dedup = TitleDeduplicator()
+    result = await dedup.deduplicate_database(db, dry_run=dry_run)
+    if not dry_run and int(result.get("merged_titles") or 0) > 0:
+        _invalidate_ram_cache(request)
+    return {"ok": True, **result}
 
 
 @router.patch("/sources/{source_id}")
@@ -1750,21 +2201,26 @@ async def patch_source(
     if body.content_kinds is not None:
         updates.append("content_kinds_json = ?")
         params.append(json.dumps(body.content_kinds))
+    if body.roles is not None:
+        roles = _normalize_roles(body.roles, pkey)
+        updates.append("roles_json = ?")
+        params.append(json.dumps(roles))
     if (
         body.config is not None
         or body.rezka_url is not None
         or body.fallback_urls is not None
         or body.rezka_fallback_urls is not None
     ):
+        try:
+            existing_cfg = json.loads(str(existing["config_json"] or "{}"))
+            if not isinstance(existing_cfg, dict):
+                existing_cfg = {}
+        except Exception:
+            existing_cfg = {}
         if body.config is not None:
-            raw_cfg = dict(body.config)
+            raw_cfg = _preserve_masked_secrets(dict(body.config), existing_cfg)
         else:
-            try:
-                raw_cfg = json.loads(str(existing["config_json"] or "{}"))
-                if not isinstance(raw_cfg, dict):
-                    raw_cfg = {}
-            except Exception:
-                raw_cfg = {}
+            raw_cfg = existing_cfg
         cfg = _normalize_source_config(
             raw_cfg,
             pkey,

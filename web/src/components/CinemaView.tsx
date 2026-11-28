@@ -21,6 +21,7 @@ import {
   type YearRangePreset,
 } from '../lib/router';
 import type {
+  CatalogMode,
   CinemaCalendarData,
   CinemaCatalogData,
   CinemaHomeData,
@@ -78,6 +79,7 @@ function MediaPosterCard({ item, onSelect }: { item: TitleCard; onSelect: (card:
     item.is_cached ||
       item.playable_status === 'verified' ||
       item.is_upcoming ||
+      item.release_badge ||
       (item.sources && item.sources.length > 1),
   );
   return (
@@ -110,6 +112,11 @@ function MediaPosterCard({ item, onSelect }: { item: TitleCard; onSelect: (card:
               <span className="px-1.5 py-0.5 rounded-md bg-amber-400/90 text-[#120E04] text-[10px] font-semibold inline-flex items-center gap-0.5">
                 <Clock className="w-2.5 h-2.5" aria-hidden="true" />
                 <span>Скоро</span>
+              </span>
+            )}
+            {item.release_badge && (
+              <span className="px-1.5 py-0.5 rounded-md bg-[#E8A838]/90 text-[#0F1115] text-[10px] font-semibold truncate max-w-[140px]">
+                {item.release_badge}
               </span>
             )}
             {item.sources && item.sources.length > 1 && (
@@ -302,6 +309,8 @@ function EmptyCatalogState({ onOpenSources }: { onOpenSources?: () => void }) {
 
 export function CinemaView({
   profileId,
+  catalogMode: controlledCatalogMode,
+  onCatalogModeChange,
   initialQuery,
   isActive = true,
   onOpenSources,
@@ -309,6 +318,8 @@ export function CinemaView({
   refreshToken = 0,
 }: {
   profileId: string;
+  catalogMode?: CatalogMode;
+  onCatalogModeChange?: (mode: CatalogMode) => void;
   initialQuery?: CatalogQueryState;
   isActive?: boolean;
   onOpenSources?: () => void;
@@ -325,8 +336,25 @@ export function CinemaView({
   const [sortOrder, setSortOrder] = useState<'new' | 'popular' | 'rating'>(initQ.sort);
   const [activeListTab, setActiveListTab] = useState<Exclude<WebListStatus, 'NONE'>>(initQ.listStatus);
   const [langFilter, setLangFilter] = useState<string>(initQ.lang || '');
-  const [playableOnly, setPlayableOnly] = useState<boolean>(initQ.playableOnly ?? true);
+  const [localCatalogMode, setLocalCatalogMode] = useState<CatalogMode>(
+    initQ.catalogMode || (initQ.playableOnly === false ? 'all' : 'smart'),
+  );
+  const catalogMode: CatalogMode =
+    controlledCatalogMode ?? (initQ.catalogMode || localCatalogMode);
+  const [playableOnly, setPlayableOnly] = useState<boolean>(
+    initQ.playableOnly ?? catalogMode !== 'all',
+  );
   const [upcomingOnly, setUpcomingOnly] = useState<boolean>(initQ.upcomingOnly ?? false);
+
+  const handleCatalogModeSelect = useCallback(
+    (nextMode: CatalogMode) => {
+      setLocalCatalogMode(nextMode);
+      setUpcomingOnly(false);
+      setPlayableOnly(nextMode !== 'all');
+      onCatalogModeChange?.(nextMode);
+    },
+    [onCatalogModeChange],
+  );
 
   const [homeData, setHomeData] = useState<CinemaHomeData | null>(null);
   const [catalogData, setCatalogData] = useState<CinemaCatalogData | null>(null);
@@ -357,6 +385,9 @@ export function CinemaView({
     setSortOrder(initialQuery.sort);
     setActiveListTab(initialQuery.listStatus);
     setLangFilter(initialQuery.lang || '');
+    if (initialQuery.catalogMode) {
+      setLocalCatalogMode(initialQuery.catalogMode);
+    }
     setPlayableOnly(initialQuery.playableOnly ?? true);
     setUpcomingOnly(initialQuery.upcomingOnly ?? false);
   }, [
@@ -367,6 +398,7 @@ export function CinemaView({
     initialQuery?.sort,
     initialQuery?.listStatus,
     initialQuery?.lang,
+    initialQuery?.catalogMode,
     initialQuery?.playableOnly,
     initialQuery?.upcomingOnly,
   ]);
@@ -388,6 +420,7 @@ export function CinemaView({
       lang: langFilter,
       playableOnly,
       upcomingOnly,
+      catalogMode,
     });
     const currentUrl = `${window.location.pathname}${window.location.search}`;
     if (currentUrl !== nextUrl && window.location.pathname === '/') {
@@ -404,6 +437,7 @@ export function CinemaView({
     langFilter,
     playableOnly,
     upcomingOnly,
+    catalogMode,
   ]);
 
   const isSearching = searchQuery.trim().length > 0;
@@ -475,6 +509,7 @@ export function CinemaView({
           lang: langFilter || undefined,
           playable_only: upcomingOnly ? false : playableOnly,
           upcoming_only: upcomingOnly,
+          catalog_mode: upcomingOnly ? undefined : catalogMode,
         };
 
         // Phase 1: Instant local SQLite FTS search (0 external network wait)
@@ -544,7 +579,7 @@ export function CinemaView({
       }
 
       if (section === 'HOME') {
-        const h = await api.getCinemaHome(profileId);
+        const h = await api.getCinemaHome(profileId, catalogMode);
         if (!controller.signal.aborted) setHomeData(h);
       } else if (section === 'CALENDAR') {
         const cal = await api.getCinemaCalendar(profileId);
@@ -557,7 +592,7 @@ export function CinemaView({
         }
       } else if (section === 'LISTS') {
         const [h, cat] = await Promise.all([
-          api.getCinemaHome(profileId),
+          api.getCinemaHome(profileId, catalogMode),
           api.getCinemaCatalog(
             { profile_id: profileId, list_status: activeListTab, sort: sortOrder, page: 1, limit: 36 },
             { signal: controller.signal },
@@ -579,6 +614,7 @@ export function CinemaView({
           lang: langFilter || undefined,
           playable_only: upcomingOnly ? false : playableOnly,
           upcoming_only: upcomingOnly,
+          catalog_mode: upcomingOnly ? undefined : catalogMode,
           sort: sortOrder,
           page: 1,
           limit: 36,
@@ -663,6 +699,7 @@ export function CinemaView({
     langFilter,
     playableOnly,
     upcomingOnly,
+    catalogMode,
     sortOrder,
     activeListTab,
     filterSearchItemsByYear,
@@ -685,6 +722,7 @@ export function CinemaView({
         lang: langFilter || undefined,
         playable_only: upcomingOnly ? false : playableOnly,
         upcoming_only: upcomingOnly,
+        catalog_mode: upcomingOnly ? undefined : catalogMode,
         sort: sortOrder,
         source: 'hybrid',
         page: nextPage,
@@ -719,6 +757,7 @@ export function CinemaView({
     langFilter,
     playableOnly,
     upcomingOnly,
+    catalogMode,
     sortOrder,
   ]);
 
@@ -732,9 +771,9 @@ export function CinemaView({
     };
   }, [loadData, isSearching, refreshToken]);
 
-  // Silent background availability probing for visible unknown cards
+  // Silent background availability probing for visible unknown cards (enabled in 'smart' mode)
   useEffect(() => {
-    if (!catalogData || catalogData.items.length === 0 || upcomingOnly) return;
+    if (!catalogData || catalogData.items.length === 0 || upcomingOnly || catalogMode !== 'smart') return;
     const unknownIds = catalogData.items
       .slice(0, 24)
       .filter(
@@ -843,7 +882,48 @@ export function CinemaView({
       {/* HOME SECTION */}
       {!isSearching && section === 'HOME' && homeData && (
         <div className="space-y-9">
+          {/* Quick 3-mode Storefront Switcher on Home */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="group"
+              aria-label="Режим строгости витрины"
+              className="inline-flex items-center p-1 rounded-xl bg-[#181C23] border border-white/[0.08]"
+            >
+              {(
+                [
+                  { id: 'playable_only', label: 'Только с видео' },
+                  { id: 'smart', label: 'Умная витрина' },
+                  { id: 'all', label: 'Весь каталог / Анонсы' },
+                ] as Array<{ id: CatalogMode; label: string }>
+              ).map((m) => {
+                const active = catalogMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => handleCatalogModeSelect(m.id)}
+                    className={`h-7 px-3 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="text-[11px] text-slate-400">
+              {catalogMode === 'playable_only'
+                ? 'Показаны только карточки с готовым видеопотоком или кэшем'
+                : catalogMode === 'smart'
+                  ? 'Скрыты невышедшие релизы и недоступное видео'
+                  : 'Полный каталог, включая будущие анонсы'}
+            </span>
+          </div>
+
           {!homeData.spotlight &&
+            (homeData.ready_releases?.length || 0) === 0 &&
             homeData.continue_watching.length === 0 &&
             homeData.worlds.length === 0 && (
               <EmptyCatalogState onOpenSources={onOpenSources} />
@@ -891,6 +971,24 @@ export function CinemaView({
                   alt={homeData.spotlight.title}
                   className="w-40 h-60 rounded-xl border border-white/15 shadow-2xl"
                 />
+              </div>
+            </section>
+          )}
+
+          {/* Video-First Shelf ("Новинки в доступе прямо сейчас") */}
+          {homeData.ready_releases && homeData.ready_releases.length > 0 && (
+            <section className="space-y-3.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                  <h2 className="text-lg font-semibold text-white">Новинки в доступе прямо сейчас</h2>
+                </div>
+                <span className="text-xs text-slate-400">Готовый поток, кэш или живые торренты</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+                {homeData.ready_releases.map((item) => (
+                  <MediaPosterCard key={`ready-${item.title_id}`} item={item} onSelect={onOpenTitle} />
+                ))}
               </div>
             </section>
           )}
@@ -1279,21 +1377,37 @@ export function CinemaView({
               </div>
 
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setUpcomingOnly(false);
-                    setPlayableOnly((v) => !v);
-                  }}
-                  className={`h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                    playableOnly && !upcomingOnly
-                      ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-300'
-                      : 'bg-[#181C23] border border-white/[0.06] text-slate-300 hover:text-white'
-                  }`}
+                <div
+                  role="group"
+                  aria-label="Режим строгости каталога"
+                  className="inline-flex items-center p-0.5 rounded-lg bg-[#181C23] border border-white/[0.06]"
                 >
-                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Только доступные к просмотру</span>
-                </button>
+                  {(
+                    [
+                      { id: 'playable_only', label: 'Только с видео' },
+                      { id: 'smart', label: 'Умная витрина' },
+                      { id: 'all', label: 'Весь каталог' },
+                    ] as Array<{ id: CatalogMode; label: string }>
+                  ).map((m) => {
+                    const active = !upcomingOnly && catalogMode === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => handleCatalogModeSelect(m.id)}
+                        className={`h-7 px-2.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                          active
+                            ? m.id === 'playable_only'
+                              ? 'bg-emerald-500/25 text-emerald-200 font-semibold'
+                              : 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
 
                 <button
                   type="button"

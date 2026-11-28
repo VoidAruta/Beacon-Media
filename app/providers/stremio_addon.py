@@ -26,6 +26,13 @@ from app.providers.base import (
     is_tv_incompatible_release,
     make_safe_title_id,
 )
+from app.providers.torrents.models import (
+    TorrentCandidateDTO,
+    build_magnet_uri,
+    extract_info_hash,
+    parse_size_to_bytes,
+    parse_torrent_metadata,
+)
 
 logger = logging.getLogger("beacon.provider.stremio_addon")
 
@@ -649,6 +656,120 @@ class StremioAddonProvider(BaseMediaProvider):
             use_proxy=needs_filter,
             needs_codec_filter=needs_filter,
             subtitles=subtitles,
+        )
+
+    @staticmethod
+    def parse_torrent_streams(
+        streams: list[dict[str, Any]],
+        *,
+        source_id: str = "src_stremio",
+        source_name: str = "Stremio Addon",
+    ) -> list[TorrentCandidateDTO]:
+        """Extract P2P infoHash + fileIdx torrent candidates (e.g. Torrentio) without discarding them."""
+        import re as _re
+
+        seeders_re = _re.compile(r"(?:👤|seeders?[:\s]*|S[:\s]+)\s*(\d+)", _re.IGNORECASE)
+        size_re = _re.compile(r"(?:💾\s*)?(\d+(?:[.,]\d+)?\s*(?:TB|TiB|GB|GiB|MB|MiB))", _re.IGNORECASE)
+
+        out: list[TorrentCandidateDTO] = []
+        for s in streams:
+            if not isinstance(s, dict):
+                continue
+            raw_hash = str(s.get("infoHash") or s.get("infohash") or "").strip()
+            if not raw_hash:
+                continue
+            ih = extract_info_hash(raw_hash)
+            if not ih:
+                continue
+
+            file_idx: int | None = None
+            if s.get("fileIdx") is not None:
+                try:
+                    file_idx = max(0, int(s["fileIdx"]))
+                except (TypeError, ValueError):
+                    file_idx = None
+
+            hints = s.get("behaviorHints") or {}
+            name_part = str(s.get("name") or "").strip()
+            title_part = str(s.get("title") or s.get("description") or "").strip()
+            filename_part = str(hints.get("filename") or "").strip()
+            display_title = (
+                filename_part
+                or title_part.splitlines()[0].strip()
+                if (filename_part or title_part)
+                else f"{name_part} ({ih[:8]})"
+            )
+            full_blob = f"{name_part} {title_part} {filename_part}".strip()
+
+            m_seed = seeders_re.search(full_blob)
+            seeders = int(m_seed.group(1)) if m_seed else 1
+            size_bytes = int(hints.get("videoSize") or 0)
+            if size_bytes <= 0:
+                m_sz = size_re.search(full_blob)
+                if m_sz:
+                    size_bytes = parse_size_to_bytes(m_sz.group(1))
+
+            sources_list = s.get("sources") if isinstance(s.get("sources"), list) else None
+            magnet = build_magnet_uri(ih, display_name=display_title, trackers=sources_list)
+            meta = parse_torrent_metadata(full_blob)
+            out.append(
+                TorrentCandidateDTO(
+                    title=display_title[:240],
+                    source_id=source_id,
+                    source_name=source_name,
+                    provider_key="stremio_addon",
+                    magnet=magnet,
+                    info_hash=ih,
+                    file_idx=file_idx,
+                    size_bytes=size_bytes,
+                    seeders=seeders,
+                    peers=0,
+                    quality=meta["quality"],
+                    resolution_height=meta["resolution_height"],
+                    audio_tags=meta["audio_tags"],
+                    is_raw_original=meta["is_raw_original"],
+                    season=meta["season"],
+                    episode=meta["episode"],
+                    tracker=name_part or source_name,
+                )
+            )
+        out.sort(key=lambda c: (c.seeders, c.resolution_height, c.size_bytes), reverse=True)
+        return out
+
+    async def fetch_torrent_candidates(
+        self,
+        ctx: PlaybackContextDTO,
+        *,
+        source_name: str = "Stremio Addon",
+    ) -> list[TorrentCandidateDTO]:
+        """Query Stremio /stream endpoint and return any infoHash/fileIdx torrent candidates."""
+        manifest_url = (
+            ctx.source_base_url or str(ctx.source_config.get("manifest_url") or "")
+        ).strip()
+        root = normalize_addon_root(manifest_url)
+        if not root:
+            return []
+
+        stremio_type = "movie" if ctx.content_type == "MOVIE" else "series"
+        stremio_id = self._build_stremio_id(ctx)
+        url = f"{root}/stream/{stremio_type}/{quote(stremio_id)}.json"
+
+        client = self._require_http_client(ctx.source_config)
+        owns = self._owns_http_client(client)
+        try:
+            resp = await client.get(url, timeout=7.0)
+            if resp.status_code >= 400:
+                return []
+            payload = resp.json()
+        finally:
+            if owns:
+                await client.aclose()
+
+        streams = payload.get("streams") or []
+        return self.parse_torrent_streams(
+            streams,
+            source_id=ctx.source_id or "src_stremio",
+            source_name=source_name,
         )
 
     @staticmethod

@@ -70,24 +70,28 @@ test('parses /curator and /settings routes with sub-tabs', () => {
   assert.deepEqual(parseAppRoute('/settings', '?section=cache'), { name: 'settings', section: 'cache' });
   assert.deepEqual(parseAppRoute('/settings', '?section=content'), { name: 'settings', section: 'content' });
   assert.deepEqual(parseAppRoute('/settings', '?section=network'), { name: 'settings', section: 'network' });
+  assert.deepEqual(parseAppRoute('/settings', '?section=torrents'), { name: 'settings', section: 'torrents' });
   assert.equal(buildSettingsUrl('devices'), '/settings');
   assert.equal(buildSettingsUrl('profiles'), '/settings?section=profiles');
   assert.equal(buildSettingsUrl('content'), '/settings?section=content');
   assert.equal(buildSettingsUrl('network'), '/settings?section=network');
+  assert.equal(buildSettingsUrl('torrents'), '/settings?section=torrents');
 });
 
-test('round-trips language, playableOnly, and upcomingOnly filters in catalog URL', () => {
+test('round-trips language, playableOnly, upcomingOnly, and catalogMode filters in catalog URL', () => {
   const url = buildCatalogUrl({
     tab: 'MOVIE',
     lang: 'eu',
     playableOnly: false,
     upcomingOnly: true,
+    catalogMode: 'all',
   });
-  assert.equal(url, '/?tab=movie&lang=eu&playable=0&upcoming=1');
+  assert.equal(url, '/?tab=movie&lang=eu&playable=0&upcoming=1&cmode=all');
   const parsed = parseCatalogQuery(url.slice(1));
   assert.equal(parsed.tab, 'MOVIE');
   assert.equal(parsed.lang, 'eu');
   assert.equal(parsed.playableOnly, false);
   assert.equal(parsed.upcomingOnly, true);
+  assert.equal(parsed.catalogMode, 'all');
 });
 

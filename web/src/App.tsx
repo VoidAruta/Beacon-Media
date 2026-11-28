@@ -26,7 +26,15 @@ import {
   type CatalogQueryState,
   type SettingsSection,
 } from './lib/router';
-import type { CuratorTab, SystemMetrics, TitleCard, WebProfileInfo } from './types';
+import type {
+  CatalogMode,
+  CuratorTab,
+  SystemMetrics,
+  TitleCard,
+  TorrentCandidate,
+  TorrentResolveResult,
+  WebProfileInfo,
+} from './types';
 
 function readInitialRoute(): AppRoute {
   if (typeof window === 'undefined') {
@@ -59,15 +67,38 @@ export default function App() {
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const [optimisticTitleCard, setOptimisticTitleCard] = useState<TitleCard | null>(null);
 
-  // Global VOD player state
+  // Global VOD & TorrServer player state
   const [vodPlay, setVodPlay] = useState<{
     titleId: string;
     episodeId: string;
     studioName?: string;
     audioType?: 'DUB' | 'SUB' | 'ORIGINAL';
   } | null>(null);
+  const [torrentPlay, setTorrentPlay] = useState<{
+    resolved: TorrentResolveResult;
+    titleId: string;
+    displayTitle: string;
+    displaySubtitle: string;
+    candidate: TorrentCandidate;
+    season?: number;
+    episode?: number;
+  } | null>(null);
   const [cinemaRefreshToken, setCinemaRefreshToken] = useState(0);
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
+
+  const activeProfile = profiles.find((p) => p.profile_id === activeProfileId) || profiles[0] || null;
+
+  const handleCatalogModeChange = useCallback(
+    (nextMode: CatalogMode) => {
+      setProfiles((prev) =>
+        prev.map((p) => (p.profile_id === activeProfileId ? { ...p, catalog_mode: nextMode } : p)),
+      );
+      void api
+        .updateProfile(activeProfileId, { catalog_mode: nextMode })
+        .catch(() => {});
+    },
+    [activeProfileId],
+  );
 
   const savedCatalogScrollRef = useRef<number>(0);
   const savedCatalogUrlRef = useRef<string>('/');
@@ -554,6 +585,8 @@ export default function App() {
             <div className={titleTarget ? 'hidden' : ''}>
               <CinemaView
                 profileId={activeProfileId}
+                catalogMode={activeProfile?.catalog_mode}
+                onCatalogModeChange={handleCatalogModeChange}
                 initialQuery={catalogQuery}
                 isActive={route.name === 'catalog'}
                 onOpenSources={() => openCurator('sources')}
@@ -570,6 +603,7 @@ export default function App() {
                 onOpenRelated={openTitlePage}
                 onListChanged={() => setCinemaRefreshToken((n) => n + 1)}
                 onPlayEpisode={(opts) => setVodPlay(opts)}
+                onPlayTorrent={(opts) => setTorrentPlay(opts)}
               />
             )}
           </>
@@ -587,6 +621,16 @@ export default function App() {
           profileId={activeProfileId}
           onClose={() => setVodPlay(null)}
           onProgressSaved={() => setCinemaRefreshToken((n) => n + 1)}
+        />
+      )}
+
+      {/* Global TorrServer Torrent Player Modal */}
+      {torrentPlay && (
+        <VideoPlayerModal
+          mode="torrent"
+          torrentData={torrentPlay}
+          profileId={activeProfileId}
+          onClose={() => setTorrentPlay(null)}
         />
       )}
     </div>

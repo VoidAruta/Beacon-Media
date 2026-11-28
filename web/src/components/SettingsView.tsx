@@ -3,10 +3,12 @@ import {
   Cast,
   Check,
   FolderSearch,
+  GitMerge,
   Globe,
   HardDrive,
   Laptop,
   Loader2,
+  Magnet,
   Pencil,
   Plus,
   RefreshCw,
@@ -24,6 +26,7 @@ import type {
   CachedEpisodeRecord,
   CacheSettingsInfo,
   ContentFilterSettings,
+  DeduplicateResult,
   DeviceInfo,
   LanguageOption,
   MediaSourceInfo,
@@ -31,6 +34,7 @@ import type {
   ProxyMode,
   ProxyProfile,
   ProxyTestResult,
+  TorrServerTestResult,
   WebProfileInfo,
 } from '../types';
 
@@ -98,6 +102,8 @@ export function SettingsView({
   const [minFreeGbInput, setMinFreeGbInput] = useState('5');
   const [autoCleanup24h, setAutoCleanup24h] = useState(true);
   const [cacheBusy, setCacheBusy] = useState(false);
+  const [dedupBusy, setDedupBusy] = useState(false);
+  const [dedupResult, setDedupResult] = useState<DeduplicateResult | null>(null);
 
   // Languages & Content Filter state (global harvester + per-profile)
   const [contentFilter, setContentFilter] = useState<ContentFilterSettings | null>(null);
@@ -138,6 +144,19 @@ export function SettingsView({
   const [proxyTestResults, setProxyTestResults] = useState<Record<string, ProxyTestResult>>({});
   const [draftTestResult, setDraftTestResult] = useState<ProxyTestResult | null>(null);
   const [savingSourceRouteId, setSavingSourceRouteId] = useState<string | null>(null);
+
+  // Torrent Engine (TorrServer) state
+  const [tsEnabled, setTsEnabled] = useState(false);
+  const [tsUrl, setTsUrl] = useState('');
+  const [tsUsername, setTsUsername] = useState('');
+  const [tsPassword, setTsPassword] = useState('');
+  const [tsMaxTorrents, setTsMaxTorrents] = useState('10');
+  const [tsAutoCleanup, setTsAutoCleanup] = useState(true);
+  const [tsPreferRemux, setTsPreferRemux] = useState(false);
+  const [tsFfmpegAvailable, setTsFfmpegAvailable] = useState(false);
+  const [tsSaving, setTsSaving] = useState(false);
+  const [tsTesting, setTsTesting] = useState(false);
+  const [tsTestRes, setTsTestRes] = useState<TorrServerTestResult | null>(null);
 
   const notify = useCallback((kind: 'ok' | 'err', text: string) => {
     setBanner({ kind, text });
@@ -221,6 +240,22 @@ export function SettingsView({
     }
   }, [notify]);
 
+  const loadTorrServer = useCallback(async () => {
+    try {
+      const cfg = await api.getTorrServerSettings();
+      setTsEnabled(Boolean(cfg.enabled));
+      setTsUrl(cfg.url || '');
+      setTsUsername(cfg.username || '');
+      setTsPassword(cfg.password || '');
+      setTsMaxTorrents(String(cfg.max_torrents ?? 10));
+      setTsAutoCleanup(Boolean(cfg.auto_cleanup));
+      setTsPreferRemux(Boolean(cfg.prefer_remux_for_mkv));
+      setTsFfmpegAvailable(Boolean(cfg.ffmpeg_available));
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось загрузить настройки TorrServer');
+    }
+  }, [notify]);
+
   useEffect(() => {
     if (activeSection === 'devices') {
       void loadDevices();
@@ -230,8 +265,10 @@ export function SettingsView({
       void loadContentFilter();
     } else if (activeSection === 'network') {
       void loadNetwork();
+    } else if (activeSection === 'torrents') {
+      void loadTorrServer();
     }
-  }, [activeSection, loadDevices, loadCache, loadContentFilter, loadNetwork]);
+  }, [activeSection, loadDevices, loadCache, loadContentFilter, loadNetwork, loadTorrServer]);
 
   async function handleCreateDevice(e: FormEvent) {
     e.preventDefault();
@@ -425,6 +462,34 @@ export function SettingsView({
     }
   }
 
+  async function handleDeduplicateCatalog(dryRun: boolean) {
+    setDedupBusy(true);
+    setBanner(null);
+    try {
+      const res = await api.deduplicateCatalog(dryRun);
+      setDedupResult(res);
+      if (dryRun) {
+        notify(
+          'ok',
+          res.duplicate_groups > 0
+            ? `Найдено групп дублей: ${res.duplicate_groups} (карточек к склейке: ${res.merged_titles})`
+            : `Проверено карточек: ${res.scanned_titles} — дубликатов не найдено`,
+        );
+      } else {
+        notify(
+          'ok',
+          res.merged_titles > 0
+            ? `Склеено дубликатов: ${res.merged_titles}, перепривязано серий: ${res.relinked_episodes}`
+            : `Проверено карточек: ${res.scanned_titles} — база уже чиста`,
+        );
+      }
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Ошибка дедупликации каталога');
+    } finally {
+      setDedupBusy(false);
+    }
+  }
+
   function toggleLangInList(list: string[], code: string): string[] {
     return list.includes(code) ? list.filter((c) => c !== code) : [...list, code];
   }
@@ -583,6 +648,50 @@ export function SettingsView({
     }
   }
 
+  async function handleSaveTorrServer(e: FormEvent) {
+    e.preventDefault();
+    setTsSaving(true);
+    setBanner(null);
+    try {
+      const saved = await api.updateTorrServerSettings({
+        enabled: tsEnabled || Boolean(tsUrl.trim()),
+        url: tsUrl.trim(),
+        username: tsUsername.trim(),
+        password: tsPassword,
+        max_torrents: Math.max(1, Math.min(200, Number(tsMaxTorrents) || 10)),
+        auto_cleanup: tsAutoCleanup,
+        prefer_remux_for_mkv: tsPreferRemux,
+      });
+      setTsEnabled(saved.enabled);
+      setTsUrl(saved.url);
+      setTsPassword(saved.password);
+      setTsFfmpegAvailable(Boolean(saved.ffmpeg_available));
+      notify('ok', 'Настройки TorrServer сохранены');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось сохранить настройки TorrServer');
+    } finally {
+      setTsSaving(false);
+    }
+  }
+
+  async function handleTestTorrServer() {
+    setTsTesting(true);
+    setTsTestRes(null);
+    try {
+      const res = await api.testTorrServer({
+        url: tsUrl.trim() || undefined,
+        username: tsUsername.trim() || undefined,
+        password: tsPassword || undefined,
+      });
+      setTsTestRes(res);
+      notify(res.ok ? 'ok' : 'err', res.message);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Ошибка проверки TorrServer');
+    } finally {
+      setTsTesting(false);
+    }
+  }
+
   function renderDeviceIcon(type?: PairedDeviceType) {
     if (type === 'MOBILE') return <Smartphone className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />;
     if (type === 'WEB_BROWSER') return <Laptop className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />;
@@ -651,6 +760,18 @@ export function SettingsView({
           </button>
           <button
             type="button"
+            onClick={() => onSectionChange('torrents')}
+            className={`h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              activeSection === 'torrents'
+                ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Magnet className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Торрент-движок</span>
+          </button>
+          <button
+            type="button"
             onClick={() => onSectionChange('cache')}
             className={`h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
               activeSection === 'cache'
@@ -659,7 +780,7 @@ export function SettingsView({
             }`}
           >
             <HardDrive className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Офлайн-кэш</span>
+            <span>Кэш и база</span>
           </button>
         </div>
       </div>
@@ -1559,7 +1680,154 @@ export function SettingsView({
         </div>
       )}
 
-      {/* TAB 5: Офлайн-кэш */}
+      {/* TAB 5: Торрент-движок (TorrServer) */}
+      {activeSection === 'torrents' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleSaveTorrServer}
+            className="rounded-2xl bg-[#181C23] border border-white/[0.08] p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                  <Magnet className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />
+                  <span>Движок стриминга TorrServer</span>
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Мгновенный стриминг торрент-раздач из Torznab, JacRed, Nyaa RSS и Stremio infoHash без предварительного скачивания.
+                </p>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-mono ${
+                  tsFfmpegAvailable
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : 'bg-white/[0.06] text-slate-400'
+                }`}
+              >
+                {tsFfmpegAvailable ? 'FFmpeg: найден (ремукс AC3/DTS → AAC)' : 'FFmpeg: не установлен'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Адрес TorrServer (`torrserver_url`)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={tsUrl}
+                    onChange={(e) => {
+                      setTsUrl(e.target.value);
+                      setTsTestRes(null);
+                    }}
+                    placeholder="http://127.0.0.1:8090 или http://192.168.1.50:8090"
+                    className="flex-1 h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white font-mono placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+                  />
+                  <button
+                    type="button"
+                    disabled={tsTesting || !tsUrl.trim()}
+                    onClick={() => void handleTestTorrServer()}
+                    className="h-10 px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/15 disabled:opacity-45 text-xs text-slate-100 whitespace-nowrap cursor-pointer"
+                  >
+                    {tsTesting ? 'Проверка /echo...' : 'Проверить /echo'}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Логин Basic Auth (опционально)
+                </label>
+                <input
+                  type="text"
+                  value={tsUsername}
+                  onChange={(e) => setTsUsername(e.target.value)}
+                  placeholder="admin"
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Пароль Basic Auth (опционально)
+                </label>
+                <input
+                  type="password"
+                  value={tsPassword}
+                  onChange={(e) => setTsPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Лимит хранения торрентов (автоудаление старых)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={tsMaxTorrents}
+                  onChange={(e) => setTsMaxTorrents(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-[#E8A838]"
+                />
+              </div>
+            </div>
+
+            {tsTestRes && (
+              <div
+                className={`px-3.5 py-2 rounded-xl border text-xs font-mono ${
+                  tsTestRes.ok
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-red-500/10 border-red-500/30 text-red-300'
+                }`}
+              >
+                {tsTestRes.message}
+              </div>
+            )}
+
+            <div className="space-y-2 pt-1">
+              <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={tsAutoCleanup}
+                  onChange={(e) => setTsAutoCleanup(e.target.checked)}
+                  className="accent-[#E8A838] w-4 h-4"
+                />
+                <span>Автоматически удалять самые старые торренты при превышении лимита</span>
+              </label>
+
+              <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!tsFfmpegAvailable}
+                  checked={tsPreferRemux}
+                  onChange={(e) => setTsPreferRemux(e.target.checked)}
+                  className="accent-[#E8A838] w-4 h-4 disabled:opacity-45"
+                />
+                <span>
+                  Автоматически включать аудио-ремукс (`ffmpeg -c:v copy -c:a aac`) для `.mkv` в браузере
+                </span>
+              </label>
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="submit"
+                disabled={tsSaving}
+                className="h-9 px-4 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{tsSaving ? 'Сохранение...' : 'Сохранить настройки TorrServer'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* TAB 6: Офлайн-кэш */}
       {activeSection === 'cache' && (
         <div className="space-y-6">
           <form
@@ -1647,6 +1915,79 @@ export function SettingsView({
               </button>
             </div>
           </form>
+
+          {/* Database Deduplication & Entity Resolution */}
+          <div className="rounded-2xl bg-[#181C23] border border-white/[0.08] p-5 space-y-3.5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                  <GitMerge className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />
+                  <span>Дедупликация каталога (Entity Resolution)</span>
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Находит и объединяет дубли карточек по IMDb, MAL/AniList, TMDB, Kinopoisk и названию+году. История просмотра, списки и серии сохраняются на канонической карточке.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={dedupBusy}
+                  onClick={() => void handleDeduplicateCatalog(true)}
+                  className="h-9 px-3 rounded-xl bg-white/[0.06] hover:bg-white/12 disabled:opacity-50 text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {dedupBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FolderSearch className="w-3.5 h-3.5 text-[#E8A838]" />
+                  )}
+                  <span>Проверить базу</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={dedupBusy}
+                  onClick={() => void handleDeduplicateCatalog(false)}
+                  className="h-9 px-4 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <GitMerge className="w-3.5 h-3.5" />
+                  <span>{dedupBusy ? 'Склейка...' : 'Найти и склеить дубли в базе'}</span>
+                </button>
+              </div>
+            </div>
+
+            {dedupResult && (
+              <div className="rounded-xl bg-[#0F1115] border border-white/[0.08] p-3.5 space-y-2">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums">
+                  <span className="text-slate-300">
+                    Проверено карточек: <strong className="text-white">{dedupResult.scanned_titles}</strong>
+                  </span>
+                  <span className="text-slate-300">
+                    Групп дублей: <strong className="text-[#E8A838]">{dedupResult.duplicate_groups}</strong>
+                  </span>
+                  <span className="text-slate-300">
+                    {dedupResult.dry_run ? 'К склейке' : 'Склеено'}:{' '}
+                    <strong className="text-emerald-400">{dedupResult.merged_titles}</strong>
+                  </span>
+                  {!dedupResult.dry_run && (
+                    <span className="text-slate-300">
+                      Серий перепривязано:{' '}
+                      <strong className="text-white">{dedupResult.relinked_episodes}</strong>
+                    </span>
+                  )}
+                </div>
+                {dedupResult.samples && dedupResult.samples.length > 0 && (
+                  <div className="space-y-1 pt-1 border-t border-white/[0.06] max-h-36 overflow-y-auto">
+                    {dedupResult.samples.slice(0, 8).map((s, idx) => (
+                      <div key={`${s.duplicate_title_id}-${idx}`} className="text-[11px] text-slate-400">
+                        <span className="text-slate-200">{s.duplicate_title}</span> →{' '}
+                        <span className="text-[#F2B84B]">{s.canonical_title}</span>{' '}
+                        <span className="font-mono text-[10px] text-slate-500">({s.reason})</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="space-y-2.5">
             <h2 className="text-sm font-semibold text-slate-300">

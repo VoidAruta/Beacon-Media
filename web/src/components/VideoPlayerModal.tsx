@@ -3,7 +3,9 @@ import Hls from 'hls.js';
 import {
   Cast,
   Check,
+  Copy,
   Download,
+  ExternalLink,
   FastForward,
   HardDrive,
   ListVideo,
@@ -22,11 +24,29 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatDuration } from '../lib/api';
-import type { DeviceInfo, ResolvedPlayback, SubtitleTrack, TitleDetail } from '../types';
+import type {
+  DeviceInfo,
+  ResolvedPlayback,
+  SubtitleTrack,
+  TitleDetail,
+  TorrentCandidate,
+  TorrentResolveResult,
+  TorrServerFile,
+} from '../types';
+
+export interface TorrentPlayerLaunchData {
+  resolved: TorrentResolveResult;
+  titleId: string;
+  displayTitle: string;
+  displaySubtitle: string;
+  candidate: TorrentCandidate;
+  season?: number;
+  episode?: number;
+}
 
 interface VideoPlayerModalProps {
-  /** Either VOD playback request (titleId + episodeId) or direct live TV stream */
-  mode: 'vod' | 'live';
+  /** Either VOD playback request (titleId + episodeId), live TV stream, or TorrServer stream */
+  mode: 'vod' | 'live' | 'torrent';
   titleId?: string;
   episodeId?: string;
   initialStudio?: string;
@@ -38,6 +58,7 @@ interface VideoPlayerModalProps {
     stream_url: string;
     current_program?: string | null;
   };
+  torrentData?: TorrentPlayerLaunchData;
   onClose: () => void;
   onProgressSaved?: () => void;
 }
@@ -204,6 +225,41 @@ export function VideoPlayerModal({
 
   // Manual offline cache action state
   const [cacheBusy, setCacheBusy] = useState(false);
+
+  // TorrServer torrent streaming state
+  const [torrentResolved, setTorrentResolved] = useState<TorrentResolveResult | null>(
+    torrentData?.resolved ?? null,
+  );
+  const [torrentFileId, setTorrentFileId] = useState<number>(
+    torrentData?.resolved.selected_file_id ?? 1,
+  );
+  const [useAudioRemux, setUseAudioRemux] = useState<boolean>(false);
+  const [torrentSwitching, setTorrentSwitching] = useState<boolean>(false);
+  const [torrentFilesDrawerOpen, setTorrentFilesDrawerOpen] = useState<boolean>(false);
+  const [externalMenuOpen, setExternalMenuOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (mode !== 'torrent' || !torrentData) return;
+    setTorrentResolved(torrentData.resolved);
+    setTorrentFileId(torrentData.resolved.selected_file_id);
+    setUseAudioRemux(torrentData.resolved.stream_url.includes('/torrents/remux'));
+    setStreamError(null);
+    setLoading(false);
+  }, [mode, torrentData]);
+
+  const torrentVideoFiles: TorrServerFile[] = useMemo(() => {
+    const allFiles = torrentResolved?.files || [];
+    const vids = allFiles.filter((f) => f.is_video);
+    return vids.length > 0 ? vids : allFiles;
+  }, [torrentResolved]);
+
+  const activeTorrentFile = useMemo(
+    () =>
+      torrentResolved?.files.find((f) => f.id === torrentFileId) ||
+      torrentResolved?.selected_file ||
+      null,
+    [torrentResolved, torrentFileId],
+  );
 
   // Live refs so the single 2.5s HUD auto-hide timer never depends on currentTime
   const playingRef = useRef(playing);
@@ -406,7 +462,61 @@ export function VideoPlayerModal({
   }, [mode, activeTitleId, currentEpId, selectedStudio, selectedAudioType, quality, profileId]);
 
   const activeStreamUrl =
-    mode === 'live' ? liveChannel?.stream_url || '' : playback?.stream_url || '';
+    mode === 'live'
+      ? liveChannel?.stream_url || ''
+      : mode === 'torrent'
+        ? useAudioRemux && torrentResolved?.remux_url
+          ? torrentResolved.remux_url
+          : torrentResolved?.stream_url || torrentResolved?.proxy_stream_url || ''
+        : playback?.stream_url || '';
+
+  const handleSwitchTorrentFile = useCallback(
+    async (file: TorrServerFile) => {
+      if (mode !== 'torrent' || !torrentData) return;
+      setTorrentSwitching(true);
+      setStreamError(null);
+      try {
+        const res = await api.resolveTorrentPlayback({
+          link:
+            torrentData.candidate.link ||
+            torrentData.candidate.magnet ||
+            torrentData.candidate.torrent_url ||
+            torrentResolved?.info_hash ||
+            torrentData.candidate.info_hash ||
+            '',
+          title_id: torrentData.titleId,
+          title: torrentData.displayTitle,
+          selected_file_id: file.id,
+          season: file.season ?? torrentData.season,
+          episode: file.episode ?? torrentData.episode,
+        });
+        setTorrentResolved(res);
+        setTorrentFileId(file.id);
+        setTorrentFilesDrawerOpen(false);
+        showToast(`Файл: ${file.name}`);
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Не удалось переключить файл в торренте');
+      } finally {
+        setTorrentSwitching(false);
+      }
+    },
+    [mode, torrentData, torrentResolved?.info_hash, showToast],
+  );
+
+  const handleCopyTorrentLink = useCallback(async () => {
+    const rawLink =
+      torrentResolved?.external_links?.http ||
+      (typeof window !== 'undefined' && activeStreamUrl.startsWith('/')
+        ? `${window.location.origin}${activeStreamUrl}`
+        : activeStreamUrl);
+    if (!rawLink) return;
+    try {
+      await navigator.clipboard.writeText(rawLink);
+      showToast('HTTP-ссылка скопирована');
+    } catch {
+      showToast(rawLink);
+    }
+  }, [torrentResolved?.external_links?.http, activeStreamUrl, showToast]);
 
   // Mount hls.js or native playback on <video>
   useEffect(() => {
@@ -1099,6 +1209,15 @@ export function VideoPlayerModal({
               setDuration(v.duration);
             }
           }}
+          onError={() => {
+            if (mode === 'torrent') {
+              setStreamError(
+                useAudioRemux
+                  ? 'Браузер не смог воспроизвести этот торрент-поток. Откройте его во внешнем плеере (VLC / MX).'
+                  : 'MKV или аудиокодек (AC3/DTS) не поддерживается браузером. Включите «Ремукс аудио (AAC)» или откройте поток во внешнем плеере.',
+              );
+            }
+          }}
           onEnded={() => {
             void persistProgress(true);
             if (mode === 'vod' && autoNextEpisode && playback?.next_episode) {
@@ -1107,18 +1226,56 @@ export function VideoPlayerModal({
           }}
         />
 
-        {loading && (
+        {(loading || torrentSwitching) && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/50 backdrop-blur-sm pointer-events-none">
             <div className="px-4 py-2 rounded-full bg-black/60 border border-white/10 text-xs text-slate-200">
-              Загрузка потока...
+              {torrentSwitching ? 'Переключение файла в TorrServer...' : 'Загрузка потока...'}
             </div>
           </div>
         )}
 
-        {streamError && !loading && (
-          <div className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none">
-            <div className="max-w-md bg-black/75 backdrop-blur-md border border-white/10 rounded-2xl p-5 text-center space-y-2">
+        {streamError && !loading && !torrentSwitching && (
+          <div
+            className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none"
+          >
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              onPointerUp={(e) => e.stopPropagation()}
+              className="pointer-events-auto max-w-md bg-black/85 backdrop-blur-md border border-white/15 rounded-2xl p-5 text-center space-y-3"
+            >
               <p className="text-sm font-medium text-amber-300">{streamError}</p>
+              {mode === 'torrent' && torrentResolved && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  {torrentResolved.ffmpeg_available && torrentResolved.remux_url && !useAudioRemux && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStreamError(null);
+                        setUseAudioRemux(true);
+                        showToast('Включён ремукс аудио в AAC');
+                      }}
+                      className="h-8 px-3 rounded-lg bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                    >
+                      Ремукс аудио (AAC)
+                    </button>
+                  )}
+                  <a
+                    href={torrentResolved.external_links.vlc}
+                    className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Открыть в VLC</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyTorrentLink()}
+                    className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Копировать HTTP</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -1166,7 +1323,11 @@ export function VideoPlayerModal({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h2 className="text-sm sm:text-base font-semibold text-white truncate drop-shadow">
-              {mode === 'live' ? liveChannel?.name : playback?.display_title || 'Загрузка...'}
+              {mode === 'live'
+                ? liveChannel?.name
+                : mode === 'torrent'
+                  ? torrentData?.displayTitle || torrentData?.candidate.title || 'Торрент-поток'
+                  : playback?.display_title || 'Загрузка...'}
             </h2>
             {playback?.is_cached && (
               <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/30 text-[10px] font-medium text-emerald-300 shrink-0 flex items-center gap-1">
@@ -1174,11 +1335,18 @@ export function VideoPlayerModal({
                 <span>Кэш</span>
               </span>
             )}
+            {mode === 'torrent' && (
+              <span className="px-2 py-0.5 rounded-full bg-[#E8A838]/20 border border-[#E8A838]/40 text-[10px] font-medium text-[#F2B84B] shrink-0">
+                {useAudioRemux ? 'TorrServer · AAC Remux' : 'TorrServer'}
+              </span>
+            )}
           </div>
           <p className="text-xs text-slate-300/90 truncate drop-shadow">
             {mode === 'live'
               ? liveChannel?.current_program || 'Прямой эфир'
-              : `${playback?.display_subtitle || ''}${playback?.audio_label ? ` · ${playback.audio_label}` : ''}`}
+              : mode === 'torrent'
+                ? `${torrentData?.displaySubtitle || ''} · ${activeTorrentFile?.name || torrentData?.candidate.title || ''}`
+                : `${playback?.display_subtitle || ''}${playback?.audio_label ? ` · ${playback.audio_label}` : ''}`}
           </p>
         </div>
 
@@ -1212,7 +1380,7 @@ export function VideoPlayerModal({
         }`}
       >
         {/* Slim Progress Bar with Hover Timestamp Preview + Smooth Pointer Drag Scrubbing + OP/ED ticks */}
-        {mode === 'vod' && (
+        {mode !== 'live' && (
           <div
             ref={progressBarRef}
             className="relative group/bar py-2.5 cursor-pointer touch-none"
@@ -1333,15 +1501,105 @@ export function VideoPlayerModal({
               </div>
             </div>
 
-            {mode === 'vod' && (
+            {mode !== 'live' && (
               <span className="text-xs font-mono tabular-nums text-slate-200/90">
                 {formatDuration(Math.floor(currentTime))} / {formatDuration(Math.floor(effDur))}
               </span>
             )}
           </div>
 
-          {/* Right compact icons: Seasons & Episodes drawer, Gear Settings (incl. Cast), PiP, Fullscreen */}
+          {/* Right compact icons: Seasons & Episodes drawer / Torrent Pack files / External Player / Remux / Gear Settings / PiP / Fullscreen */}
           <div className="relative flex items-center gap-1.5">
+            {mode === 'torrent' && torrentResolved && (
+              <>
+                {torrentResolved.ffmpeg_available && torrentResolved.remux_url && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStreamError(null);
+                      setUseAudioRemux((v) => !v);
+                      showToast(!useAudioRemux ? 'Ремукс аудио в AAC включён' : 'Оригинальный торрент-поток');
+                    }}
+                    className={`h-9 px-3 rounded-full backdrop-blur-md border text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                      useAudioRemux
+                        ? 'bg-[#E8A838] text-[#0F1115] border-[#E8A838] font-semibold'
+                        : 'bg-black/45 border-white/10 hover:bg-white/15 text-slate-100'
+                    }`}
+                  >
+                    {useAudioRemux ? 'AAC Ремукс' : 'Оригинал'}
+                  </button>
+                )}
+
+                {torrentVideoFiles.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTorrentFilesDrawerOpen((o) => !o);
+                      setExternalMenuOpen(false);
+                      setSettingsOpen(false);
+                    }}
+                    className={`h-9 px-3 rounded-full backdrop-blur-md border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                      torrentFilesDrawerOpen
+                        ? 'bg-[#E8A838] text-[#0F1115] border-[#E8A838] font-semibold'
+                        : 'bg-black/45 border-white/10 hover:bg-white/15 text-slate-100'
+                    }`}
+                  >
+                    <ListVideo className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span className="hidden sm:inline">Файлы ({torrentVideoFiles.length})</span>
+                  </button>
+                )}
+
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExternalMenuOpen((o) => !o);
+                      setTorrentFilesDrawerOpen(false);
+                      setSettingsOpen(false);
+                    }}
+                    className={`h-9 px-3 rounded-full backdrop-blur-md border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                      externalMenuOpen
+                        ? 'bg-[#E8A838] text-[#0F1115] border-[#E8A838] font-semibold'
+                        : 'bg-black/45 border-white/10 hover:bg-white/15 text-slate-100'
+                    }`}
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span className="hidden sm:inline">Внешний плеер</span>
+                  </button>
+
+                  {externalMenuOpen && (
+                    <div className="absolute right-0 bottom-11 w-64 p-2.5 rounded-2xl bg-[#12161E]/95 backdrop-blur-xl border border-white/12 shadow-2xl space-y-1.5 text-xs z-30">
+                      <div className="px-2 py-1 text-[11px] font-medium text-slate-400">
+                        Открыть во внешнем плеере
+                      </div>
+                      <a
+                        href={torrentResolved.external_links.vlc}
+                        className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white flex items-center justify-between"
+                      >
+                        <span>VLC (vlc://)</span>
+                        <ExternalLink className="w-3.5 h-3.5 text-[#E8A838]" />
+                      </a>
+                      <a
+                        href={torrentResolved.external_links.intent}
+                        className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white flex items-center justify-between"
+                      >
+                        <span>Android (VLC / MX Player)</span>
+                        <ExternalLink className="w-3.5 h-3.5 text-[#E8A838]" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyTorrentLink()}
+                        className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white flex items-center justify-between cursor-pointer"
+                      >
+                        <span>Копировать HTTP-ссылку</span>
+                        <Copy className="w-3.5 h-3.5 text-slate-300" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
             {hasSeriesPicker && (
               <button
                 type="button"
@@ -1789,6 +2047,65 @@ export function VideoPlayerModal({
                       className={`h-full ${ep.is_completed ? 'bg-emerald-400' : 'bg-[#E8A838]'}`}
                       style={{ width: `${ep.is_completed ? 100 : pct}%` }}
                     />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </aside>
+      )}
+
+      {/* Right Translucent Slide-Over Drawer: Torrent Pack File Picker */}
+      {mode === 'torrent' && torrentFilesDrawerOpen && torrentVideoFiles.length > 0 && (
+        <aside
+          aria-label="Файлы торрент-раздачи"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute top-0 right-0 bottom-0 z-40 w-full max-w-sm bg-[#0F1115]/90 backdrop-blur-xl border-l border-white/12 shadow-2xl flex flex-col"
+        >
+          <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-white truncate">Файлы раздачи</h3>
+              <p className="text-[11px] text-slate-400 truncate">
+                {torrentData?.candidate.title || 'TorrServer'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTorrentFilesDrawerOpen(false)}
+              aria-label="Закрыть список файлов"
+              className="w-8 h-8 rounded-lg bg-white/[0.07] hover:bg-white/15 flex items-center justify-center text-slate-200 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex-1 overflow-y-auto p-3 space-y-2">
+            {torrentVideoFiles.map((f) => {
+              const isCurrent = f.id === torrentFileId;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  disabled={torrentSwitching}
+                  onClick={() => void handleSwitchTorrentFile(f)}
+                  className={`w-full p-3 rounded-xl border text-left transition-colors space-y-1 cursor-pointer disabled:opacity-60 ${
+                    isCurrent
+                      ? 'bg-[#E8A838]/15 border-[#E8A838]/70'
+                      : 'bg-white/[0.04] border-white/[0.07] hover:bg-white/[0.09] hover:border-white/20'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="text-xs font-medium text-white break-words">{f.name}</span>
+                    {isCurrent && (
+                      <Play className="w-3.5 h-3.5 text-[#E8A838] fill-current shrink-0 mt-0.5" aria-hidden="true" />
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
+                    <span>
+                      {f.season != null && f.episode != null
+                        ? `S${String(f.season).padStart(2, '0')}E${String(f.episode).padStart(2, '0')}`
+                        : `Файл #${f.id}`}
+                    </span>
+                    <span>{f.size_label}</span>
                   </div>
                 </button>
               );

@@ -12,6 +12,10 @@ from app.core.time_utils import now_iso
 DEFAULT_ALLOWED_LANGUAGES: list[str] = ["ru", "en", "ja", "ko", "fr", "de", "es", "it"]
 DEFAULT_EXCLUDED_LANGUAGES: list[str] = ["ar", "hi", "fa", "ur", "bn", "ta", "te", "ml", "pa", "gu", "mr"]
 EUROPEAN_LANGUAGE_GROUP: list[str] = ["fr", "de", "es", "it", "pt", "pl", "sv", "da", "no", "nl", "cs"]
+VALID_CATALOG_MODES: tuple[str, ...] = ("playable_only", "smart", "all")
+VIDEO_FIRST_PROVIDER_KEYS: frozenset[str] = frozenset(
+    {"online_extractors", "lampac_bridge", "playlist_provider", "stremio_addon", "custom_http"}
+)
 
 AVAILABLE_LANGUAGE_OPTIONS: list[dict[str, str]] = [
     {"code": "ru", "label": "Русский (ru)"},
@@ -316,23 +320,40 @@ def matches_display_filters(
     require_ru_en_meta: bool = False,
     playable_only: bool = False,
     upcoming_only: bool = False,
+    catalog_mode: str | None = None,
+    is_video_first: bool = False,
 ) -> bool:
-    """Filter catalog/home cards by language, RU/EN metadata presence, playability, and release status."""
+    """Filter catalog/home cards by language, RU/EN metadata presence, 3-mode playability, and release status."""
     unreleased = is_title_unreleased(
         series_status=series_status,
         release_date=release_date,
         year=year,
     )
+    eff_mode = (catalog_mode or "").strip().lower()
+    if eff_mode not in VALID_CATALOG_MODES:
+        eff_mode = ""
+
+    p_stat = (playable_status or "unknown").strip().lower()
     if upcoming_only:
         if not unreleased:
+            return False
+    elif eff_mode == "all":
+        pass
+    elif eff_mode == "playable_only":
+        if unreleased:
+            return False
+        if not (p_stat == "verified" or is_video_first):
+            return False
+    elif eff_mode == "smart":
+        if unreleased:
+            return False
+        if p_stat == "unavailable":
             return False
     else:
         if playable_only and unreleased:
             return False
-
-    p_stat = (playable_status or "unknown").strip().lower()
-    if playable_only and p_stat == "unavailable":
-        return False
+        if playable_only and p_stat == "unavailable":
+            return False
 
     lang = infer_original_language(
         original_language,
