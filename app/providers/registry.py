@@ -52,7 +52,7 @@ class ProviderRegistry:
         http_client: httpx.AsyncClient | None = None,
         *,
         tmdb_api_base: str = "https://api.themoviedb.org/3",
-        shikimori_api_base: str = "https://shikimori.one/api",
+        shikimori_api_base: str = "https://shikimori.io/api",
         shikimori_min_interval_sec: float = 0.35,
     ) -> None:
         self._http_client = http_client
@@ -164,16 +164,36 @@ async def ensure_online_extractors_source(db: Database, registry: ProviderRegist
                 source_id, name, provider_key, base_url, content_kinds_json,
                 enabled, priority, sync_interval_min, config_json, cookies_status,
                 last_sync_at, created_at, updated_at
-            ) VALUES (?, ?, ?, NULL, ?, 1, 950, 720, '{}', 'OK', NULL, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, 1, 950, 720, '{}', 'OK', NULL, ?, ?)
             """,
             (
                 "src_shikimori_catalog",
                 shiki_prov.display_name,
                 shiki_prov.provider_key,
+                "https://shikimori.io/api",
                 json.dumps(["ANIME", "DONGHUA", "MOVIE"]),
                 now,
                 now,
             ),
+        )
+        # Auto-heal legacy shikimori.one domain (301 Moved Permanently -> shikimori.io) on every startup
+        await db.execute(
+            """
+            UPDATE sources
+            SET base_url = REPLACE(COALESCE(base_url, ''), 'https://shikimori.one', 'https://shikimori.io'),
+                config_json = REPLACE(COALESCE(config_json, '{}'), 'https://shikimori.one', 'https://shikimori.io'),
+                updated_at = ?
+            WHERE base_url LIKE '%shikimori.one%' OR config_json LIKE '%shikimori.one%'
+            """,
+            (now,),
+        )
+        await db.execute(
+            """
+            UPDATE sources
+            SET base_url = 'https://shikimori.io/api', updated_at = ?
+            WHERE provider_key = 'shikimori_catalog' AND (base_url IS NULL OR trim(base_url) = '')
+            """,
+            (now,),
         )
 
     tmdb_prov = registry.get("tmdb_catalog")

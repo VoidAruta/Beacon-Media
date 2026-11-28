@@ -104,6 +104,13 @@ export interface TitleMatchInfo {
   mal_id?: string | null;
 }
 
+export interface TitlePlaybackPref {
+  studio_name?: string | null;
+  audio_type: 'DUB' | 'SUB' | 'ORIGINAL';
+  max_height: number;
+  updated_at?: string | null;
+}
+
 export interface TitleDetail extends TitleCard {
   source_name?: string | null;
   short_description: string;
@@ -115,6 +122,7 @@ export interface TitleDetail extends TitleCard {
   related_titles?: TitleCard[];
   available_studios: AudioTrack[];
   preferred_studio?: { studio_name: string; audio_type: 'DUB' | 'SUB' | 'ORIGINAL' } | null;
+  title_pref?: TitlePlaybackPref | null;
   seasons: Array<{
     season_number: number;
     episodes: EpisodeItem[];
@@ -252,9 +260,14 @@ export interface DeviceCommandRecord {
   acked_at?: string | null;
 }
 
+export type PairedDeviceType = 'ANDROID_TV' | 'WEB_BROWSER' | 'MOBILE' | 'OTHER';
+
 export interface DeviceInfo {
   device_id: string;
   device_name: string;
+  device_type?: PairedDeviceType;
+  endpoint_or_client_id?: string;
+  allow_cast?: boolean;
   profile_id: string;
   profile_name: string;
   ui_mode: string;

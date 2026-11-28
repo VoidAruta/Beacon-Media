@@ -107,7 +107,8 @@ def create_app(
         client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(15.0, connect=3.0),
             limits=httpx.Limits(max_connections=24, max_keepalive_connections=8),
-            follow_redirects=False,
+            follow_redirects=True,
+            headers={"User-Agent": "BeaconMedia/1.0"},
         )
         image_cache = ImageCacheService(cfg, http_client=client)
         registry = ProviderRegistry(

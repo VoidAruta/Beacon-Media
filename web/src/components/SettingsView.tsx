@@ -1,0 +1,939 @@
+import { FormEvent, useCallback, useEffect, useState } from 'react';
+import {
+  Cast,
+  Check,
+  FolderSearch,
+  HardDrive,
+  Laptop,
+  Loader2,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Save,
+  Smartphone,
+  Trash2,
+  Tv,
+  Users,
+} from 'lucide-react';
+import { api, formatShortDate } from '../lib/api';
+import type { SettingsSection } from '../lib/router';
+import type {
+  CachedEpisodeRecord,
+  CacheSettingsInfo,
+  DeviceInfo,
+  PairedDeviceType,
+  WebProfileInfo,
+} from '../types';
+
+interface SettingsViewProps {
+  activeSection: SettingsSection;
+  onSectionChange: (section: SettingsSection) => void;
+  profiles: WebProfileInfo[];
+  activeProfileId: string;
+  onSelectProfile: (profileId: string) => void;
+  onProfilesChanged: () => Promise<void>;
+}
+
+const DEVICE_TYPE_LABELS: Record<PairedDeviceType, string> = {
+  ANDROID_TV: 'Android TV',
+  WEB_BROWSER: 'Браузер / ПК',
+  MOBILE: 'Телефон / планшет',
+  OTHER: 'Другое устройство',
+};
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 Б';
+  const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+  let val = bytes;
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i += 1;
+  }
+  return `${val.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
+}
+
+export function SettingsView({
+  activeSection,
+  onSectionChange,
+  profiles,
+  activeProfileId,
+  onSelectProfile,
+  onProfilesChanged,
+}: SettingsViewProps) {
+  const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  // Devices state
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [newDevName, setNewDevName] = useState('');
+  const [newDevType, setNewDevType] = useState<PairedDeviceType>('ANDROID_TV');
+  const [newDevEndpoint, setNewDevEndpoint] = useState('');
+  const [newDevProfileId, setNewDevProfileId] = useState<string>('');
+  const [newDevAllowCast, setNewDevAllowCast] = useState(true);
+  const [savingDev, setSavingDev] = useState(false);
+  const [editingDevId, setEditingDevId] = useState<string | null>(null);
+  const [editingDevName, setEditingDevName] = useState('');
+
+  // Profiles state
+  const [newProfileName, setNewProfileName] = useState('');
+  const [newProfileMode, setNewProfileMode] = useState<'web_full' | 'senior_tv'>('web_full');
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [editingProfileName, setEditingProfileName] = useState('');
+
+  // Offline Cache state
+  const [cacheSettings, setCacheSettings] = useState<CacheSettingsInfo | null>(null);
+  const [cacheItems, setCacheItems] = useState<CachedEpisodeRecord[]>([]);
+  const [cacheDirInput, setCacheDirInput] = useState('');
+  const [minFreeGbInput, setMinFreeGbInput] = useState('5');
+  const [autoCleanup24h, setAutoCleanup24h] = useState(true);
+  const [cacheBusy, setCacheBusy] = useState(false);
+
+  const notify = useCallback((kind: 'ok' | 'err', text: string) => {
+    setBanner({ kind, text });
+  }, []);
+
+  const loadDevices = useCallback(async () => {
+    setDevicesLoading(true);
+    try {
+      const res = await api.getDevices();
+      setDevices(res.devices || []);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось загрузить устройства');
+    } finally {
+      setDevicesLoading(false);
+    }
+  }, [notify]);
+
+  const loadCache = useCallback(async () => {
+    try {
+      const [settingsRes, statusRes] = await Promise.all([
+        api.getCacheSettings(),
+        api.getCacheStatus(),
+      ]);
+      setCacheSettings(settingsRes);
+      setCacheDirInput(settingsRes.media_cache_dir || '');
+      setMinFreeGbInput(String(settingsRes.min_free_gb ?? 5));
+      setAutoCleanup24h(Boolean(settingsRes.auto_cleanup_24h));
+      setCacheItems(statusRes.items || []);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось загрузить настройки кэша');
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    if (!newDevProfileId && profiles.length > 0) {
+      const tvProf = profiles.find((p) => p.ui_mode === 'senior_tv') || profiles[0];
+      setNewDevProfileId(tvProf.profile_id);
+    }
+  }, [profiles, newDevProfileId]);
+
+  useEffect(() => {
+    if (activeSection === 'devices') {
+      void loadDevices();
+    } else if (activeSection === 'cache') {
+      void loadCache();
+    }
+  }, [activeSection, loadDevices, loadCache]);
+
+  async function handleCreateDevice(e: FormEvent) {
+    e.preventDefault();
+    if (!newDevName.trim()) return;
+    setSavingDev(true);
+    setBanner(null);
+    try {
+      await api.createDevice({
+        name: newDevName.trim(),
+        device_type: newDevType,
+        endpoint_or_client_id: newDevEndpoint.trim() || undefined,
+        profile_id: newDevProfileId || undefined,
+        allow_cast: newDevAllowCast,
+      });
+      setNewDevName('');
+      setNewDevEndpoint('');
+      await loadDevices();
+      notify('ok', 'Устройство добавлено и сохранено в базе');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось добавить устройство');
+    } finally {
+      setSavingDev(false);
+    }
+  }
+
+  async function handleToggleAllowCast(dev: DeviceInfo) {
+    const nextVal = !(dev.allow_cast ?? true);
+    try {
+      await api.patchDevice(dev.device_id, { allow_cast: nextVal });
+      setDevices((prev) =>
+        prev.map((d) => (d.device_id === dev.device_id ? { ...d, allow_cast: nextVal } : d)),
+      );
+      notify(
+        'ok',
+        nextVal
+          ? `Передача видео на «${dev.device_name}» включена`
+          : `Передача видео на «${dev.device_name}» отключена`,
+      );
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось обновить устройство');
+    }
+  }
+
+  async function handleChangeDeviceProfile(dev: DeviceInfo, profileId: string) {
+    try {
+      const updated = await api.patchDevice(dev.device_id, { profile_id: profileId });
+      setDevices((prev) =>
+        prev.map((d) =>
+          d.device_id === dev.device_id
+            ? { ...d, profile_id: updated.profile_id, profile_name: updated.profile_name }
+            : d,
+        ),
+      );
+      notify('ok', `Устройство «${dev.device_name}» привязано к профилю «${updated.profile_name}»`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось сменить профиль устройства');
+    }
+  }
+
+  async function handleSaveDeviceName(devId: string) {
+    const cleaned = editingDevName.trim();
+    if (!cleaned) return;
+    try {
+      const updated = await api.patchDevice(devId, { device_name: cleaned });
+      setDevices((prev) =>
+        prev.map((d) => (d.device_id === devId ? { ...d, device_name: updated.device_name } : d)),
+      );
+      setEditingDevId(null);
+      notify('ok', 'Название устройства обновлено');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось переименовать устройство');
+    }
+  }
+
+  async function handleDeleteDevice(dev: DeviceInfo) {
+    try {
+      await api.deleteDevice(dev.device_id);
+      setDevices((prev) => prev.filter((d) => d.device_id !== dev.device_id));
+      notify('ok', `Устройство «${dev.device_name}» удалено`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось удалить устройство');
+    }
+  }
+
+  async function handleCreateProfile(e: FormEvent) {
+    e.preventDefault();
+    if (!newProfileName.trim()) return;
+    setSavingProfile(true);
+    setBanner(null);
+    try {
+      const created = await api.createProfile({
+        display_name: newProfileName.trim(),
+        ui_mode: newProfileMode,
+      });
+      setNewProfileName('');
+      await onProfilesChanged();
+      notify('ok', `Профиль «${created.display_name}» создан`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось создать профиль');
+    } finally {
+      setSavingProfile(false);
+    }
+  }
+
+  async function handleRenameProfile(profileId: string) {
+    const cleaned = editingProfileName.trim();
+    if (!cleaned) return;
+    try {
+      await api.updateProfile(profileId, { display_name: cleaned });
+      setEditingProfileId(null);
+      await onProfilesChanged();
+      notify('ok', 'Имя профиля обновлено');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось переименовать профиль');
+    }
+  }
+
+  async function handleChangeProfileMode(profileId: string, uiMode: 'web_full' | 'senior_tv') {
+    try {
+      await api.updateProfile(profileId, { ui_mode: uiMode });
+      await onProfilesChanged();
+      notify('ok', 'Режим профиля обновлён');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось изменить режим профиля');
+    }
+  }
+
+  async function handleDeleteProfile(prof: WebProfileInfo) {
+    try {
+      const res = await api.deleteProfile(prof.profile_id);
+      if (prof.profile_id === activeProfileId) {
+        onSelectProfile(res.reassigned_to_profile_id);
+      }
+      await onProfilesChanged();
+      notify('ok', `Профиль «${prof.display_name}» удалён`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось удалить профиль');
+    }
+  }
+
+  async function handleSaveCacheSettings(e: FormEvent) {
+    e.preventDefault();
+    setCacheBusy(true);
+    setBanner(null);
+    try {
+      const res = await api.updateCacheSettings({
+        media_cache_dir: cacheDirInput.trim() || undefined,
+        min_free_gb: Math.max(1, Number(minFreeGbInput) || 5),
+        auto_cleanup_24h: autoCleanup24h,
+      });
+      setCacheSettings(res);
+      notify('ok', 'Настройки офлайн-кэша сохранены');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось сохранить настройки кэша');
+    } finally {
+      setCacheBusy(false);
+    }
+  }
+
+  async function handleCheckCacheDir() {
+    if (!cacheDirInput.trim()) return;
+    setCacheBusy(true);
+    try {
+      const res = await api.checkCacheDir(cacheDirInput.trim());
+      notify(
+        res.ok && res.writable ? 'ok' : 'err',
+        res.ok && res.writable
+          ? `Папка доступна для записи · свободно ${res.free_gb.toFixed(1)} ГБ`
+          : res.error || 'Папка недоступна для записи',
+      );
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Ошибка проверки папки');
+    } finally {
+      setCacheBusy(false);
+    }
+  }
+
+  async function handleScanCacheDir() {
+    setCacheBusy(true);
+    try {
+      const res = await api.scanCacheDir();
+      await loadCache();
+      notify(
+        'ok',
+        `Сканирование завершено: найдено файлов ${res.scanned_files}, готовых серий ${res.ready_count}`,
+      );
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Ошибка сканирования кэша');
+    } finally {
+      setCacheBusy(false);
+    }
+  }
+
+  function renderDeviceIcon(type?: PairedDeviceType) {
+    if (type === 'MOBILE') return <Smartphone className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />;
+    if (type === 'WEB_BROWSER') return <Laptop className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />;
+    return <Tv className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />;
+  }
+
+  return (
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+      {/* Header & Section Tabs */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/[0.08] pb-4">
+        <div>
+          <h1 className="text-xl font-bold text-white tracking-tight">Настройки</h1>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Устройства для передачи видео, серверные профили синхронизации и офлайн-кэш
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1 p-1 rounded-xl bg-[#181C23] border border-white/[0.08] self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => onSectionChange('devices')}
+            className={`h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              activeSection === 'devices'
+                ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Tv className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Устройства и ТВ</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSectionChange('profiles')}
+            className={`h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              activeSection === 'profiles'
+                ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Профили</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSectionChange('cache')}
+            className={`h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              activeSection === 'cache'
+                ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <HardDrive className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Офлайн-кэш</span>
+          </button>
+        </div>
+      </div>
+
+      {banner && (
+        <div
+          className={`px-4 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+            banner.kind === 'ok'
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+              : 'bg-red-500/10 border-red-500/30 text-red-200'
+          }`}
+        >
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="text-[11px] opacity-75 hover:opacity-100 cursor-pointer"
+          >
+            Скрыть
+          </button>
+        </div>
+      )}
+
+      {/* TAB 1: Устройства и ТВ */}
+      {activeSection === 'devices' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleCreateDevice}
+            className="rounded-2xl bg-[#181C23] border border-white/[0.08] p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Добавить телевизор или устройство</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Только устройства с включённым флагом «Передача видео (Cast)» будут показаны в меню ⚙ плеера.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadDevices()}
+                className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/10 text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${devicesLoading ? 'animate-spin' : ''}`} />
+                <span>Обновить</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Название устройства</label>
+                <input
+                  type="text"
+                  required
+                  value={newDevName}
+                  onChange={(e) => setNewDevName(e.target.value)}
+                  placeholder="Например: ТВ в гостиной"
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Тип устройства</label>
+                <select
+                  value={newDevType}
+                  onChange={(e) => setNewDevType(e.target.value as PairedDeviceType)}
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E8A838]"
+                >
+                  <option value="ANDROID_TV">Android TV</option>
+                  <option value="WEB_BROWSER">Браузер / ПК</option>
+                  <option value="MOBILE">Телефон / планшет</option>
+                  <option value="OTHER">Другое</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  ID клиента или адрес (опц.)
+                </label>
+                <input
+                  type="text"
+                  value={newDevEndpoint}
+                  onChange={(e) => setNewDevEndpoint(e.target.value)}
+                  placeholder="dev_tv_living или IP"
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Профиль на устройстве</label>
+                <select
+                  value={newDevProfileId}
+                  onChange={(e) => setNewDevProfileId(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E8A838]"
+                >
+                  {profiles.map((p) => (
+                    <option key={p.profile_id} value={p.profile_id}>
+                      {p.display_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={newDevAllowCast}
+                  onChange={(e) => setNewDevAllowCast(e.target.checked)}
+                  className="accent-[#E8A838] w-4 h-4"
+                />
+                <span>Разрешить передачу видео на это устройство (allow_cast)</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={savingDev || !newDevName.trim()}
+                className="h-9 px-4 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{savingDev ? 'Сохранение...' : 'Добавить устройство'}</span>
+              </button>
+            </div>
+          </form>
+
+          {/* Devices List */}
+          <div className="space-y-3">
+            <h2 className="text-sm font-semibold text-slate-300">
+              Зарегистрированные устройства ({devices.length})
+            </h2>
+
+            {devicesLoading && devices.length === 0 ? (
+              <div className="py-10 text-center text-sm text-slate-400 flex items-center justify-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-[#E8A838]" />
+                <span>Загрузка списка устройств...</span>
+              </div>
+            ) : devices.length === 0 ? (
+              <div className="py-10 px-6 rounded-2xl bg-[#181C23] border border-white/[0.08] text-center text-sm text-slate-400">
+                Нет зарегистрированных устройств. Добавьте телевизор выше или подключите Android TV клиент.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {devices.map((dev) => {
+                  const allowCast = dev.allow_cast ?? true;
+                  const isEditing = editingDevId === dev.device_id;
+                  return (
+                    <div
+                      key={dev.device_id}
+                      className="rounded-2xl bg-[#181C23] border border-white/[0.08] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    >
+                      <div className="min-w-0 flex items-start gap-3">
+                        <div className="w-9 h-9 rounded-xl bg-[#0F1115] border border-white/[0.08] flex items-center justify-center shrink-0">
+                          {renderDeviceIcon(dev.device_type)}
+                        </div>
+                        <div className="min-w-0 space-y-1">
+                          {isEditing ? (
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={editingDevName}
+                                onChange={(e) => setEditingDevName(e.target.value)}
+                                className="h-8 px-2.5 rounded-lg bg-[#0F1115] border border-[#E8A838]/60 text-sm text-white focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void handleSaveDeviceName(dev.device_id)}
+                                className="h-8 px-2.5 rounded-lg bg-[#E8A838] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm font-semibold text-white truncate">
+                                {dev.device_name}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingDevId(dev.device_id);
+                                  setEditingDevName(dev.device_name);
+                                }}
+                                aria-label="Переименовать устройство"
+                                className="text-slate-500 hover:text-slate-200 cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-400">
+                            <span>{DEVICE_TYPE_LABELS[dev.device_type || 'ANDROID_TV']}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className={dev.ws_connected ? 'text-emerald-400' : 'text-slate-500'}>
+                              {dev.ws_connected ? 'Онлайн (WS)' : 'Офлайн'}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono text-[11px] text-slate-500">
+                              {dev.endpoint_or_client_id || dev.device_id}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums">{formatShortDate(dev.last_seen_at)}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                        <select
+                          aria-label={`Профиль устройства ${dev.device_name}`}
+                          value={dev.profile_id}
+                          onChange={(e) => void handleChangeDeviceProfile(dev, e.target.value)}
+                          className="h-9 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-xs text-white"
+                        >
+                          {profiles.map((p) => (
+                            <option key={p.profile_id} value={p.profile_id}>
+                              {p.display_name}
+                            </option>
+                          ))}
+                        </select>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleAllowCast(dev)}
+                          className={`h-9 px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                            allowCast
+                              ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                              : 'bg-[#0F1115] border-white/10 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          <Cast className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>{allowCast ? 'Cast разрешён' : 'Cast выключен'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const res = await api.syncDevice(dev.device_id);
+                              notify(
+                                'ok',
+                                res.delivered
+                                  ? `Команда синхронизации доставлена на «${dev.device_name}»`
+                                  : `Команда синхронизации поставлена в очередь для «${dev.device_name}»`,
+                              );
+                            } catch (err) {
+                              notify('err', err instanceof Error ? err.message : 'Ошибка синхронизации');
+                            }
+                          }}
+                          title="Синхронизировать устройство"
+                          className="h-9 px-2.5 rounded-xl bg-white/[0.06] hover:bg-white/12 text-slate-200 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteDevice(dev)}
+                          title="Удалить устройство"
+                          className="h-9 px-2.5 rounded-xl bg-white/[0.06] hover:bg-red-500/20 text-slate-400 hover:text-red-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: Профили */}
+      {activeSection === 'profiles' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleCreateProfile}
+            className="rounded-2xl bg-[#181C23] border border-white/[0.08] p-5 space-y-4"
+          >
+            <div>
+              <h2 className="text-sm font-semibold text-white">Создать серверный профиль</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                История просмотра, прогресс серий, закладки и выбранная озвучка синхронизируются между ПК, телефоном и ТВ в рамках выбранного профиля.
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-3">
+              <input
+                type="text"
+                required
+                value={newProfileName}
+                onChange={(e) => setNewProfileName(e.target.value)}
+                placeholder="Имя профиля (например: Артём, Мама, Гостиная)"
+                className="flex-1 h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+              />
+              <select
+                value={newProfileMode}
+                onChange={(e) => setNewProfileMode(e.target.value as 'web_full' | 'senior_tv')}
+                className="h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white"
+              >
+                <option value="web_full">Полный кинотеатр (все миры)</option>
+                <option value="senior_tv">Упрощённый ТВ (фильмы и сериалы)</option>
+              </select>
+              <button
+                type="submit"
+                disabled={savingProfile || !newProfileName.trim()}
+                className="h-10 px-4 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{savingProfile ? 'Создание...' : 'Создать профиль'}</span>
+              </button>
+            </div>
+          </form>
+
+          <div className="space-y-2.5">
+            {profiles.map((prof) => {
+              const isActive = prof.profile_id === activeProfileId;
+              const isEditing = editingProfileId === prof.profile_id;
+              return (
+                <div
+                  key={prof.profile_id}
+                  className={`rounded-2xl bg-[#181C23] border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                    isActive ? 'border-[#E8A838]/60' : 'border-white/[0.08]'
+                  }`}
+                >
+                  <div className="min-w-0 space-y-1">
+                    {isEditing ? (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={editingProfileName}
+                          onChange={(e) => setEditingProfileName(e.target.value)}
+                          className="h-8 px-2.5 rounded-lg bg-[#0F1115] border border-[#E8A838]/60 text-sm text-white focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleRenameProfile(prof.profile_id)}
+                          className="h-8 px-2.5 rounded-lg bg-[#E8A838] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold text-white">{prof.display_name}</span>
+                        {isActive && (
+                          <span className="text-[11px] font-medium text-[#F2B84B]">· Активен</span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingProfileId(prof.profile_id);
+                            setEditingProfileName(prof.display_name);
+                          }}
+                          aria-label="Переименовать профиль"
+                          className="text-slate-500 hover:text-slate-200 cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                    <div className="text-xs text-slate-400">
+                      {prof.ui_mode === 'senior_tv' ? 'Упрощённый ТВ' : 'Полный кинотеатр'} ·{' '}
+                      {prof.content_filters_summary || prof.allowed_kinds.join(', ')}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <select
+                      aria-label={`Режим профиля ${prof.display_name}`}
+                      value={prof.ui_mode}
+                      onChange={(e) =>
+                        void handleChangeProfileMode(
+                          prof.profile_id,
+                          e.target.value as 'web_full' | 'senior_tv',
+                        )
+                      }
+                      className="h-9 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-xs text-white"
+                    >
+                      <option value="web_full">Полный кинотеатр</option>
+                      <option value="senior_tv">Упрощённый ТВ</option>
+                    </select>
+
+                    {!isActive && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectProfile(prof.profile_id);
+                          notify('ok', `Переключено на профиль «${prof.display_name}»`);
+                        }}
+                        className="h-9 px-3 rounded-xl bg-white/[0.08] hover:bg-white/15 text-xs font-medium text-white cursor-pointer"
+                      >
+                        Выбрать
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={profiles.length <= 1}
+                      onClick={() => void handleDeleteProfile(prof)}
+                      title={
+                        profiles.length <= 1
+                          ? 'Нельзя удалить единственный профиль'
+                          : 'Удалить профиль'
+                      }
+                      className="h-9 px-2.5 rounded-xl bg-white/[0.06] hover:bg-red-500/20 disabled:opacity-35 text-slate-400 hover:text-red-300 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: Офлайн-кэш */}
+      {activeSection === 'cache' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleSaveCacheSettings}
+            className="rounded-2xl bg-[#181C23] border border-white/[0.08] p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Хранилище офлайн-кэша</h2>
+                {cacheSettings && (
+                  <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
+                    Свободно на диске: {cacheSettings.disk_free_gb.toFixed(1)} ГБ ·{' '}
+                    {cacheSettings.dir_writable ? 'Доступно для записи' : cacheSettings.dir_error || 'Нет записи'}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={cacheBusy}
+                onClick={() => void handleScanCacheDir()}
+                className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/12 text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <FolderSearch className="w-3.5 h-3.5 text-[#E8A838]" />
+                <span>Сканировать диск</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Путь к папке кэша (SD-карта / SSD)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={cacheDirInput}
+                    onChange={(e) => setCacheDirInput(e.target.value)}
+                    placeholder="/mnt/sdcard/beacon_cache"
+                    className="flex-1 h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white font-mono focus:outline-none focus:border-[#E8A838]"
+                  />
+                  <button
+                    type="button"
+                    disabled={cacheBusy}
+                    onClick={() => void handleCheckCacheDir()}
+                    className="h-10 px-3 rounded-xl bg-white/[0.08] hover:bg-white/15 text-xs text-slate-200 whitespace-nowrap cursor-pointer"
+                  >
+                    Проверить
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Минимальный резерв места (ГБ)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={minFreeGbInput}
+                  onChange={(e) => setMinFreeGbInput(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-[#E8A838]"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoCleanup24h}
+                  onChange={(e) => setAutoCleanup24h(e.target.checked)}
+                  className="accent-[#E8A838] w-4 h-4"
+                />
+                <span>Автоматически удалять просмотренные серии через 24 часа</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={cacheBusy}
+                className="h-9 px-4 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Сохранить настройки</span>
+              </button>
+            </div>
+          </form>
+
+          <div className="space-y-2.5">
+            <h2 className="text-sm font-semibold text-slate-300">
+              Кэшированные серии ({cacheItems.length})
+            </h2>
+            {cacheItems.length === 0 ? (
+              <div className="py-10 px-6 rounded-2xl bg-[#181C23] border border-white/[0.08] text-center text-sm text-slate-400">
+                Офлайн-кэш пуст. Вы можете скачать отдельные серии или сезон на странице тайтла.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {cacheItems.map((item) => (
+                  <div
+                    key={item.cache_id}
+                    className="rounded-xl bg-[#181C23] border border-white/[0.08] px-4 py-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-white truncate">
+                        {item.title_name || item.title_id} · С{item.season_number}·Э{item.episode_number}
+                      </div>
+                      <div className="text-xs text-slate-400 tabular-nums">
+                        {item.status} · {formatBytes(item.size_bytes)}
+                        {item.voiceover ? ` · ${item.voiceover}` : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await api.deleteCachedEpisode(item.episode_id);
+                          setCacheItems((prev) => prev.filter((x) => x.episode_id !== item.episode_id));
+                        } catch (err) {
+                          notify('err', err instanceof Error ? err.message : 'Не удалось удалить файл');
+                        }
+                      }}
+                      className="h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-red-500/20 text-slate-300 hover:text-red-300 text-xs inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Удалить</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

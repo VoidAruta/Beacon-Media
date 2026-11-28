@@ -144,14 +144,41 @@ class TvChannelPatchRequest(BaseModel):
     number: int | None = Field(default=None, ge=1, le=9999)
 
 
+DeviceTypeLiteral = Literal["ANDROID_TV", "WEB_BROWSER", "MOBILE", "OTHER"]
+
+
+class DeviceCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    device_type: DeviceTypeLiteral = "ANDROID_TV"
+    endpoint_or_client_id: str | None = Field(default=None, max_length=256)
+    profile_id: str | None = Field(default=None, max_length=64)
+    allow_cast: bool = True
+
+
 class DevicePatchRequest(BaseModel):
     device_name: str | None = Field(default=None, min_length=1, max_length=128)
     profile_id: str | None = Field(default=None, min_length=1, max_length=64)
+    allow_cast: bool | None = None
+    device_type: DeviceTypeLiteral | None = None
+    endpoint_or_client_id: str | None = Field(default=None, max_length=256)
 
 
 class ProfileCreateRequest(BaseModel):
     display_name: str = Field(min_length=1, max_length=80)
     ui_mode: Literal["senior_tv", "web_full"] = "senior_tv"
+
+
+class ProfilePatchRequest(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=80)
+    ui_mode: Literal["senior_tv", "web_full"] | None = None
+    allowed_kinds: list[str] | None = None
+    content_filters_summary: str | None = Field(default=None, max_length=200)
+
+
+class TitlePrefPutRequest(BaseModel):
+    studio_name: str | None = Field(default=None, max_length=120)
+    audio_type: Literal["DUB", "SUB", "ORIGINAL"] = "DUB"
+    max_height: int = Field(default=1080, ge=360, le=2160)
 
 
 # ---------------------------------------------------------------------------
@@ -181,20 +208,50 @@ async def _require_profile(request: Request, profile_id: str) -> dict[str, Any]:
 
 
 @router.get("/devices")
-async def list_devices(request: Request) -> dict[str, Any]:
+async def list_devices(
+    request: Request,
+    cast_only: bool = Query(default=False),
+) -> dict[str, Any]:
     db = request.app.state.db
     ws_manager = request.app.state.ws_manager
     rows = await db.fetchall(
         """
-        SELECT d.*, p.display_name AS profile_name, p.ui_mode
+        SELECT d.*,
+               pd.name AS paired_name,
+               pd.device_type AS paired_device_type,
+               pd.endpoint_or_client_id AS paired_endpoint,
+               pd.allow_cast AS paired_allow_cast,
+               p.display_name AS profile_name,
+               p.ui_mode
         FROM devices d
+        LEFT JOIN paired_devices pd ON pd.id = d.device_id
         JOIN profiles p ON p.profile_id = d.profile_id
         ORDER BY d.last_seen_at DESC
         """
     )
+    seen_ids: set[str] = set()
     items: list[dict[str, Any]] = []
     for r in rows:
         dev_id = str(r["device_id"])
+        seen_ids.add(dev_id)
+        r_keys = r.keys()
+        raw_allow_cast = (
+            r["paired_allow_cast"]
+            if ("paired_allow_cast" in r_keys and r["paired_allow_cast"] is not None)
+            else (r["allow_cast"] if "allow_cast" in r_keys and r["allow_cast"] is not None else 1)
+        )
+        allow_cast = bool(int(raw_allow_cast))
+        if cast_only and not allow_cast:
+            continue
+        dev_type = str(
+            (r["paired_device_type"] if "paired_device_type" in r_keys and r["paired_device_type"] else None)
+            or (r["device_type"] if "device_type" in r_keys and r["device_type"] else None)
+            or "ANDROID_TV"
+        )
+        endpoint_val = str(
+            (r["paired_endpoint"] if "paired_endpoint" in r_keys and r["paired_endpoint"] else None)
+            or dev_id
+        )
         live_state = ws_manager.get_live_state(dev_id)
         if live_state is None and r["live_state_json"]:
             try:
@@ -214,7 +271,10 @@ async def list_devices(request: Request) -> dict[str, Any]:
         items.append(
             {
                 "device_id": dev_id,
-                "device_name": str(r["device_name"]),
+                "device_name": str(r["paired_name"] or r["device_name"]),
+                "device_type": dev_type,
+                "endpoint_or_client_id": endpoint_val,
+                "allow_cast": allow_cast,
                 "profile_id": str(r["profile_id"]),
                 "profile_name": str(r["profile_name"]),
                 "ui_mode": str(r["ui_mode"]),
@@ -225,7 +285,158 @@ async def list_devices(request: Request) -> dict[str, Any]:
                 "recent_commands": [dict(c) for c in cmd_rows],
             }
         )
+
+    # Also include any manually paired devices that do not yet have a row in devices
+    paired_rows = await db.fetchall(
+        """
+        SELECT pd.*, p.display_name AS profile_name, p.ui_mode
+        FROM paired_devices pd
+        JOIN profiles p ON p.profile_id = pd.profile_id
+        ORDER BY pd.updated_at DESC
+        """
+    )
+    for pr in paired_rows:
+        pid_id = str(pr["id"])
+        if pid_id in seen_ids:
+            continue
+        allow_cast = bool(int(pr["allow_cast"]))
+        if cast_only and not allow_cast:
+            continue
+        items.append(
+            {
+                "device_id": pid_id,
+                "device_name": str(pr["name"]),
+                "device_type": str(pr["device_type"]),
+                "endpoint_or_client_id": str(pr["endpoint_or_client_id"]),
+                "allow_cast": allow_cast,
+                "profile_id": str(pr["profile_id"]),
+                "profile_name": str(pr["profile_name"]),
+                "ui_mode": str(pr["ui_mode"]),
+                "client_version": None,
+                "ws_connected": ws_manager.is_online(pid_id),
+                "live_state": ws_manager.get_live_state(pid_id),
+                "last_seen_at": str(pr["updated_at"]),
+                "recent_commands": [],
+            }
+        )
+
     return {"devices": items, "auth_failures": get_recent_auth_failures(request.app)}
+
+
+@router.post("/devices")
+async def create_device(
+    body: DeviceCreateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    db = request.app.state.db
+    ws_manager = request.app.state.ws_manager
+    cleaned_name = body.name.strip()
+    if not cleaned_name:
+        raise ApiError(400, "INVALID_DEVICE_NAME", "Укажите название устройства")
+
+    target_profile_id = body.profile_id
+    if target_profile_id:
+        prof = await _require_profile(request, target_profile_id)
+    else:
+        row_p = await db.fetchone(
+            "SELECT * FROM profiles ORDER BY CASE WHEN ui_mode = 'senior_tv' THEN 0 ELSE 1 END, created_at ASC LIMIT 1"
+        )
+        if row_p is None:
+            raise ApiError(404, "PROFILE_NOT_FOUND", "Профили не найдены")
+        prof = dict(row_p)
+        target_profile_id = str(prof["profile_id"])
+
+    raw_endpoint = (body.endpoint_or_client_id or "").strip()
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", cleaned_name.casefold()).strip("_")[:18] or "tv"
+    device_id = (
+        raw_endpoint
+        if raw_endpoint and re.fullmatch(r"[A-Za-z0-9._-]{3,64}", raw_endpoint)
+        else f"dev_{slug}_{secrets.token_hex(3)}"
+    )
+    endpoint_val = raw_endpoint or device_id
+    now = now_iso()
+
+    existing_dev = await db.fetchone("SELECT device_id FROM devices WHERE device_id = ?", (device_id,))
+    if existing_dev is not None:
+        await db.execute(
+            """
+            UPDATE devices
+            SET device_name = ?, profile_id = ?, allow_cast = ?, device_type = ?, updated_at = ?
+            WHERE device_id = ?
+            """,
+            (
+                cleaned_name,
+                target_profile_id,
+                1 if body.allow_cast else 0,
+                body.device_type,
+                now,
+                device_id,
+            ),
+        )
+    else:
+        token = f"tok_{secrets.token_urlsafe(24)}"
+        await db.execute(
+            """
+            INSERT INTO devices (
+                device_id, device_name, device_token, profile_id, hardware_json,
+                client_version, client_capabilities, ws_connected, live_state_json,
+                allow_cast, device_type, last_seen_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, '{}', 'paired', NULL, 0, NULL, ?, ?, ?, ?, ?)
+            """,
+            (
+                device_id,
+                cleaned_name,
+                token,
+                target_profile_id,
+                1 if body.allow_cast else 0,
+                body.device_type,
+                now,
+                now,
+                now,
+            ),
+        )
+
+    await db.execute(
+        """
+        INSERT INTO paired_devices (
+            id, name, device_type, endpoint_or_client_id, profile_id, allow_cast, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            device_type = excluded.device_type,
+            endpoint_or_client_id = excluded.endpoint_or_client_id,
+            profile_id = excluded.profile_id,
+            allow_cast = excluded.allow_cast,
+            updated_at = excluded.updated_at
+        """,
+        (
+            device_id,
+            cleaned_name,
+            body.device_type,
+            endpoint_val,
+            target_profile_id,
+            1 if body.allow_cast else 0,
+            now,
+            now,
+        ),
+    )
+
+    ws_manager.publish_curator_event(
+        "device_status",
+        {"device_id": device_id, "ws_connected": ws_manager.is_online(device_id)},
+    )
+    return {
+        "device_id": device_id,
+        "device_name": cleaned_name,
+        "device_type": body.device_type,
+        "endpoint_or_client_id": endpoint_val,
+        "allow_cast": body.allow_cast,
+        "profile_id": target_profile_id,
+        "profile_name": str(prof["display_name"]),
+        "ui_mode": str(prof["ui_mode"]),
+        "ws_connected": ws_manager.is_online(device_id),
+        "last_seen_at": now,
+    }
 
 
 @router.patch("/devices/{device_id}")
@@ -242,21 +453,38 @@ async def patch_device(
     params: list[Any] = []
     profile_changed = False
 
+    new_name = str(existing["device_name"])
+    new_profile_id = str(existing["profile_id"])
+    new_allow_cast = bool(int(existing.get("allow_cast", 1) if existing.get("allow_cast") is not None else 1))
+    new_device_type = str(existing.get("device_type") or "ANDROID_TV")
+
     if body.device_name is not None:
         cleaned_name = body.device_name.strip()
         if not cleaned_name:
             raise ApiError(400, "INVALID_DEVICE_NAME", "Укажите название устройства")
         updates.append("device_name = ?")
         params.append(cleaned_name)
+        new_name = cleaned_name
 
     if body.profile_id is not None and body.profile_id != str(existing["profile_id"]):
         await _require_profile(request, body.profile_id)
         updates.append("profile_id = ?")
         params.append(body.profile_id)
+        new_profile_id = body.profile_id
         profile_changed = True
 
+    if body.allow_cast is not None:
+        updates.append("allow_cast = ?")
+        params.append(1 if body.allow_cast else 0)
+        new_allow_cast = body.allow_cast
+
+    if body.device_type is not None:
+        updates.append("device_type = ?")
+        params.append(body.device_type)
+        new_device_type = body.device_type
+
+    now = now_iso()
     if updates:
-        now = now_iso()
         updates.append("updated_at = ?")
         params.append(now)
         params.append(device_id)
@@ -264,6 +492,39 @@ async def patch_device(
             f"UPDATE devices SET {', '.join(updates)} WHERE device_id = ?",
             params,
         )
+
+    existing_paired = await db.fetchone(
+        "SELECT endpoint_or_client_id FROM paired_devices WHERE id = ?", (device_id,)
+    )
+    endpoint_val = (
+        body.endpoint_or_client_id.strip()
+        if body.endpoint_or_client_id is not None and body.endpoint_or_client_id.strip()
+        else (str(existing_paired["endpoint_or_client_id"]) if existing_paired else device_id)
+    )
+    await db.execute(
+        """
+        INSERT INTO paired_devices (
+            id, name, device_type, endpoint_or_client_id, profile_id, allow_cast, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            device_type = excluded.device_type,
+            endpoint_or_client_id = excluded.endpoint_or_client_id,
+            profile_id = excluded.profile_id,
+            allow_cast = excluded.allow_cast,
+            updated_at = excluded.updated_at
+        """,
+        (
+            device_id,
+            new_name,
+            new_device_type,
+            endpoint_val,
+            new_profile_id,
+            1 if new_allow_cast else 0,
+            now,
+            now,
+        ),
+    )
 
     row = await db.fetchone(
         """
@@ -286,6 +547,9 @@ async def patch_device(
     return {
         "device_id": str(row["device_id"]),
         "device_name": str(row["device_name"]),
+        "device_type": new_device_type,
+        "endpoint_or_client_id": endpoint_val,
+        "allow_cast": new_allow_cast,
         "profile_id": str(row["profile_id"]),
         "profile_name": str(row["profile_name"]),
     }
@@ -295,8 +559,12 @@ async def patch_device(
 async def delete_device(device_id: str, request: Request) -> dict[str, Any]:
     db = request.app.state.db
     ws_manager = request.app.state.ws_manager
-    await _require_device(request, device_id)
+    dev_row = await db.fetchone("SELECT device_id FROM devices WHERE device_id = ?", (device_id,))
+    paired_row = await db.fetchone("SELECT id FROM paired_devices WHERE id = ?", (device_id,))
+    if dev_row is None and paired_row is None:
+        raise ApiError(404, "DEVICE_NOT_FOUND", f"Устройство '{device_id}' не найдено")
     await ws_manager.disconnect_device(device_id)
+    await db.execute("DELETE FROM paired_devices WHERE id = ?", (device_id,))
     await db.execute("DELETE FROM devices WHERE device_id = ?", (device_id,))
     ws_manager.publish_curator_event("device_status", {"device_id": device_id, "deleted": True})
     return {"deleted": True, "device_id": device_id}
@@ -311,6 +579,18 @@ async def device_remote_play(
     db = request.app.state.db
     ws_manager = request.app.state.ws_manager
     dev = await _require_device(request, device_id)
+    paired = await db.fetchone("SELECT allow_cast FROM paired_devices WHERE id = ?", (device_id,))
+    raw_allow_cast = (
+        paired["allow_cast"]
+        if (paired is not None and paired["allow_cast"] is not None)
+        else (dev.get("allow_cast", 1) if dev.get("allow_cast") is not None else 1)
+    )
+    if not bool(int(raw_allow_cast)):
+        raise ApiError(
+            403,
+            "CAST_DISABLED",
+            "Передача видео на это устройство отключена в настройках «Устройства и ТВ»",
+        )
     profile_id = str(dev["profile_id"])
 
     from app.services.catalog_sync import materialize_title_if_needed
@@ -587,6 +867,188 @@ async def create_web_profile(body: ProfileCreateRequest, request: Request) -> di
         "display_name": name,
         "ui_mode": body.ui_mode,
         "allowed_kinds": allowed_kinds,
+    }
+
+
+@router.patch("/profiles/{profile_id}")
+async def patch_web_profile(
+    profile_id: str,
+    body: ProfilePatchRequest,
+    request: Request,
+) -> dict[str, Any]:
+    db = request.app.state.db
+    await _require_profile(request, profile_id)
+    updates: list[str] = []
+    params: list[Any] = []
+
+    if body.display_name is not None:
+        cleaned = body.display_name.strip()
+        if not cleaned:
+            raise ApiError(400, "INVALID_NAME", "Укажите название профиля")
+        updates.append("display_name = ?")
+        params.append(cleaned)
+
+    if body.ui_mode is not None:
+        updates.append("ui_mode = ?")
+        params.append(body.ui_mode)
+        if body.allowed_kinds is None:
+            default_kinds = (
+                ["MOVIE", "SERIES"]
+                if body.ui_mode == "senior_tv"
+                else ["MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"]
+            )
+            updates.append("allowed_kinds_json = ?")
+            params.append(json.dumps(default_kinds))
+
+    if body.allowed_kinds is not None:
+        valid_kinds = [
+            k.strip().upper()
+            for k in body.allowed_kinds
+            if k.strip().upper() in ("MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA")
+        ]
+        if not valid_kinds:
+            raise ApiError(400, "INVALID_KINDS", "Выберите хотя бы одну категорию")
+        updates.append("allowed_kinds_json = ?")
+        params.append(json.dumps(valid_kinds))
+
+    if body.content_filters_summary is not None:
+        updates.append("content_filters_summary = ?")
+        params.append(body.content_filters_summary.strip())
+
+    if updates:
+        updates.append("updated_at = ?")
+        params.append(now_iso())
+        params.append(profile_id)
+        await db.execute(
+            f"UPDATE profiles SET {', '.join(updates)} WHERE profile_id = ?",
+            params,
+        )
+
+    row = await db.fetchone("SELECT * FROM profiles WHERE profile_id = ?", (profile_id,))
+    assert row is not None
+    return {
+        "profile_id": str(row["profile_id"]),
+        "display_name": str(row["display_name"]),
+        "ui_mode": str(row["ui_mode"]),
+        "allowed_kinds": json.loads(str(row["allowed_kinds_json"])),
+        "content_filters_summary": str(row["content_filters_summary"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+@router.delete("/profiles/{profile_id}")
+async def delete_web_profile(profile_id: str, request: Request) -> dict[str, Any]:
+    db = request.app.state.db
+    await _require_profile(request, profile_id)
+    count_row = await db.fetchone("SELECT COUNT(*) AS cnt FROM profiles")
+    if not count_row or int(count_row["cnt"]) <= 1:
+        raise ApiError(400, "LAST_PROFILE", "Нельзя удалить последний оставшийся профиль")
+
+    fallback = await db.fetchone(
+        "SELECT profile_id FROM profiles WHERE profile_id != ? ORDER BY CASE WHEN ui_mode = 'web_full' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+        (profile_id,),
+    )
+    assert fallback is not None
+    fallback_pid = str(fallback["profile_id"])
+    now = now_iso()
+
+    # Reassign devices & paired_devices to fallback profile before deleting (devices.profile_id is ON DELETE RESTRICT)
+    await db.execute(
+        "UPDATE devices SET profile_id = ?, updated_at = ? WHERE profile_id = ?",
+        (fallback_pid, now, profile_id),
+    )
+    await db.execute(
+        "UPDATE paired_devices SET profile_id = ?, updated_at = ? WHERE profile_id = ?",
+        (fallback_pid, now, profile_id),
+    )
+    await db.execute("DELETE FROM profiles WHERE profile_id = ?", (profile_id,))
+    return {
+        "deleted": True,
+        "profile_id": profile_id,
+        "reassigned_to_profile_id": fallback_pid,
+    }
+
+
+@router.get("/profiles/{profile_id}/title-prefs/{title_id}")
+async def get_profile_title_pref(
+    profile_id: str,
+    title_id: str,
+    request: Request,
+) -> dict[str, Any]:
+    db = request.app.state.db
+    await _require_profile(request, profile_id)
+    row = await db.fetchone(
+        """
+        SELECT studio_name, audio_type, max_height, updated_at
+        FROM profile_title_prefs
+        WHERE profile_id = ? AND title_id = ?
+        """,
+        (profile_id, title_id),
+    )
+    if row is None:
+        return {
+            "profile_id": profile_id,
+            "title_id": title_id,
+            "studio_name": None,
+            "audio_type": "DUB",
+            "max_height": 1080,
+            "updated_at": None,
+        }
+    return {
+        "profile_id": profile_id,
+        "title_id": title_id,
+        "studio_name": row["studio_name"],
+        "audio_type": str(row["audio_type"]),
+        "max_height": int(row["max_height"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+@router.put("/profiles/{profile_id}/title-prefs/{title_id}")
+async def put_profile_title_pref(
+    profile_id: str,
+    title_id: str,
+    body: TitlePrefPutRequest,
+    request: Request,
+) -> dict[str, Any]:
+    db = request.app.state.db
+    await _require_profile(request, profile_id)
+    title_id = (
+        await materialize_title_if_needed(
+            db,
+            request.app.state.provider_registry,
+            request.app.state.image_cache,
+            getattr(request.app.state, "transient_catalog", None),
+            title_id,
+        )
+        or title_id
+    )
+    exists = await db.fetchone("SELECT 1 FROM titles WHERE title_id = ?", (title_id,))
+    if exists is None:
+        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
+
+    now = now_iso()
+    cleaned_studio = body.studio_name.strip() if body.studio_name and body.studio_name.strip() else None
+    await db.execute(
+        """
+        INSERT INTO profile_title_prefs (
+            profile_id, title_id, studio_name, audio_type, max_height, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(profile_id, title_id) DO UPDATE SET
+            studio_name = COALESCE(excluded.studio_name, profile_title_prefs.studio_name),
+            audio_type = excluded.audio_type,
+            max_height = excluded.max_height,
+            updated_at = excluded.updated_at
+        """,
+        (profile_id, title_id, cleaned_studio, body.audio_type, body.max_height, now),
+    )
+    return {
+        "profile_id": profile_id,
+        "title_id": title_id,
+        "studio_name": cleaned_studio,
+        "audio_type": body.audio_type,
+        "max_height": body.max_height,
+        "updated_at": now,
     }
 
 

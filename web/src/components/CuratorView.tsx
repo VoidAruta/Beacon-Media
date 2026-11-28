@@ -85,7 +85,7 @@ const SOURCE_PRESETS: SourcePreset[] = [
     hint: 'Каталог аниме и календарь онгоингов',
     provider_key: 'shikimori_catalog',
     name: 'Shikimori Каталог',
-    base_url: 'https://shikimori.one/api',
+    base_url: 'https://shikimori.io/api',
     catalog_priority: 15,
     stream_priority: 999,
   },
@@ -2327,7 +2327,7 @@ export function CuratorView({
                         placeholder={
                           newSrcType === 'tmdb_catalog'
                             ? 'https://api.themoviedb.org/3'
-                            : 'https://shikimori.one/api'
+                            : 'https://shikimori.io/api'
                         }
                         className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
                       />

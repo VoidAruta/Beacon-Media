@@ -35,7 +35,7 @@ _MULTISPACE_RE = re.compile(r"\s+")
 
 TMDB_IMAGE_POSTER_BASE = "https://image.tmdb.org/t/p/w500"
 TMDB_IMAGE_BACKDROP_BASE = "https://image.tmdb.org/t/p/w780"
-SHIKIMORI_BASE_SITE = "https://shikimori.one"
+SHIKIMORI_BASE_SITE = "https://shikimori.io"
 
 TMDB_GENRE_TOPIC_MAP: dict[int, tuple[str, str]] = {
     9648: ("TOPIC", "DETECTIVE_MYSTERY"),
@@ -951,12 +951,15 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
         self,
         http_client: httpx.AsyncClient | None = None,
         *,
-        api_base: str = "https://shikimori.one/api",
+        api_base: str = "https://shikimori.io/api",
         min_interval_sec: float = 0.35,
-        user_agent: str = "BeaconMedia/1.0 (+https://beacon-media.local)",
+        user_agent: str = "BeaconMedia/1.0",
     ) -> None:
         super().__init__(http_client=http_client)
-        self.api_base = api_base.rstrip("/")
+        cleaned_base = (api_base or "https://shikimori.io/api").strip().rstrip("/")
+        if "shikimori.one" in cleaned_base:
+            cleaned_base = cleaned_base.replace("shikimori.one", "shikimori.io")
+        self.api_base = cleaned_base
         self.min_interval_sec = max(0.0, float(min_interval_sec))
         self.user_agent = user_agent
         self._rate_lock = asyncio.Lock()
@@ -981,7 +984,12 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
                         await asyncio.sleep(wait_for)
                     self._last_request_mono = time.monotonic()
 
-                resp = await client.get(url, params=params, headers=headers)
+                resp = await client.get(
+                    url,
+                    params=params,
+                    headers=headers,
+                    follow_redirects=True,
+                )
                 if resp.status_code == 429 and attempt == 0:
                     retry_after = float(resp.headers.get("Retry-After", "1.0") or "1.0")
                     await asyncio.sleep(min(retry_after, 2.0))

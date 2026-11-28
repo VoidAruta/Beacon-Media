@@ -11,6 +11,13 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { api, KIND_LABELS, LIST_STATUS_LABELS } from '../lib/api';
+import {
+  buildCatalogUrl,
+  defaultCatalogQuery,
+  type CatalogQueryState,
+  type CinemaSection,
+  type YearRangePreset,
+} from '../lib/router';
 import type {
   CinemaCalendarData,
   CinemaCatalogData,
@@ -22,19 +29,6 @@ import type {
 } from '../types';
 import { PosterImage } from './PosterImage';
 import { VideoPlayerModal } from './VideoPlayerModal';
-
-type CinemaSection =
-  | 'HOME'
-  | 'MOVIE'
-  | 'SERIES'
-  | 'ANIME'
-  | 'DONGHUA'
-  | 'DORAMA'
-  | 'TV'
-  | 'CALENDAR'
-  | 'LISTS';
-
-type YearRangePreset = 'all' | '2020_2026' | '2010_2019' | 'before_2010';
 
 const WORLD_TABS: Array<{ id: CinemaSection; label: string }> = [
   { id: 'HOME', label: 'Главная' },
@@ -278,22 +272,29 @@ function EmptyCatalogState({ onOpenSources }: { onOpenSources?: () => void }) {
 }
 
 export function CinemaView({
+  profileId,
+  initialQuery,
+  isActive = true,
   onOpenSources,
   onOpenTitle,
   refreshToken = 0,
 }: {
+  profileId: string;
+  initialQuery?: CatalogQueryState;
+  isActive?: boolean;
   onOpenSources?: () => void;
   onOpenTitle: (card: TitleCard) => void;
   refreshToken?: number;
 }) {
-  const [section, setSection] = useState<CinemaSection>('HOME');
-  const [searchQuery, setSearchQuery] = useState('');
+  const initQ = initialQuery || defaultCatalogQuery();
+  const [section, setSection] = useState<CinemaSection>(initQ.tab);
+  const [searchQuery, setSearchQuery] = useState(initQ.q);
   const [statusFilter, setStatusFilter] = useState<string>('');
-  const [yearFilter, setYearFilter] = useState<string>('');
-  const [yearRange, setYearRange] = useState<YearRangePreset>('all');
+  const [yearFilter, setYearFilter] = useState<string>(initQ.year);
+  const [yearRange, setYearRange] = useState<YearRangePreset>(initQ.yearRange);
   const [tagFilter, setTagFilter] = useState<string>('');
-  const [sortOrder, setSortOrder] = useState<'new' | 'popular' | 'rating'>('new');
-  const [activeListTab, setActiveListTab] = useState<Exclude<WebListStatus, 'NONE'>>('WATCHING');
+  const [sortOrder, setSortOrder] = useState<'new' | 'popular' | 'rating'>(initQ.sort);
+  const [activeListTab, setActiveListTab] = useState<Exclude<WebListStatus, 'NONE'>>(initQ.listStatus);
 
   const [homeData, setHomeData] = useState<CinemaHomeData | null>(null);
   const [catalogData, setCatalogData] = useState<CinemaCatalogData | null>(null);
@@ -308,6 +309,47 @@ export function CinemaView({
 
   const [livePlay, setLivePlay] = useState<TvChannelInfo | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const skipNextUrlSyncRef = useRef<boolean>(false);
+
+  // Sync URL query params on browser Back/Forward when initialQuery changes
+  useEffect(() => {
+    if (!initialQuery) return;
+    skipNextUrlSyncRef.current = true;
+    setSection(initialQuery.tab);
+    setSearchQuery(initialQuery.q);
+    setYearRange(initialQuery.yearRange);
+    setYearFilter(initialQuery.year);
+    setSortOrder(initialQuery.sort);
+    setActiveListTab(initialQuery.listStatus);
+  }, [
+    initialQuery?.tab,
+    initialQuery?.q,
+    initialQuery?.yearRange,
+    initialQuery?.year,
+    initialQuery?.sort,
+    initialQuery?.listStatus,
+  ]);
+
+  // Keep URL query parameters synchronized with storefront filters so F5 never resets state
+  useEffect(() => {
+    if (!isActive || typeof window === 'undefined') return;
+    if (skipNextUrlSyncRef.current) {
+      skipNextUrlSyncRef.current = false;
+      return;
+    }
+    const nextUrl = buildCatalogUrl({
+      tab: section,
+      yearRange,
+      year: yearFilter,
+      q: searchQuery,
+      sort: sortOrder,
+      listStatus: activeListTab,
+    });
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (currentUrl !== nextUrl && window.location.pathname === '/') {
+      window.history.replaceState(window.history.state, '', nextUrl);
+    }
+  }, [isActive, section, yearRange, yearFilter, searchQuery, sortOrder, activeListTab]);
 
   const isSearching = searchQuery.trim().length > 0;
   const effectiveSection: CinemaSection = isSearching && section === 'HOME' ? 'MOVIE' : section;
@@ -340,6 +382,7 @@ export function CinemaView({
             q: searchQuery.trim(),
             kind: targetKind,
             limit: 48,
+            profile_id: profileId,
           },
           { signal: controller.signal },
         );
@@ -369,10 +412,10 @@ export function CinemaView({
       }
 
       if (section === 'HOME') {
-        const h = await api.getCinemaHome();
+        const h = await api.getCinemaHome(profileId);
         if (!controller.signal.aborted) setHomeData(h);
       } else if (section === 'CALENDAR') {
-        const cal = await api.getCinemaCalendar();
+        const cal = await api.getCinemaCalendar(profileId);
         if (!controller.signal.aborted) setCalendarData(cal);
       } else if (section === 'TV') {
         const tv = await api.getTvChannels();
@@ -382,9 +425,9 @@ export function CinemaView({
         }
       } else if (section === 'LISTS') {
         const [h, cat] = await Promise.all([
-          api.getCinemaHome(),
+          api.getCinemaHome(profileId),
           api.getCinemaCatalog(
-            { list_status: activeListTab, sort: sortOrder, page: 1, limit: 36 },
+            { profile_id: profileId, list_status: activeListTab, sort: sortOrder, page: 1, limit: 36 },
             { signal: controller.signal },
           ),
         ]);
@@ -395,6 +438,7 @@ export function CinemaView({
       } else {
         const cat = await api.getCinemaCatalog(
           {
+            profile_id: profileId,
             kind: section,
             status: statusFilter || undefined,
             year: yearFilter || undefined,
@@ -417,6 +461,7 @@ export function CinemaView({
       }
     }
   }, [
+    profileId,
     section,
     isSearching,
     searchQuery,
@@ -435,6 +480,7 @@ export function CinemaView({
     setLoadingMore(true);
     try {
       const more = await api.getCinemaCatalog({
+        profile_id: profileId,
         kind: section === 'LISTS' ? 'ALL' : section,
         list_status: section === 'LISTS' ? activeListTab : undefined,
         status: statusFilter || undefined,
@@ -460,6 +506,7 @@ export function CinemaView({
       setLoadingMore(false);
     }
   }, [
+    profileId,
     catalogData,
     loadingMore,
     isSearching,
@@ -994,7 +1041,25 @@ export function CinemaView({
           {loading ? (
             <div className="py-12 text-center text-sm text-slate-400">Загрузка каталога...</div>
           ) : !catalogData || catalogData.items.length === 0 ? (
-            !isSearching && section === 'LISTS' ? (
+            isSearching ? (
+              <div className="py-12 px-6 bg-[#181C23] border border-white/[0.08] rounded-2xl text-center space-y-3">
+                <p className="text-sm sm:text-base font-medium text-slate-200">Ничего не найдено</p>
+                <p className="text-xs text-slate-400">
+                  По запросу «{searchQuery.trim()}» нет совпадений. Попробуйте изменить написание или сбросить фильтры.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setYearFilter('');
+                    setYearRange('all');
+                  }}
+                  className="h-9 px-4 rounded-xl bg-white/[0.08] hover:bg-white/15 text-xs font-medium text-white cursor-pointer"
+                >
+                  Сбросить поиск
+                </button>
+              </div>
+            ) : section === 'LISTS' ? (
               <div className="py-12 bg-[#181C23] border border-white/[0.08] rounded-2xl text-center space-y-2">
                 <p className="text-sm text-slate-300">Список пуст.</p>
                 <p className="text-xs text-slate-500">

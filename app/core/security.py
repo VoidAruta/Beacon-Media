@@ -188,23 +188,6 @@ async def require_device_context(
             message="Missing X-Device-Id or X-Device-Token header",
             retryable=False,
         )
-    if not x_profile_id:
-        record_auth_failure(
-            request.app,
-            client_ip=client_ip,
-            path=req_path,
-            code="MISSING_PROFILE_HEADER",
-            device_id=x_device_id,
-            has_token=True,
-            profile_id=None,
-            client_version=x_client_version,
-        )
-        raise ApiError(
-            status_code=400,
-            code="MISSING_PROFILE_HEADER",
-            message="Missing required X-Profile-Id header",
-            retryable=False,
-        )
     if not x_client_version:
         record_auth_failure(
             request.app,
@@ -242,9 +225,16 @@ async def require_device_context(
             retryable=False,
         )
 
+    # Backward-compatible default profile fallback when X-Profile-Id header is omitted
+    resolved_profile_id = (
+        x_profile_id.strip()
+        if x_profile_id and x_profile_id.strip()
+        else str(device.get("profile_id") or "prof_grandma_01")
+    )
+
     profile_row = await db.fetchone(
         "SELECT * FROM profiles WHERE profile_id = ?",
-        (x_profile_id,),
+        (resolved_profile_id,),
     )
     if profile_row is None:
         record_auth_failure(
@@ -254,13 +244,13 @@ async def require_device_context(
             code="PROFILE_NOT_FOUND",
             device_id=x_device_id,
             has_token=True,
-            profile_id=x_profile_id,
+            profile_id=resolved_profile_id,
             client_version=x_client_version,
         )
         raise ApiError(
             status_code=404,
             code="PROFILE_NOT_FOUND",
-            message=f"Profile '{x_profile_id}' not found",
+            message=f"Profile '{resolved_profile_id}' not found",
             retryable=False,
         )
 
@@ -280,7 +270,7 @@ async def require_device_context(
 
     return DeviceContext(
         device_id=x_device_id,
-        profile_id=x_profile_id,
+        profile_id=resolved_profile_id,
         client_version=x_client_version,
         capabilities=parse_capabilities(x_client_capabilities),
         profile=dict(profile_row),

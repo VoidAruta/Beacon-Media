@@ -1,10 +1,12 @@
 import { ChangeEvent, MouseEvent, PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
+  Cast,
   Check,
   Download,
   FastForward,
   HardDrive,
+  ListVideo,
   Maximize,
   Minimize,
   Pause,
@@ -14,14 +16,13 @@ import {
   SkipBack,
   SkipForward,
   Subtitles,
-  Tv,
   Volume1,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import { api, formatDuration } from '../lib/api';
-import type { DeviceInfo, ResolvedPlayback, SubtitleTrack } from '../types';
+import type { DeviceInfo, ResolvedPlayback, SubtitleTrack, TitleDetail } from '../types';
 
 interface VideoPlayerModalProps {
   /** Either VOD playback request (titleId + episodeId) or direct live TV stream */
@@ -136,7 +137,14 @@ export function VideoPlayerModal({
   const pointerDownAtRef = useRef<number | null>(null);
   const singleClickTimerRef = useRef<number | null>(null);
 
-  const prefStorageKey = titleId ? `beacon_player_pref_${titleId}` : null;
+  const [activeTitleId, setActiveTitleId] = useState<string>(titleId || '');
+  const [currentEpId, setCurrentEpId] = useState<string>(episodeId || '');
+  const [titleDetail, setTitleDetail] = useState<TitleDetail | null>(null);
+  const [drawerSeasonNum, setDrawerSeasonNum] = useState<number>(1);
+  const [episodesDrawerOpen, setEpisodesDrawerOpen] = useState(false);
+  const activeEpisodeItemRef = useRef<HTMLButtonElement | null>(null);
+
+  const prefStorageKey = activeTitleId ? `beacon_player_pref_${profileId}_${activeTitleId}` : null;
   const savedPref = useMemo(() => {
     if (!prefStorageKey) return null;
     try {
@@ -149,7 +157,6 @@ export function VideoPlayerModal({
     }
   }, [prefStorageKey]);
 
-  const [currentEpId, setCurrentEpId] = useState<string>(episodeId || '');
   const [selectedStudio, setSelectedStudio] = useState<string | undefined>(
     initialStudio || savedPref?.studio || undefined,
   );
@@ -174,9 +181,8 @@ export function VideoPlayerModal({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [hudVisible, setHudVisible] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [tvMenuOpen, setTvMenuOpen] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
-  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [castDevices, setCastDevices] = useState<DeviceInfo[]>([]);
   const [sendingTv, setSendingTv] = useState(false);
 
   const [autoSkipCredits, setAutoSkipCredits] = useState(true);
@@ -202,14 +208,14 @@ export function VideoPlayerModal({
   // Live refs so the single 2.5s HUD auto-hide timer never depends on currentTime
   const playingRef = useRef(playing);
   const settingsOpenRef = useRef(settingsOpen);
-  const tvMenuOpenRef = useRef(tvMenuOpen);
+  const episodesDrawerOpenRef = useRef(episodesDrawerOpen);
   const isScrubbingRef = useRef(isScrubbing);
   playingRef.current = playing;
   settingsOpenRef.current = settingsOpen;
-  tvMenuOpenRef.current = tvMenuOpen;
+  episodesDrawerOpenRef.current = episodesDrawerOpen;
   isScrubbingRef.current = isScrubbing;
 
-  // Persist per-title voiceover and quality preference
+  // Persist per-profile per-title voiceover and quality preference locally
   useEffect(() => {
     if (!prefStorageKey) return;
     try {
@@ -245,7 +251,7 @@ export function VideoPlayerModal({
     if (
       playingRef.current &&
       !settingsOpenRef.current &&
-      !tvMenuOpenRef.current &&
+      !episodesDrawerOpenRef.current &&
       !isScrubbingRef.current
     ) {
       hudTimerRef.current = window.setTimeout(() => {
@@ -253,7 +259,7 @@ export function VideoPlayerModal({
         if (
           playingRef.current &&
           !settingsOpenRef.current &&
-          !tvMenuOpenRef.current &&
+          !episodesDrawerOpenRef.current &&
           !isScrubbingRef.current
         ) {
           setHudVisible(false);
@@ -269,7 +275,7 @@ export function VideoPlayerModal({
 
   // Single unified auto-hide effect (never resets on currentTime ticks)
   useEffect(() => {
-    if (!playing || settingsOpen || tvMenuOpen || isScrubbing) {
+    if (!playing || settingsOpen || episodesDrawerOpen || isScrubbing) {
       clearHudTimer();
       setHudVisible(true);
       return;
@@ -278,11 +284,11 @@ export function VideoPlayerModal({
     return () => {
       clearHudTimer();
     };
-  }, [playing, settingsOpen, tvMenuOpen, isScrubbing, clearHudTimer, scheduleHudHide]);
+  }, [playing, settingsOpen, episodesDrawerOpen, isScrubbing, clearHudTimer, scheduleHudHide]);
 
   const persistProgress = useCallback(
     async (forceCompleted = false) => {
-      if (mode !== 'vod' || !titleId || !currentEpId) return;
+      if (mode !== 'vod' || !activeTitleId || !currentEpId) return;
       const vid = videoRef.current;
       const pos = Math.floor(vid ? vid.currentTime : currentTime);
       const dur = Math.floor(
@@ -292,7 +298,7 @@ export function VideoPlayerModal({
       lastSavedSecRef.current = pos;
       try {
         await api.saveCinemaProgress({
-          title_id: titleId,
+          title_id: activeTitleId,
           episode_id: currentEpId,
           position_sec: Math.max(0, pos),
           duration_sec: Math.max(0, dur),
@@ -304,28 +310,74 @@ export function VideoPlayerModal({
         // non-blocking progress save
       }
     },
-    [mode, titleId, currentEpId, currentTime, duration, playback?.duration_sec, profileId, onProgressSaved],
+    [mode, activeTitleId, currentEpId, currentTime, duration, playback?.duration_sec, profileId, onProgressSaved],
   );
 
-  // Load paired TV devices list for "Перекинуть на ТВ"
+  // Load ONLY cast-enabled devices for Settings -> "Передать на устройство"
   useEffect(() => {
     if (mode !== 'vod') return;
     api
-      .getDevices()
-      .then((res) => setDevices(res.devices || []))
-      .catch(() => setDevices([]));
+      .getDevices({ castOnly: true })
+      .then((res) => setCastDevices((res.devices || []).filter((d) => d.allow_cast !== false)))
+      .catch(() => setCastDevices([]));
   }, [mode]);
 
-  // Resolve VOD stream whenever episode / studio / quality changes
+  // Load title detail (seasons, episodes, progress, cache badges, related seasons, server prefs)
   useEffect(() => {
-    if (mode !== 'vod' || !titleId || !currentEpId) return;
+    if (mode !== 'vod' || !activeTitleId) return;
+    let active = true;
+    api
+      .getCinemaTitle(activeTitleId, profileId)
+      .then((d) => {
+        if (!active) return;
+        setTitleDetail(d);
+        const matchSeason = d.seasons.find((s) =>
+          s.episodes.some((ep) => ep.episode_id === currentEpId),
+        );
+        if (matchSeason) {
+          setDrawerSeasonNum(matchSeason.season_number);
+        } else if (d.seasons.length > 0) {
+          setDrawerSeasonNum(d.seasons[0].season_number);
+        }
+        if (d.title_pref?.max_height && QUALITIES.includes(d.title_pref.max_height)) {
+          setQuality(d.title_pref.max_height);
+        }
+      })
+      .catch(() => {
+        // non-blocking for drawer
+      });
+    return () => {
+      active = false;
+    };
+  }, [mode, activeTitleId, profileId]);
+
+  // Sync active drawer season tab & auto-scroll to active episode when drawer opens
+  useEffect(() => {
+    if (!episodesDrawerOpen) return;
+    if (titleDetail) {
+      const matchSeason = titleDetail.seasons.find((s) =>
+        s.episodes.some((ep) => ep.episode_id === currentEpId),
+      );
+      if (matchSeason) {
+        setDrawerSeasonNum(matchSeason.season_number);
+      }
+    }
+    const raf = window.requestAnimationFrame(() => {
+      activeEpisodeItemRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [episodesDrawerOpen, currentEpId, titleDetail]);
+
+  // Resolve VOD stream whenever title / episode / studio / quality changes
+  useEffect(() => {
+    if (mode !== 'vod' || !activeTitleId || !currentEpId) return;
     let active = true;
     setLoading(true);
     setStreamError(null);
     completed85Ref.current = null;
     api
       .resolveCinemaPlayback({
-        title_id: titleId,
+        title_id: activeTitleId,
         episode_id: currentEpId,
         studio_name: selectedStudio,
         audio_type: selectedAudioType,
@@ -348,7 +400,7 @@ export function VideoPlayerModal({
     return () => {
       active = false;
     };
-  }, [mode, titleId, currentEpId, selectedStudio, selectedAudioType, quality, profileId]);
+  }, [mode, activeTitleId, currentEpId, selectedStudio, selectedAudioType, quality, profileId]);
 
   const activeStreamUrl =
     mode === 'live' ? liveChannel?.stream_url || '' : playback?.stream_url || '';
@@ -690,8 +742,8 @@ export function VideoPlayerModal({
       } else if (e.key === 'Escape') {
         if (settingsOpen) {
           setSettingsOpen(false);
-        } else if (tvMenuOpen) {
-          setTvMenuOpen(false);
+        } else if (episodesDrawerOpen) {
+          setEpisodesDrawerOpen(false);
         } else if (!document.fullscreenElement) {
           handleClose();
         }
@@ -733,14 +785,13 @@ export function VideoPlayerModal({
     goToPrevEpisode,
     handleClose,
     settingsOpen,
-    tvMenuOpen,
+    episodesDrawerOpen,
   ]);
 
   useEffect(() => {
     function onFsChange() {
       setIsFullscreen(Boolean(document.fullscreenElement));
       setSettingsOpen(false);
-      setTvMenuOpen(false);
       bumpHud();
     }
     document.addEventListener('fullscreenchange', onFsChange);
@@ -754,8 +805,8 @@ export function VideoPlayerModal({
       setSettingsOpen(false);
       return;
     }
-    if (tvMenuOpen) {
-      setTvMenuOpen(false);
+    if (episodesDrawerOpen) {
+      setEpisodesDrawerOpen(false);
       return;
     }
     pointerDownAtRef.current = performance.now();
@@ -847,32 +898,32 @@ export function VideoPlayerModal({
   }, [mode, autoSkipCredits, autoNextEpisode, playback, currentTime, goToNextEpisode]);
 
   async function handleCastToTv(targetDevice: DeviceInfo) {
-    if (!titleId || !currentEpId) return;
+    if (!activeTitleId || !currentEpId) return;
     setSendingTv(true);
     try {
       const pos = Math.floor(videoRef.current?.currentTime || currentTime);
       await api.remotePlay(targetDevice.device_id, {
-        title_id: titleId,
+        title_id: activeTitleId,
         episode_id: currentEpId,
         position_sec: pos,
         force_interrupt: true,
       });
       videoRef.current?.pause();
-      setTvMenuOpen(false);
+      setSettingsOpen(false);
       showToast(`Отправлено на «${targetDevice.device_name}» (${formatDuration(pos)})`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Не удалось отправить на ТВ');
+      showToast(err instanceof Error ? err.message : 'Не удалось отправить на устройство');
     } finally {
       setSendingTv(false);
     }
   }
 
   async function handleQueueCurrentEpisodeCache() {
-    if (!titleId || !currentEpId) return;
+    if (!activeTitleId || !currentEpId) return;
     setCacheBusy(true);
     try {
       await api.queueEpisodeCache({
-        title_id: titleId,
+        title_id: activeTitleId,
         episode_id: currentEpId,
         voiceover: selectedStudio,
         profile_id: profileId,
@@ -882,6 +933,44 @@ export function VideoPlayerModal({
       showToast(err instanceof Error ? err.message : 'Ошибка постановки в кэш');
     } finally {
       setCacheBusy(false);
+    }
+  }
+
+  function handleSelectDrawerEpisode(epId: string, seasonNum: number, epNum: number) {
+    if (epId === currentEpId) {
+      setEpisodesDrawerOpen(false);
+      return;
+    }
+    void persistProgress(false);
+    setCurrentEpId(epId);
+    setCurrentTime(0);
+    setEpisodesDrawerOpen(false);
+    bumpHud();
+    showToast(`Сезон ${seasonNum} · Серия ${epNum}`);
+  }
+
+  async function handleSwitchRelatedTitle(relatedTitleId: string, relatedTitleName: string) {
+    try {
+      void persistProgress(false);
+      const nextDetail = await api.getCinemaTitle(relatedTitleId, profileId);
+      const firstEp =
+        nextDetail.seasons
+          .flatMap((s) => s.episodes)
+          .find((e) => e.episode_id === (nextDetail.new_episode_id || nextDetail.current_episode_id)) ||
+        nextDetail.seasons[0]?.episodes[0];
+      if (!firstEp) {
+        showToast('У выбранного сезона пока нет серий');
+        return;
+      }
+      setTitleDetail(nextDetail);
+      setActiveTitleId(nextDetail.title_id);
+      setCurrentEpId(firstEp.episode_id);
+      setDrawerSeasonNum(firstEp.season_number);
+      setCurrentTime(0);
+      setEpisodesDrawerOpen(false);
+      showToast(`${relatedTitleName} · С${firstEp.season_number}·Э${firstEp.episode_number}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Не удалось переключить сезон');
     }
   }
 
@@ -961,6 +1050,16 @@ export function VideoPlayerModal({
     [updateScrubFromPointer],
   );
 
+  const drawerSeasons = titleDetail?.seasons || [];
+  const activeDrawerSeason =
+    drawerSeasons.find((s) => s.season_number === drawerSeasonNum) || drawerSeasons[0] || null;
+  const hasSeriesPicker =
+    mode === 'vod' &&
+    Boolean(
+      (titleDetail && titleDetail.type === 'SERIES' && drawerSeasons.length > 0) ||
+        (titleDetail?.related_titles && titleDetail.related_titles.length > 0),
+    );
+
   return (
     <div
       ref={containerRef}
@@ -969,7 +1068,7 @@ export function VideoPlayerModal({
       onPointerDown={bumpHud}
       onKeyDown={bumpHud}
       className={`fixed inset-0 z-50 bg-black text-white select-none overflow-hidden focus:outline-none ${
-        !hudVisible && playing && !settingsOpen && !tvMenuOpen && !isScrubbing ? 'cursor-none' : ''
+        !hudVisible && playing && !settingsOpen && !episodesDrawerOpen && !isScrubbing ? 'cursor-none' : ''
       }`}
       role="dialog"
       aria-modal="true"
@@ -1238,52 +1337,25 @@ export function VideoPlayerModal({
             )}
           </div>
 
-          {/* Right compact icons: Cast to TV, Gear Settings, PiP, Fullscreen */}
+          {/* Right compact icons: Seasons & Episodes drawer, Gear Settings (incl. Cast), PiP, Fullscreen */}
           <div className="relative flex items-center gap-1.5">
-            {mode === 'vod' && devices.length > 0 && (
-              <div className="relative">
-                <button
-                  type="button"
-                  disabled={sendingTv}
-                  onClick={() => {
-                    if (devices.length === 1) {
-                      void handleCastToTv(devices[0]);
-                    } else {
-                      setTvMenuOpen((o) => !o);
-                      setSettingsOpen(false);
-                    }
-                  }}
-                  className="h-8 px-3 rounded-full bg-black/45 backdrop-blur-md border border-white/10 hover:bg-white/15 text-xs font-medium text-slate-100 inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Tv className="w-3.5 h-3.5 text-[#E8A838]" aria-hidden="true" />
-                  <span className="hidden sm:inline">Перекинуть на ТВ</span>
-                </button>
-
-                {tvMenuOpen && devices.length > 1 && (
-                  <div className="absolute right-0 bottom-11 w-60 p-2 rounded-2xl bg-[#12161E]/90 backdrop-blur-xl border border-white/12 shadow-2xl space-y-1 z-30">
-                    <div className="px-2 py-1 text-[11px] font-medium text-slate-400">
-                      Выберите телевизор
-                    </div>
-                    {devices.map((dev) => (
-                      <button
-                        key={dev.device_id}
-                        type="button"
-                        onClick={() => void handleCastToTv(dev)}
-                        className="w-full px-2.5 py-2 rounded-xl hover:bg-white/10 text-left flex items-center justify-between text-xs text-white cursor-pointer"
-                      >
-                        <span className="truncate">{dev.device_name}</span>
-                        <span
-                          className={`text-[10px] ${
-                            dev.ws_connected ? 'text-emerald-400' : 'text-slate-500'
-                          }`}
-                        >
-                          {dev.ws_connected ? 'онлайн' : 'офлайн'}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+            {hasSeriesPicker && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEpisodesDrawerOpen((o) => !o);
+                  setSettingsOpen(false);
+                }}
+                aria-label="Сезоны и серии"
+                className={`h-9 px-3 rounded-full backdrop-blur-md border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                  episodesDrawerOpen
+                    ? 'bg-[#E8A838] text-[#0F1115] border-[#E8A838] font-semibold'
+                    : 'bg-black/45 border-white/10 hover:bg-white/15 text-slate-100'
+                }`}
+              >
+                <ListVideo className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Сезоны и серии</span>
+              </button>
             )}
 
             {mode === 'vod' && (
@@ -1292,7 +1364,7 @@ export function VideoPlayerModal({
                   type="button"
                   onClick={() => {
                     setSettingsOpen((o) => !o);
-                    setTvMenuOpen(false);
+                    setEpisodesDrawerOpen(false);
                   }}
                   aria-label="Настройки плеера"
                   className={`w-9 h-9 rounded-full backdrop-blur-md border flex items-center justify-center cursor-pointer transition-colors ${
@@ -1305,19 +1377,29 @@ export function VideoPlayerModal({
                 </button>
 
                 {settingsOpen && (
-                  <div className="absolute right-0 bottom-11 w-80 max-h-[75vh] overflow-y-auto p-3.5 rounded-2xl bg-[#12161E]/90 backdrop-blur-xl border border-white/12 shadow-2xl space-y-3.5 text-xs z-30">
+                  <div className="absolute right-0 bottom-11 w-80 max-h-[75vh] overflow-y-auto p-3.5 rounded-2xl bg-[#12161E]/95 backdrop-blur-xl border border-white/12 shadow-2xl space-y-3.5 text-xs z-30">
                     {/* Audio / Voiceover */}
-                    {playback && playback.available_audio.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="text-[11px] font-medium text-slate-400">Озвучка / источник</div>
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-medium text-slate-400">Озвучка / источник</div>
+                      {playback && playback.available_audio.length > 0 ? (
                         <select
                           aria-label="Выбор озвучки"
                           value={`${selectedStudio || ''}::${selectedAudioType || 'DUB'}`}
                           onChange={(e) => {
                             const [st, at] = e.target.value.split('::');
+                            const nextAudio = (at as 'DUB' | 'SUB' | 'ORIGINAL') || 'DUB';
                             setSelectedStudio(st);
-                            setSelectedAudioType((at as 'DUB' | 'SUB' | 'ORIGINAL') || 'DUB');
+                            setSelectedAudioType(nextAudio);
                             showToast(`Озвучка: ${st}`);
+                            if (activeTitleId) {
+                              void api
+                                .saveTitlePref(profileId, activeTitleId, {
+                                  studio_name: st,
+                                  audio_type: nextAudio,
+                                  max_height: quality,
+                                })
+                                .catch(() => {});
+                            }
                           }}
                           className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/10 text-xs text-white"
                         >
@@ -1331,8 +1413,12 @@ export function VideoPlayerModal({
                             </option>
                           ))}
                         </select>
-                      </div>
-                    )}
+                      ) : (
+                        <div className="px-2.5 py-2 rounded-lg bg-white/[0.04] border border-white/[0.06] text-slate-400">
+                          Нет доступных озвучек
+                        </div>
+                      )}
+                    </div>
 
                     {/* Quality & Speed */}
                     <div className="grid grid-cols-2 gap-2.5">
@@ -1343,7 +1429,18 @@ export function VideoPlayerModal({
                             <button
                               key={q}
                               type="button"
-                              onClick={() => setQuality(q)}
+                              onClick={() => {
+                                setQuality(q);
+                                if (activeTitleId) {
+                                  void api
+                                    .saveTitlePref(profileId, activeTitleId, {
+                                      studio_name: selectedStudio || null,
+                                      audio_type: selectedAudioType || 'DUB',
+                                      max_height: q,
+                                    })
+                                    .catch(() => {});
+                                }
+                              }}
                               className={`flex-1 h-7 rounded-lg font-mono text-[11px] cursor-pointer ${
                                 quality === q
                                   ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
@@ -1489,6 +1586,40 @@ export function VideoPlayerModal({
                       </label>
                     </div>
 
+                    {/* Safe Cast inside ⚙ Settings (ONLY allow_cast=true devices) */}
+                    <div className="space-y-1.5 pt-2 border-t border-white/10">
+                      <div className="text-[11px] font-medium text-slate-400 flex items-center gap-1.5">
+                        <Cast className="w-3.5 h-3.5 text-[#E8A838]" aria-hidden="true" />
+                        <span>Передать на устройство</span>
+                      </div>
+                      {castDevices.length > 0 ? (
+                        <div className="space-y-1">
+                          {castDevices.map((dev) => (
+                            <button
+                              key={dev.device_id}
+                              type="button"
+                              disabled={sendingTv}
+                              onClick={() => void handleCastToTv(dev)}
+                              className="w-full px-2.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/12 disabled:opacity-50 text-left flex items-center justify-between gap-2 cursor-pointer transition-colors"
+                            >
+                              <span className="text-white truncate">{dev.device_name}</span>
+                              <span
+                                className={`text-[10px] shrink-0 ${
+                                  dev.ws_connected ? 'text-emerald-400' : 'text-slate-500'
+                                }`}
+                              >
+                                {dev.ws_connected ? 'онлайн' : 'офлайн'}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-slate-500 leading-relaxed">
+                          Нет разрешённых устройств. Включите Cast в «Настройки → Устройства и ТВ».
+                        </p>
+                      )}
+                    </div>
+
                     {/* Offline Cache Button */}
                     <div className="pt-2 border-t border-white/10">
                       <button
@@ -1535,6 +1666,133 @@ export function VideoPlayerModal({
           </div>
         </div>
       </div>
+
+      {/* Right Translucent Slide-Over Drawer: Seasons & Episodes Picker (works inside Fullscreen too) */}
+      {episodesDrawerOpen && hasSeriesPicker && (
+        <aside
+          aria-label="Выбор сезона и серии"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute top-0 right-0 bottom-0 z-40 w-full max-w-sm bg-[#0F1115]/90 backdrop-blur-xl border-l border-white/12 shadow-2xl flex flex-col"
+        >
+          <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-white truncate">Сезоны и серии</h3>
+              <p className="text-[11px] text-slate-400 truncate">
+                {titleDetail?.title || playback?.display_title}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setEpisodesDrawerOpen(false)}
+              aria-label="Закрыть список серий"
+              className="w-8 h-8 rounded-lg bg-white/[0.07] hover:bg-white/15 flex items-center justify-center text-slate-200 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Horizontal Season Tabs + Related Anime Seasons */}
+          {(drawerSeasons.length > 1 || (titleDetail?.related_titles && titleDetail.related_titles.length > 0)) && (
+            <div className="px-4 py-2.5 border-b border-white/10 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              {drawerSeasons.map((s) => {
+                const active = activeDrawerSeason?.season_number === s.season_number;
+                return (
+                  <button
+                    key={s.season_number}
+                    type="button"
+                    onClick={() => setDrawerSeasonNum(s.season_number)}
+                    className={`h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                        : 'bg-white/[0.06] text-slate-300 hover:bg-white/12 hover:text-white'
+                    }`}
+                  >
+                    Сезон {s.season_number}
+                  </button>
+                );
+              })}
+
+              {(titleDetail?.related_titles || []).map((rel) => (
+                <button
+                  key={rel.title_id}
+                  type="button"
+                  onClick={() => void handleSwitchRelatedTitle(rel.title_id, rel.title)}
+                  title={`Перейти к «${rel.title}» (${rel.year})`}
+                  className="h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 bg-white/[0.05] border border-white/10 text-slate-300 hover:border-[#E8A838]/60 hover:text-white cursor-pointer transition-colors"
+                >
+                  {rel.title} ({rel.year})
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Episode List with Auto-Scroll, Progress Bar & Offline Cache Badge */}
+          <div className="flex-1 overflow-y-auto p-3 space-y-2">
+            {(activeDrawerSeason?.episodes || []).map((ep) => {
+              const isCurrent = ep.episode_id === currentEpId;
+              const pct =
+                ep.duration_sec > 0
+                  ? Math.min(100, Math.round((ep.position_sec / ep.duration_sec) * 100))
+                  : 0;
+              return (
+                <button
+                  key={ep.episode_id}
+                  ref={isCurrent ? activeEpisodeItemRef : null}
+                  type="button"
+                  onClick={() =>
+                    handleSelectDrawerEpisode(ep.episode_id, ep.season_number, ep.episode_number)
+                  }
+                  className={`w-full p-3 rounded-xl border text-left transition-colors space-y-2 cursor-pointer ${
+                    isCurrent
+                      ? 'bg-[#E8A838]/15 border-[#E8A838]/70'
+                      : 'bg-white/[0.04] border-white/[0.07] hover:bg-white/[0.09] hover:border-white/20'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex items-center gap-2">
+                      <span className="font-mono tabular-nums text-xs font-semibold text-[#F2B84B] shrink-0">
+                        Э{String(ep.episode_number).padStart(2, '0')}
+                      </span>
+                      <span className="text-xs font-semibold text-white truncate">
+                        {ep.title}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {ep.cache_status === 'READY' && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-medium inline-flex items-center gap-0.5">
+                          <HardDrive className="w-2.5 h-2.5" aria-hidden="true" />
+                          <span>Кэш</span>
+                        </span>
+                      )}
+                      {ep.is_completed ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" aria-label="Просмотрено" />
+                      ) : isCurrent ? (
+                        <Play className="w-3.5 h-3.5 text-[#E8A838] fill-current" aria-hidden="true" />
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono tabular-nums">
+                    <span>{formatDuration(ep.duration_sec)}</span>
+                    {ep.is_completed ? (
+                      <span className="text-emerald-400">Просмотрено</span>
+                    ) : pct > 0 ? (
+                      <span>{pct}%</span>
+                    ) : null}
+                  </div>
+
+                  <div className="h-1 w-full bg-white/10 rounded-full overflow-hidden">
+                    <div
+                      className={`h-full ${ep.is_completed ? 'bg-emerald-400' : 'bg-[#E8A838]'}`}
+                      style={{ width: `${ep.is_completed ? 100 : pct}%` }}
+                    />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </aside>
+      )}
     </div>
   );
 }

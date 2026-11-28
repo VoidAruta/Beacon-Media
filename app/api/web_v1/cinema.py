@@ -46,7 +46,7 @@ WEEKDAY_LABELS = {
 
 class ListStatusPatchRequest(BaseModel):
     list_status: Literal["NONE", "WATCHING", "PLANNED", "COMPLETED", "ON_HOLD", "DROPPED"]
-    profile_id: str = DEFAULT_WEB_PROFILE
+    profile_id: str | None = None
 
 
 class CinemaPlaybackResolveRequest(BaseModel):
@@ -55,7 +55,7 @@ class CinemaPlaybackResolveRequest(BaseModel):
     studio_name: str | None = None
     audio_type: Literal["DUB", "SUB", "ORIGINAL"] | None = None
     max_height: int = Field(default=1080, ge=360, le=1080)
-    profile_id: str = DEFAULT_WEB_PROFILE
+    profile_id: str | None = None
 
 
 class CinemaProgressRequest(BaseModel):
@@ -64,13 +64,15 @@ class CinemaProgressRequest(BaseModel):
     position_sec: int = Field(ge=0)
     duration_sec: int = Field(default=0, ge=0)
     is_completed: bool = False
-    profile_id: str = DEFAULT_WEB_PROFILE
+    profile_id: str | None = None
 
 
-async def _resolve_profile_id(request: Request, profile_id: str) -> str:
+async def _resolve_profile_id(request: Request, profile_id: str | None) -> str:
     db = request.app.state.db
+    header_pid = (request.headers.get("X-Profile-Id") or "").strip() or None
+    candidate = (profile_id.strip() if isinstance(profile_id, str) and profile_id.strip() else None) or header_pid or DEFAULT_WEB_PROFILE
     row = await db.fetchone(
-        "SELECT profile_id FROM profiles WHERE profile_id = ?", (profile_id,)
+        "SELECT profile_id FROM profiles WHERE profile_id = ?", (candidate,)
     )
     if row is not None:
         return str(row["profile_id"])
@@ -157,7 +159,7 @@ def _serialize_title_card(row: Any) -> dict[str, Any]:
 @router.get("/home")
 async def cinema_home(
     request: Request,
-    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+    profile_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     db = request.app.state.db
     pid = await _resolve_profile_id(request, profile_id)
@@ -327,7 +329,7 @@ async def cinema_federated_search(
     q: str = Query(..., min_length=2),
     kind: str = Query(default="ALL"),
     limit: int = Query(default=48, ge=1, le=120),
-    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+    profile_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """Hybrid 3-tier search: instant SQLite FTS5 local results + parallel live fallback with write-through."""
     db = request.app.state.db
@@ -366,7 +368,7 @@ async def cinema_federated_search(
 @router.get("/catalog")
 async def cinema_catalog(
     request: Request,
-    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+    profile_id: str | None = Query(default=None),
     kind: str = Query(default="ALL"),
     status: str | None = Query(default=None),
     year: int | None = Query(default=None),
@@ -576,7 +578,7 @@ async def cinema_catalog(
 @router.get("/calendar")
 async def cinema_calendar(
     request: Request,
-    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+    profile_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     db = request.app.state.db
     pid = await _resolve_profile_id(request, profile_id)
@@ -659,7 +661,7 @@ async def cinema_title_detail_by_ref(
     source: str,
     external_id: str,
     request: Request,
-    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+    profile_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """Resolve routed title page URL /title/:source/:externalId directly on reload (F5)."""
     db = request.app.state.db
@@ -715,7 +717,7 @@ def _extract_franchise_prefix(title_text: str | None) -> str:
 async def cinema_title_detail(
     title_id: str,
     request: Request,
-    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+    profile_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     db = request.app.state.db
     pid = await _resolve_profile_id(request, profile_id)
@@ -766,6 +768,15 @@ async def cinema_title_detail(
         LIMIT 1
         """,
         (pid, str(title_row["content_kind"])),
+    )
+
+    title_pref_row = await db.fetchone(
+        """
+        SELECT studio_name, audio_type, max_height, updated_at
+        FROM profile_title_prefs
+        WHERE profile_id = ? AND title_id = ?
+        """,
+        (pid, title_id),
     )
 
     tag_rows = await db.fetchall(
@@ -880,10 +891,27 @@ async def cinema_title_detail(
             "available_studios": all_studios,
             "preferred_studio": (
                 {
-                    "studio_name": str(pref_row["studio_name"]),
-                    "audio_type": str(pref_row["audio_type"]),
+                    "studio_name": str(title_pref_row["studio_name"]),
+                    "audio_type": str(title_pref_row["audio_type"]),
                 }
-                if pref_row
+                if (title_pref_row and title_pref_row["studio_name"])
+                else (
+                    {
+                        "studio_name": str(pref_row["studio_name"]),
+                        "audio_type": str(pref_row["audio_type"]),
+                    }
+                    if pref_row
+                    else None
+                )
+            ),
+            "title_pref": (
+                {
+                    "studio_name": title_pref_row["studio_name"],
+                    "audio_type": str(title_pref_row["audio_type"]),
+                    "max_height": int(title_pref_row["max_height"]),
+                    "updated_at": str(title_pref_row["updated_at"]),
+                }
+                if title_pref_row
                 else None
             ),
             "seasons": [
@@ -984,35 +1012,47 @@ async def cinema_resolve_playback(
 
     preferred_override: list[str] | None = None
     chosen_audio_type = body.audio_type
-    if body.studio_name:
-        sname = body.studio_name.strip()
+    effective_studio = body.studio_name.strip() if body.studio_name and body.studio_name.strip() else None
+
+    if not effective_studio:
+        saved_pref = await db.fetchone(
+            "SELECT studio_name, audio_type FROM profile_title_prefs WHERE profile_id = ? AND title_id = ?",
+            (pid, body.title_id),
+        )
+        if saved_pref and saved_pref["studio_name"]:
+            effective_studio = str(saved_pref["studio_name"])
+            if not chosen_audio_type and saved_pref["audio_type"]:
+                chosen_audio_type = str(saved_pref["audio_type"])  # type: ignore[assignment]
+
+    if effective_studio:
         if not chosen_audio_type:
             match_tr = next(
-                (t for t in available_audio if str(t.get("studio_name")) == sname),
+                (t for t in available_audio if str(t.get("studio_name")) == effective_studio),
                 None,
             )
             chosen_audio_type = str(match_tr.get("audio_type") or "DUB") if match_tr else "DUB"
-        max_row = await db.fetchone(
-            """
-            SELECT MAX(priority_score) AS mx
-            FROM profile_voiceover_prefs
-            WHERE profile_id = ? AND content_kind = ?
-            """,
-            (pid, content_kind),
-        )
-        new_score = max(10.0, float(max_row["mx"] or 0.0) + 5.0)
-        await db.execute(
-            """
-            INSERT INTO profile_voiceover_prefs (
-                profile_id, content_kind, studio_name, audio_type, priority_score, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(profile_id, content_kind, studio_name, audio_type) DO UPDATE SET
-                priority_score = excluded.priority_score,
-                updated_at = excluded.updated_at
-            """,
-            (pid, content_kind, sname, chosen_audio_type, new_score, now_str),
-        )
-        preferred_override = [sname]
+        if body.studio_name:
+            max_row = await db.fetchone(
+                """
+                SELECT MAX(priority_score) AS mx
+                FROM profile_voiceover_prefs
+                WHERE profile_id = ? AND content_kind = ?
+                """,
+                (pid, content_kind),
+            )
+            new_score = max(10.0, float(max_row["mx"] or 0.0) + 5.0)
+            await db.execute(
+                """
+                INSERT INTO profile_voiceover_prefs (
+                    profile_id, content_kind, studio_name, audio_type, priority_score, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id, content_kind, studio_name, audio_type) DO UPDATE SET
+                    priority_score = excluded.priority_score,
+                    updated_at = excluded.updated_at
+                """,
+                (pid, content_kind, effective_studio, chosen_audio_type, new_score, now_str),
+            )
+        preferred_override = [effective_studio]
 
     stream_tracker = getattr(request.app.state, "stream_tracker", None)
     if stream_tracker is not None:
@@ -1033,6 +1073,25 @@ async def cinema_resolve_playback(
     ep_row = bundle["ep_row"]
     resolved = bundle["resolved"]
     stream_id = bundle["stream_id"]
+
+    # Persist per-profile per-title voiceover & quality preference for cross-device continuity
+    saved_studio = effective_studio or resolved.studio_name
+    saved_audio_type = chosen_audio_type or resolved.audio_type or "DUB"
+    if saved_audio_type not in ("DUB", "SUB", "ORIGINAL"):
+        saved_audio_type = "DUB"
+    await db.execute(
+        """
+        INSERT INTO profile_title_prefs (
+            profile_id, title_id, studio_name, audio_type, max_height, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(profile_id, title_id) DO UPDATE SET
+            studio_name = COALESCE(excluded.studio_name, profile_title_prefs.studio_name),
+            audio_type = excluded.audio_type,
+            max_height = excluded.max_height,
+            updated_at = excluded.updated_at
+        """,
+        (pid, body.title_id, saved_studio, saved_audio_type, body.max_height, now_str),
+    )
 
     prog = await db.fetchone(
         """

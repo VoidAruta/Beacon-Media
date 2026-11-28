@@ -14,6 +14,7 @@ import type {
   MatchOverridePayload,
   MediaSourceInfo,
   MetadataSyncResult,
+  PairedDeviceType,
   ProfileHistoryData,
   ProviderSearchStatus,
   ProviderTypeMeta,
@@ -24,6 +25,7 @@ import type {
   StremioValidateResult,
   SystemMetrics,
   TitleDetail,
+  TitlePlaybackPref,
   TvCategoryInfo,
   TvChannelInfo,
   TvPlaylistInfo,
@@ -42,9 +44,47 @@ export class ApiClientError extends Error {
   }
 }
 
+const ACTIVE_PROFILE_STORAGE_KEY = 'beacon_active_profile_id';
+let activeProfileIdState: string | null = null;
+
+export function getActiveProfileId(): string | null {
+  if (activeProfileIdState) return activeProfileIdState;
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = window.localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY);
+      if (saved && saved.trim()) {
+        activeProfileIdState = saved.trim();
+        return activeProfileIdState;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return null;
+}
+
+export function setActiveProfileId(profileId: string | null): void {
+  activeProfileIdState = profileId && profileId.trim() ? profileId.trim() : null;
+  if (typeof window !== 'undefined') {
+    try {
+      if (activeProfileIdState) {
+        window.localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, activeProfileIdState);
+      } else {
+        window.localStorage.removeItem(ACTIVE_PROFILE_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers || {});
   headers.set('X-Requested-With', 'XMLHttpRequest');
+  const currentPid = getActiveProfileId();
+  if (currentPid && !headers.has('X-Profile-Id')) {
+    headers.set('X-Profile-Id', currentPid);
+  }
   if (init?.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
@@ -125,20 +165,55 @@ export const api = {
   logout: () =>
     requestJson<AuthStatus>('/api/web/v1/auth/logout', { method: 'POST' }),
 
-  // Curator
-  getDevices: () =>
-    requestJson<{ devices: DeviceInfo[]; auth_failures?: AuthFailureRecord[] }>('/api/web/v1/devices'),
-  patchDevice: (deviceId: string, body: { device_name?: string; profile_id?: string }) =>
-    requestJson<{ device_id: string; device_name: string; profile_id: string; profile_name: string }>(
-      `/api/web/v1/devices/${encodeURIComponent(deviceId)}`,
-      { method: 'PATCH', body: JSON.stringify(body) },
-    ),
+  // Curator & Devices
+  getDevices: (opts?: { castOnly?: boolean }) => {
+    const qs = opts?.castOnly ? '?cast_only=true' : '';
+    return requestJson<{ devices: DeviceInfo[]; auth_failures?: AuthFailureRecord[] }>(
+      `/api/web/v1/devices${qs}`,
+    );
+  },
+  createDevice: (body: {
+    name: string;
+    device_type?: PairedDeviceType;
+    endpoint_or_client_id?: string;
+    profile_id?: string;
+    allow_cast?: boolean;
+  }) =>
+    requestJson<DeviceInfo>('/api/web/v1/devices', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  patchDevice: (
+    deviceId: string,
+    body: {
+      device_name?: string;
+      profile_id?: string;
+      allow_cast?: boolean;
+      device_type?: PairedDeviceType;
+      endpoint_or_client_id?: string;
+    },
+  ) =>
+    requestJson<{
+      device_id: string;
+      device_name: string;
+      device_type: PairedDeviceType;
+      endpoint_or_client_id: string;
+      allow_cast: boolean;
+      profile_id: string;
+      profile_name: string;
+    }>(`/api/web/v1/devices/${encodeURIComponent(deviceId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
   deleteDevice: (deviceId: string) =>
     requestJson<{ deleted: boolean; device_id: string }>(
       `/api/web/v1/devices/${encodeURIComponent(deviceId)}`,
       { method: 'DELETE' },
     ),
-  remotePlay: (deviceId: string, body: { title_id: string; episode_id?: string; position_sec?: number; force_interrupt?: boolean }) =>
+  remotePlay: (
+    deviceId: string,
+    body: { title_id: string; episode_id?: string; position_sec?: number; force_interrupt?: boolean },
+  ) =>
     requestJson<{ command_id: string; delivered: boolean; status: string; episode_id: string }>(
       `/api/web/v1/devices/${encodeURIComponent(deviceId)}/remote-play`,
       { method: 'POST', body: JSON.stringify(body) },
@@ -159,6 +234,44 @@ export const api = {
     requestJson<{ profile_id: string; display_name: string; ui_mode: string; allowed_kinds: string[] }>(
       '/api/web/v1/profiles',
       { method: 'POST', body: JSON.stringify(body) },
+    ),
+  updateProfile: (
+    profileId: string,
+    body: {
+      display_name?: string;
+      ui_mode?: 'senior_tv' | 'web_full';
+      allowed_kinds?: string[];
+      content_filters_summary?: string;
+    },
+  ) =>
+    requestJson<{
+      profile_id: string;
+      display_name: string;
+      ui_mode: string;
+      allowed_kinds: string[];
+      content_filters_summary: string;
+      updated_at: string;
+    }>(`/api/web/v1/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteProfile: (profileId: string) =>
+    requestJson<{ deleted: boolean; profile_id: string; reassigned_to_profile_id: string }>(
+      `/api/web/v1/profiles/${encodeURIComponent(profileId)}`,
+      { method: 'DELETE' },
+    ),
+  getTitlePref: (profileId: string, titleId: string) =>
+    requestJson<TitlePlaybackPref & { profile_id: string; title_id: string }>(
+      `/api/web/v1/profiles/${encodeURIComponent(profileId)}/title-prefs/${encodeURIComponent(titleId)}`,
+    ),
+  saveTitlePref: (
+    profileId: string,
+    titleId: string,
+    body: { studio_name?: string | null; audio_type?: 'DUB' | 'SUB' | 'ORIGINAL'; max_height?: number },
+  ) =>
+    requestJson<TitlePlaybackPref & { profile_id: string; title_id: string }>(
+      `/api/web/v1/profiles/${encodeURIComponent(profileId)}/title-prefs/${encodeURIComponent(titleId)}`,
+      { method: 'PUT', body: JSON.stringify(body) },
     ),
   getProfileHistory: (profileId: string) =>
     requestJson<ProfileHistoryData>(`/api/web/v1/profiles/${encodeURIComponent(profileId)}/history`),
@@ -312,9 +425,11 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  // PC Cinema
-  getCinemaHome: (profileId = 'prof_main_web') =>
-    requestJson<CinemaHomeData>(`/api/web/v1/cinema/home?profile_id=${encodeURIComponent(profileId)}`),
+  // PC Cinema (uses X-Profile-Id header automatically; explicit profileId optional)
+  getCinemaHome: (profileId?: string) => {
+    const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
+    return requestJson<CinemaHomeData>(`/api/web/v1/cinema/home${qs}`);
+  },
   refreshNewEpisodes: () =>
     requestJson<{ new_episodes_added: number; profiles_notified: number }>(
       '/api/web/v1/cinema/new-episodes/refresh',
@@ -372,22 +487,26 @@ export const api = {
       signal: opts?.signal,
     });
   },
-  getCinemaTitle: (titleId: string, profileId = 'prof_main_web') =>
-    requestJson<TitleDetail>(
-      `/api/web/v1/cinema/titles/${encodeURIComponent(titleId)}?profile_id=${encodeURIComponent(profileId)}`,
-    ),
-  getCinemaTitleByRef: (source: string, externalId: string, profileId = 'prof_main_web') =>
-    requestJson<TitleDetail>(
-      `/api/web/v1/cinema/titles/by-ref/${encodeURIComponent(source)}/${encodeURIComponent(externalId)}?profile_id=${encodeURIComponent(profileId)}`,
-    ),
-  getCinemaCalendar: (profileId = 'prof_main_web') =>
-    requestJson<CinemaCalendarData>(`/api/web/v1/cinema/calendar?profile_id=${encodeURIComponent(profileId)}`),
-  updateTitleList: (titleId: string, listStatus: WebListStatus, profileId = 'prof_main_web') =>
+  getCinemaTitle: (titleId: string, profileId?: string) => {
+    const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
+    return requestJson<TitleDetail>(`/api/web/v1/cinema/titles/${encodeURIComponent(titleId)}${qs}`);
+  },
+  getCinemaTitleByRef: (source: string, externalId: string, profileId?: string) => {
+    const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
+    return requestJson<TitleDetail>(
+      `/api/web/v1/cinema/titles/by-ref/${encodeURIComponent(source)}/${encodeURIComponent(externalId)}${qs}`,
+    );
+  },
+  getCinemaCalendar: (profileId?: string) => {
+    const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
+    return requestJson<CinemaCalendarData>(`/api/web/v1/cinema/calendar${qs}`);
+  },
+  updateTitleList: (titleId: string, listStatus: WebListStatus, profileId?: string) =>
     requestJson<{ web_list_status: WebListStatus }>(
       `/api/web/v1/cinema/titles/${encodeURIComponent(titleId)}/list`,
       {
         method: 'PATCH',
-        body: JSON.stringify({ list_status: listStatus, profile_id: profileId }),
+        body: JSON.stringify({ list_status: listStatus, ...(profileId ? { profile_id: profileId } : {}) }),
       },
     ),
   resolveCinemaPlayback: (body: {

@@ -60,7 +60,7 @@ async def test_migration_002_external_ids_and_tmdb_shikimori_sync(tmp_path: Path
                     "credits": {"cast": [{"name": "Киану Ривз"}]},
                 },
             )
-        if "shikimori.one/api/calendar" in url:
+        if "shikimori.io/api/calendar" in url:
             seen_shiki_ua.append(request.headers.get("user-agent", ""))
             return httpx.Response(
                 200,
@@ -82,7 +82,7 @@ async def test_migration_002_external_ids_and_tmdb_shikimori_sync(tmp_path: Path
                     }
                 ],
             )
-        if "shikimori.one/api/animes" in url:
+        if "shikimori.io/api/animes" in url:
             seen_shiki_ua.append(request.headers.get("user-agent", ""))
             return httpx.Response(200, json=[])
         return httpx.Response(404)
@@ -177,9 +177,9 @@ async def test_online_extractors_aniliberty_timings_direct_link_and_graceful_fal
                     }
                 ],
             )
-        if "shikimori.one/api/calendar" in url:
+        if "shikimori.io/api/calendar" in url:
             return httpx.Response(200, json=[])
-        if "shikimori.one/api/animes" in url:
+        if "shikimori.io/api/animes" in url:
             return httpx.Response(
                 200,
                 json=[

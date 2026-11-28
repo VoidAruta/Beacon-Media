@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import logging
 import re
 import time
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -41,10 +42,29 @@ logger = logging.getLogger("beacon.provider.online_extractors")
 
 DEFAULT_ANILIBERTY_API = "https://aniliberty.top/api/v1"
 FAILOVER_HTTP_STATUSES = {403, 502, 503, 504, 520, 521, 522, 523, 524}
+SYNC_EXTRACTOR_TIMEOUT_SEC = 8.0
 
 _IMDB_ID_RE = re.compile(r"\b(tt\d{6,9})\b", re.IGNORECASE)
 _YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
 _NON_ALNUM_RE = re.compile(r"[^a-zа-я0-9]+", re.IGNORECASE)
+
+
+async def _call_nonblocking_bounded(
+    fn: Callable[..., Any],
+    *args: Any,
+    timeout_sec: float = SYNC_EXTRACTOR_TIMEOUT_SEC,
+    **kwargs: Any,
+) -> Any:
+    """Execute sync callables in a worker thread and await async callables with a strict timeout."""
+    if inspect.iscoroutinefunction(fn):
+        return await asyncio.wait_for(fn(*args, **kwargs), timeout=timeout_sec)
+    res = await asyncio.wait_for(
+        asyncio.to_thread(fn, *args, **kwargs),
+        timeout=timeout_sec,
+    )
+    if inspect.isawaitable(res):
+        return await asyncio.wait_for(res, timeout=timeout_sec)
+    return res
 
 
 def _try_import(module_name: str) -> Any | None:
@@ -563,17 +583,20 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         if extract_fn is None:
             raise StreamNotFoundError("anime-dl-core не предоставляет совместимый API извлечения")
 
-        res = extract_fn(
-            title=ctx.title,
-            original_title=ctx.original_title or ctx.romaji_title,
-            season=ctx.season_number,
-            episode=ctx.episode_number,
-            shikimori_id=ctx.external_ids.shikimori_id if ctx.external_ids else None,
-            preferred_voiceovers=ctx.preferred_voiceovers,
-            max_height=ctx.max_height,
-        )
-        if asyncio.iscoroutine(res):
-            res = await res
+        try:
+            res = await _call_nonblocking_bounded(
+                extract_fn,
+                title=ctx.title,
+                original_title=ctx.original_title or ctx.romaji_title,
+                season=ctx.season_number,
+                episode=ctx.episode_number,
+                shikimori_id=ctx.external_ids.shikimori_id if ctx.external_ids else None,
+                preferred_voiceovers=ctx.preferred_voiceovers,
+                max_height=ctx.max_height,
+                timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError as exc:
+            raise StreamNotFoundError("anime-dl-core превысил таймаут извлечения") from exc
 
         if not isinstance(res, dict) or not res.get("url"):
             raise StreamNotFoundError("anime-dl-core не вернул поток")
@@ -1108,7 +1131,10 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                         api_obj = rezka_cls(u)
                         return self._extract_hdrezka_stream_sync(api_obj, u, ctx)
 
-                    candidate_res = await asyncio.to_thread(_direct_extract)
+                    candidate_res = await _call_nonblocking_bounded(
+                        _direct_extract,
+                        timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC,
+                    )
                     if candidate_res.get("url"):
                         res = candidate_res
                         winning_confidence = 1.0
@@ -1144,7 +1170,10 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                             return list(raw_res) if isinstance(raw_res, (list, tuple)) else []
 
                         try:
-                            found = await asyncio.to_thread(_search_sync)
+                            found = await _call_nonblocking_bounded(
+                                _search_sync,
+                                timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC,
+                            )
                         except Exception as exc:
                             logger.warning("HdRezkaSearch failed on mirror %s for '%s': %s", m_url, q, exc)
                             mirror_failed = True
@@ -1225,7 +1254,14 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                     extracted = self._extract_hdrezka_stream_sync(winning_api, winning_url, ctx)
                     return extracted, final_sc, win_lbl
 
-                picked = await asyncio.to_thread(_select_and_extract_sync)
+                try:
+                    picked = await _call_nonblocking_bounded(
+                        _select_and_extract_sync,
+                        timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("HdRezka extraction timed out on mirror %s", m_url)
+                    picked = None
                 if picked is not None and picked[0].get("url"):
                     res, final_sc, winning_label = picked
                     winning_confidence = min(1.0, max(0.0, final_sc / 200.0))
@@ -1369,7 +1405,10 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                                 return list(search_cls(mirror.rstrip("/"))(query_str) or [])
 
                             try:
-                                found = await asyncio.to_thread(_run_s)
+                                found = await _call_nonblocking_bounded(
+                                    _run_s,
+                                    timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC,
+                                )
                             except Exception:
                                 found = []
                         else:
@@ -1893,12 +1932,23 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                 )
                 if fn is not None:
                     res = (
-                        fn(query=query, content_kind=content_kind, limit=limit, base_url=base_url)
+                        await _call_nonblocking_bounded(
+                            fn,
+                            query=query,
+                            content_kind=content_kind,
+                            limit=limit,
+                            base_url=base_url,
+                            timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC,
+                        )
                         if query
-                        else fn(content_kind=content_kind, limit=limit, base_url=base_url)
+                        else await _call_nonblocking_bounded(
+                            fn,
+                            content_kind=content_kind,
+                            limit=limit,
+                            base_url=base_url,
+                            timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC,
+                        )
                     )
-                    if asyncio.iscoroutine(res):
-                        res = await res
                     if isinstance(res, list):
                         for item in res[:limit]:
                             dto = self._adapter_item_to_dto(
@@ -1919,7 +1969,10 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                         def _run_rezka_search() -> list[Any]:
                             return list(search_cls(rezka_mirror.rstrip("/"))(query) or [])
 
-                        found = await asyncio.to_thread(_run_rezka_search)
+                        found = await _call_nonblocking_bounded(
+                            _run_rezka_search,
+                            timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC,
+                        )
                         for item in found[:limit]:
                             dto = self._adapter_item_to_dto(
                                 item,
@@ -1934,8 +1987,12 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                         rezka_mod, "get_latest", None
                     )
                     if cat_fn is not None:
-                        found = await asyncio.to_thread(
-                            cat_fn, rezka_mirror.rstrip("/"), content_kind, limit
+                        found = await _call_nonblocking_bounded(
+                            cat_fn,
+                            rezka_mirror.rstrip("/"),
+                            content_kind,
+                            limit,
+                            timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC,
                         )
                         for item in (found or [])[:limit]:
                             dto = self._adapter_item_to_dto(

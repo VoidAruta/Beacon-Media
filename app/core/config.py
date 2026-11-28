@@ -49,7 +49,7 @@ class Settings:
     catalog_sync_batch_limit: int = 25
     shikimori_min_interval_sec: float = 0.35
     tmdb_api_base: str = "https://api.themoviedb.org/3"
-    shikimori_api_base: str = "https://shikimori.one/api"
+    shikimori_api_base: str = "https://shikimori.io/api"
     web_dist_dir: Path | None = None
     ram_limit_mb: int = 1024
     max_db_size_mb: int = 5120

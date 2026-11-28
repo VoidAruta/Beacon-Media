@@ -105,23 +105,31 @@ export function TitleDetailPage({
             d.seasons.some((s) => s.season_number === prev) ? prev : d.seasons[0].season_number,
           );
         }
-        // Check saved per-title player preference first
+        // Prioritize server-side per-profile title preference for cross-device sync (PC <-> Mobile <-> TV)
         let restoredStudio = '';
         let restoredAudio: 'DUB' | 'SUB' | 'ORIGINAL' = 'DUB';
-        try {
-          const savedRaw = localStorage.getItem(`beacon_player_pref_${d.title_id}`);
-          if (savedRaw) {
-            const parsed = JSON.parse(savedRaw);
-            if (
-              parsed?.studio &&
-              d.available_studios.some((s) => s.studio_name === parsed.studio)
-            ) {
-              restoredStudio = parsed.studio;
-              restoredAudio = parsed.audioType || 'DUB';
+        if (
+          d.title_pref?.studio_name &&
+          d.available_studios.some((s) => s.studio_name === d.title_pref?.studio_name)
+        ) {
+          restoredStudio = d.title_pref.studio_name;
+          restoredAudio = d.title_pref.audio_type || 'DUB';
+        } else {
+          try {
+            const savedRaw = localStorage.getItem(`beacon_player_pref_${profileId}_${d.title_id}`);
+            if (savedRaw) {
+              const parsed = JSON.parse(savedRaw);
+              if (
+                parsed?.studio &&
+                d.available_studios.some((s) => s.studio_name === parsed.studio)
+              ) {
+                restoredStudio = parsed.studio;
+                restoredAudio = parsed.audioType || 'DUB';
+              }
             }
+          } catch {
+            // ignore localStorage errors
           }
-        } catch {
-          // ignore localStorage errors
         }
         if (restoredStudio) {
           setSelectedStudio(restoredStudio);
@@ -441,7 +449,7 @@ export function TitleDetailPage({
                   </button>
                 )}
 
-                {detail.available_studios.length > 0 && (
+                {detail.available_studios.length > 0 ? (
                   <div className="flex items-center gap-2">
                     <label htmlFor="page-studio-select" className="text-xs text-slate-400">
                       Озвучка:
@@ -451,8 +459,17 @@ export function TitleDetailPage({
                       value={`${selectedStudio}::${selectedAudioType}`}
                       onChange={(e) => {
                         const [st, at] = e.target.value.split('::');
+                        const nextAudio = (at as 'DUB' | 'SUB' | 'ORIGINAL') || 'DUB';
                         setSelectedStudio(st);
-                        setSelectedAudioType((at as 'DUB' | 'SUB' | 'ORIGINAL') || 'DUB');
+                        setSelectedAudioType(nextAudio);
+                        if (detail) {
+                          void api
+                            .saveTitlePref(profileId, detail.title_id, {
+                              studio_name: st,
+                              audio_type: nextAudio,
+                            })
+                            .catch(() => {});
+                        }
                       }}
                       className="h-11 px-3 rounded-xl bg-[#181C23]/95 border border-white/12 text-sm text-white focus:outline-none focus:border-[#E8A838]"
                     >
@@ -466,6 +483,8 @@ export function TitleDetailPage({
                       ))}
                     </select>
                   </div>
+                ) : (
+                  <span className="text-xs text-slate-400">Нет доступных озвучек</span>
                 )}
 
                 {detail.type === 'MOVIE' && primaryEpisode && (

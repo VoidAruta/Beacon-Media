@@ -59,7 +59,11 @@ class Database:
         if self._conn is not None:
             return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = await aiosqlite.connect(str(self.db_path), isolation_level=None)
+        conn = await aiosqlite.connect(
+            str(self.db_path),
+            timeout=5.0,
+            isolation_level=None,
+        )
         conn.row_factory = aiosqlite.Row
         await apply_connection_pragmas(conn)
         self._conn = conn

@@ -24,15 +24,26 @@ from app.services.catalog_harvester import is_db_over_soft_limit
 logger = logging.getLogger("beacon.catalog_sync")
 
 METADATA_ONLY_PROVIDERS = {"tmdb_catalog", "shikimori_catalog"}
-_FTS_TOKEN_RE = re.compile(r"[a-zA-Zа-яА-ЯёЁ0-9]+")
+_FTS_TOKEN_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+")
 
 
 def build_fts5_query(raw_query: str) -> str:
-    """Safely convert arbitrary user text into a sanitized FTS5 prefix MATCH expression."""
-    tokens = [t.strip() for t in _FTS_TOKEN_RE.findall(str(raw_query or "")) if len(t.strip()) >= 1]
+    """Strictly sanitize arbitrary user text into a safe SQLite FTS5 MATCH expression.
+
+    Strips all FTS5 syntax operators & punctuation (':', '/', '-', '"', '*', '^', '(', ')')
+    so titles like 'Re:Zero', 'Fate/stay night', or 'Steins;Gate' never raise OperationalError.
+    Each extracted alphanumeric token is individually double-quoted with prefix wildcard.
+    """
+    if not raw_query:
+        return ""
+    # Replace punctuation/delimiters before extracting pure alphanumeric tokens
+    cleaned = str(raw_query).replace('"', " ").replace("'", " ")
+    tokens = [t for t in _FTS_TOKEN_RE.findall(cleaned) if t]
     if not tokens:
         return ""
-    return " ".join(f'"{t}"*' for t in tokens[:8])
+    # Deduplicate while preserving order; wrap every token in quotes so even AND/OR/NOT/NEAR stay literal
+    unique_tokens = list(dict.fromkeys(tokens))[:8]
+    return " ".join(f'"{t}"*' for t in unique_tokens)
 
 
 async def search_local_fts_ids(
