@@ -404,6 +404,18 @@ export function TitleDetailPage({
                       <span className="tabular-nums">{detail.episodes_count} сер.</span>
                     </>
                   )}
+                  {detail.playable_status === 'verified' && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-emerald-400 font-medium">Доступно</span>
+                    </>
+                  )}
+                  {detail.playable_status === 'unavailable' && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-amber-300/90 font-medium">Поток не найден</span>
+                    </>
+                  )}
                 </div>
 
                 <h1 className="text-3xl sm:text-4xl lg:text-5xl font-bold text-white tracking-tight leading-tight text-balance">

@@ -25,6 +25,7 @@ from app.providers.base import (
     StreamNotFoundError,
     clamp_catalog_limit,
     detect_audio_metadata,
+    is_original_japanese_audio_label,
     is_tv_incompatible_release,
     make_safe_title_id,
 )
@@ -976,15 +977,34 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         chosen_tr_name: str | None = None
         chosen_tr_arg: Any = None
         if tr_entries and ctx.preferred_voiceovers:
-            for pref in ctx.preferred_voiceovers:
-                pref_low = pref.casefold()
+            wants_original = any(
+                is_original_japanese_audio_label(p) or str(p).strip().upper() == "ORIGINAL"
+                for p in ctx.preferred_voiceovers
+            )
+            if wants_original:
+                # Prefer clean Original / Japanese track (without forced dub) first
                 for tr_name, tr_arg in tr_entries:
-                    if pref_low in tr_name.casefold():
+                    low_tr = tr_name.casefold()
+                    if is_original_japanese_audio_label(tr_name) and "суб" not in low_tr and "sub" not in low_tr:
                         chosen_tr_name = tr_name
                         chosen_tr_arg = tr_arg
                         break
-                if chosen_tr_name:
-                    break
+                if chosen_tr_name is None:
+                    for tr_name, tr_arg in tr_entries:
+                        if is_original_japanese_audio_label(tr_name):
+                            chosen_tr_name = tr_name
+                            chosen_tr_arg = tr_arg
+                            break
+            if chosen_tr_name is None:
+                for pref in ctx.preferred_voiceovers:
+                    pref_low = pref.casefold()
+                    for tr_name, tr_arg in tr_entries:
+                        if pref_low in tr_name.casefold():
+                            chosen_tr_name = tr_name
+                            chosen_tr_arg = tr_arg
+                            break
+                    if chosen_tr_name:
+                        break
         if chosen_tr_name is None and tr_entries:
             chosen_tr_name, chosen_tr_arg = tr_entries[0]
 
@@ -2100,7 +2120,31 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         return await self.search_catalog(query, limit=MAX_CATALOG_BATCH_LIMIT)
 
     async def get_title_details(self, external_id: str) -> MediaTitleDTO | None:
-        return None
+        ext = (external_id or "").strip()
+        if not ext:
+            return None
+        alias = ext[3:] if ext.startswith("al:") else ext
+        client = self._require_http_client()
+        owns = self.http_client is None
+        try:
+            rel, _conf, _lbl = await self._fetch_aniliberty_release(
+                client, DEFAULT_ANILIBERTY_API, alias=alias, queries=[]
+            )
+            if rel is None:
+                return None
+            return self._dto_from_al_release(rel, DEFAULT_ANILIBERTY_API)
+        except Exception:
+            return None
+        finally:
+            if owns:
+                await client.aclose()
+
+    async def probe_title_availability(self, ctx: PlaybackContextDTO) -> bool:
+        """Lightweight background check: returns True if AniLiberty or HDRezka has a confident match."""
+        if ctx.external_ids and (ctx.external_ids.aniliberty_alias or ctx.external_ids.rezka_url):
+            return True
+        candidates = await self.find_match_candidates(ctx, limit=3)
+        return any(int(c.get("score") or 0) >= MIN_AUTO_MATCH_SCORE for c in candidates)
 
     async def get_episodes(self, external_id: str, season: int) -> list[EpisodeDTO]:
         if not external_id.startswith("al:"):
@@ -2187,30 +2231,55 @@ class OnlineExtractorsProvider(BaseMediaProvider):
             or bool(ctx.external_ids and (ctx.external_ids.aniliberty_alias or ctx.external_ids.shikimori_id))
         )
 
+        wants_original_jp = any(
+            is_original_japanese_audio_label(p) or str(p).strip().upper() == "ORIGINAL"
+            for p in (ctx.preferred_voiceovers or [])
+        )
+
         last_err: Exception | None = None
         client = self._require_http_client()
         owns = self.http_client is None
         try:
             if is_anime:
-                if enable_al:
-                    try:
-                        return await self._resolve_aniliberty(client, ctx, api_bases)
-                    except ProviderError as exc:
-                        if exc.status_code in (401, 403):
-                            raise
-                        last_err = exc
+                if wants_original_jp:
+                    # Try extractors capable of Original Japanese audio first, then soft-fallback to AniLiberty
+                    if enable_rezka and (rezka_mirrors or has_saved_rezka):
+                        try:
+                            return await self._resolve_with_hdrezka(client, ctx, rezka_mirrors)
+                        except Exception as exc:
+                            last_err = exc
+                    if enable_adl and self._get_anime_dl() is not None:
+                        try:
+                            return await self._resolve_with_anime_dl_core(ctx)
+                        except Exception as exc:
+                            last_err = exc
+                    if enable_al:
+                        try:
+                            return await self._resolve_aniliberty(client, ctx, api_bases)
+                        except ProviderError as exc:
+                            if exc.status_code in (401, 403):
+                                raise
+                            last_err = exc
+                else:
+                    if enable_al:
+                        try:
+                            return await self._resolve_aniliberty(client, ctx, api_bases)
+                        except ProviderError as exc:
+                            if exc.status_code in (401, 403):
+                                raise
+                            last_err = exc
 
-                if enable_adl:
-                    try:
-                        return await self._resolve_with_anime_dl_core(ctx)
-                    except Exception as exc:
-                        last_err = exc
+                    if enable_adl:
+                        try:
+                            return await self._resolve_with_anime_dl_core(ctx)
+                        except Exception as exc:
+                            last_err = exc
 
-                if enable_rezka and (rezka_mirrors or has_saved_rezka):
-                    try:
-                        return await self._resolve_with_hdrezka(client, ctx, rezka_mirrors)
-                    except Exception as exc:
-                        last_err = exc
+                    if enable_rezka and (rezka_mirrors or has_saved_rezka):
+                        try:
+                            return await self._resolve_with_hdrezka(client, ctx, rezka_mirrors)
+                        except Exception as exc:
+                            last_err = exc
             else:
                 # TMDB / non-anime cards (MOVIE, SERIES, DORAMA): resolve primarily via HDRezka mirror (rezka_url)
                 if enable_rezka and (rezka_mirrors or has_saved_rezka):

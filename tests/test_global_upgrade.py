@@ -18,7 +18,7 @@ import httpx
 import pytest
 
 from app.core.cache import ActiveStreamTracker, TTLLRUCache
-from app.providers.base import StreamResolveRequest
+from app.providers.base import PlaybackContextDTO, TitleExternalIdsDTO
 from app.providers.matching import (
     MIN_AUTO_MATCH_SCORE,
     MIN_PERSIST_CONFIDENCE,
@@ -132,19 +132,7 @@ def test_candidate_scoring_penalizes_movie_vs_tv_and_wrong_season():
 
 
 @pytest.mark.asyncio
-async def test_online_extractors_aniliberty_mirror_failover_and_scoring(monkeypatch):
-    provider = OnlineExtractorsProvider(
-        source_id="src_online_extractors",
-        name="Online Extractors",
-        base_url="https://primary-down.example/api/v1",
-        config={
-            "aniliberty_url": "https://primary-down.example/api/v1",
-            "fallback_urls": ["https://mirror-ok.example/api/v1"],
-            "enable_aniliberty": True,
-            "enable_rezka": False,
-        },
-    )
-
+async def test_online_extractors_aniliberty_mirror_failover_and_scoring():
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -181,7 +169,13 @@ async def test_online_extractors_aniliberty_mirror_failover_and_scoring(monkeypa
                 200,
                 json={
                     "alias": "frieren-2023",
-                    "name": {"main": "Провожающая в последний путь Фрирен"},
+                    "name": {
+                        "main": "Провожающая в последний путь Фрирен",
+                        "english": "Sousou no Frieren",
+                    },
+                    "year": 2023,
+                    "type": {"value": "TV"},
+                    "episodes_total": 28,
                     "episodes": [
                         {
                             "ordinal": 1,
@@ -193,35 +187,38 @@ async def test_online_extractors_aniliberty_mirror_failover_and_scoring(monkeypa
             )
         return httpx.Response(404, json={})
 
-    transport = httpx.MockTransport(handler)
-    real_async_client = httpx.AsyncClient
-
-    def patched_async_client(*args, **kwargs):
-        kwargs["transport"] = transport
-        return real_async_client(*args, **kwargs)
-
-    monkeypatch.setattr(httpx, "AsyncClient", patched_async_client)
-
-    req = StreamResolveRequest(
-        title_id="ttl_frieren",
-        episode_id="ep_frieren_1",
-        title_name="Провожающая в последний путь Фрирен",
-        original_title="Sousou no Frieren",
-        year=2023,
-        content_kind="ANIME",
-        title_type="SERIES",
-        season_number=1,
-        episode_number=1,
-        episodes_count=28,
-        external_ids={},
-    )
-    resolved = await provider.resolve_streams(req)
-    assert resolved, "Expected fallback mirror to resolve streams"
-    assert resolved[0].url == "https://cdn.mirror-ok.example/frieren/ep1_1080.m3u8"
-    assert resolved[0].matched_alias == "frieren-2023"
-    assert resolved[0].match_confidence >= MIN_PERSIST_CONFIDENCE
-    assert any("primary-down.example" in c for c in calls)
-    assert any("mirror-ok.example" in c for c in calls)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_http:
+        provider = OnlineExtractorsProvider(
+            http_client=mock_http,
+            aniliberty_base="https://primary-down.example/api/v1",
+        )
+        ctx = PlaybackContextDTO(
+            title_id="ttl_frieren",
+            episode_id="ep_frieren_1",
+            title="Провожающая в последний путь Фрирен",
+            original_title="Sousou no Frieren",
+            year=2023,
+            content_kind="ANIME",
+            content_type="SERIES",
+            season_number=1,
+            episode_number=1,
+            episodes_count=28,
+            external_ids=TitleExternalIdsDTO(title_id="ttl_frieren"),
+            source_base_url="https://primary-down.example/api/v1",
+            source_config={
+                "aniliberty_url": "https://primary-down.example/api/v1",
+                "fallback_urls": ["https://mirror-ok.example/api/v1"],
+                "enable_aniliberty": True,
+                "enable_rezka": False,
+            },
+        )
+        resolved = await provider.resolve_for_title(ctx)
+        assert resolved is not None, "Expected fallback mirror to resolve stream"
+        assert resolved.upstream_url == "https://cdn.mirror-ok.example/frieren/ep1_1080.m3u8"
+        assert resolved.external_id_updates.get("aniliberty_alias") == "frieren-2023"
+        assert float(resolved.external_id_updates.get("match_confidence") or 0.0) >= MIN_PERSIST_CONFIDENCE
+        assert any("primary-down.example" in c for c in calls)
+        assert any("mirror-ok.example" in c for c in calls)
 
 
 # ---------------------------------------------------------------------------
@@ -305,8 +302,8 @@ async def test_match_candidates_and_override_clears_stream_cache(client, app_ins
     assert r_ovr.status_code == 200, r_ovr.text
     ovr_body = r_ovr.json()
     assert ovr_body["ok"] is True
-    assert ovr_body["external_ids"]["anilibria_alias"] == "verified-release-2024"
-    assert ovr_body["external_ids"]["match_source"] == "manual"
+    assert ovr_body["external_ids"]["aniliberty_alias"] == "verified-release-2024"
+    assert ovr_body["external_ids"]["match_source"] == "aniliberty"
     assert ovr_body["external_ids"]["match_confidence"] == 1.0
 
     if ep_row:
@@ -526,5 +523,5 @@ async def test_harvester_pauses_during_active_stream(app_instance):
     tracker: ActiveStreamTracker = app_instance.state.stream_tracker
 
     tracker.mark_active("ttl_live_test")
-    reason = await harvester._check_pause_reason()
-    assert reason == "ACTIVE_STREAM"
+    reason = harvester.check_pause_reason()
+    assert reason == "ACTIVE_STREAMING"

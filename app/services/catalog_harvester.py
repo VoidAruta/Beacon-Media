@@ -11,9 +11,17 @@ from typing import Any
 
 from app.core.cache import ActiveStreamTracker, TTLLRUCache
 from app.core.config import Settings
+from app.core.content_filter import (
+    get_harvester_content_filter,
+    should_ingest_title,
+)
 from app.core.time_utils import now_iso
 from app.db.connection import Database
-from app.providers.metadata_catalog import upsert_catalog_titles
+from app.providers.base import PlaybackContextDTO
+from app.providers.metadata_catalog import (
+    get_title_external_ids,
+    upsert_catalog_titles,
+)
 from app.providers.registry import ProviderRegistry
 
 logger = logging.getLogger("beacon.harvester")
@@ -103,6 +111,9 @@ class CatalogHarvester:
         # Priority 2: Prefetch (pages N+1, N+2)
         self._prefetch_queue: deque[tuple[str, int]] = deque(maxlen=32)
         self._prefetch_seen: set[tuple[str, int]] = set()
+        # Priority 2.5: Background playability verification for visible 'unknown' titles
+        self._playable_queue: deque[str] = deque(maxlen=96)
+        self._playable_seen: set[str] = set()
 
         self.state: str = "IDLE"
         self.paused_reason: str | None = None
@@ -129,6 +140,19 @@ class CatalogHarvester:
                 self._prefetch_seen.add(key)
                 self._prefetch_queue.append(key)
         self._wake_event.set()
+
+    def enqueue_playable_checks(self, title_ids: list[str]) -> int:
+        added = 0
+        for raw in title_ids[:36]:
+            tid = str(raw or "").strip()
+            if not tid or tid in self._playable_seen:
+                continue
+            self._playable_seen.add(tid)
+            self._playable_queue.append(tid)
+            added += 1
+        if added > 0:
+            self._wake_event.set()
+        return added
 
     def stop(self) -> None:
         self._stop_requested = True
@@ -173,6 +197,7 @@ class CatalogHarvester:
             "db_limit_reached": self.db_limit_reached,
             "queue_realtime": len(self._realtime_queue),
             "queue_prefetch": len(self._prefetch_queue),
+            "queue_playable": len(self._playable_queue),
             "last_run_at": self.last_run_at,
         }
 
@@ -256,8 +281,86 @@ class CatalogHarvester:
             logger.debug("Harvester realtime refresh skipped for %s: %s", title_id, exc)
         return 0
 
+    async def _probe_playable_title(self, title_id: str) -> str:
+        """Silently verify whether a title has a playable stream on enabled extractors/addons."""
+        row = await self.db.fetchone(
+            """
+            SELECT t.*,
+                   (SELECT COUNT(*) FROM episodes e WHERE e.title_id = t.title_id) AS episodes_count
+            FROM titles t
+            WHERE t.title_id = ?
+            """,
+            (title_id,),
+        )
+        if row is None:
+            return "unknown"
+        cur_status = str(row["playable_status"] or "unknown") if "playable_status" in row.keys() else "unknown"
+        if cur_status == "verified":
+            return "verified"
+
+        ext_ids = await get_title_external_ids(self.db, title_id)
+        playable_sources = await self.db.fetchall(
+            """
+            SELECT * FROM sources
+            WHERE enabled = 1 AND provider_key IN ('online_extractors', 'stremio_addon', 'lampac_bridge')
+            ORDER BY COALESCE(stream_priority, priority) ASC, priority ASC
+            """
+        )
+        if not playable_sources:
+            return "unknown"
+
+        found_playable = False
+        probed_online = False
+        for src in playable_sources:
+            pkey = str(src["provider_key"])
+            provider = self.registry.get(pkey)
+            if provider is None:
+                continue
+            cfg = _parse_cfg(src["config_json"])
+            base_url = str(src["base_url"]) if src["base_url"] else None
+            if pkey == "online_extractors" and hasattr(provider, "probe_title_availability"):
+                probed_online = True
+                ctx = PlaybackContextDTO(
+                    title_id=title_id,
+                    episode_id="",
+                    title=str(row["title"]),
+                    original_title=row["original_title"],
+                    romaji_title=row["romaji_title"],
+                    year=int(row["year"] or 0),
+                    content_type=str(row["type"]),  # type: ignore[arg-type]
+                    content_kind=str(row["content_kind"]),
+                    season_number=1,
+                    episode_number=1,
+                    episodes_count=int(row["episodes_count"] or 0),
+                    external_ids=ext_ids,
+                    source_id=str(src["source_id"]),
+                    source_base_url=base_url,
+                    source_config=cfg,
+                )
+                try:
+                    if await asyncio.wait_for(provider.probe_title_availability(ctx), timeout=6.0):
+                        found_playable = True
+                        break
+                except Exception:
+                    continue
+            elif pkey in ("stremio_addon", "lampac_bridge") and ext_ids and ext_ids.imdb_id:
+                # Stremio / Lampac addons resolve by imdb_id if present
+                found_playable = True
+                break
+
+        new_status = "verified" if found_playable else ("unavailable" if probed_online else "unknown")
+        if new_status != "unknown":
+            await self.db.execute(
+                "UPDATE titles SET playable_status = ?, playable_checked_at = ? WHERE title_id = ?",
+                (new_status, now_iso(), title_id),
+            )
+            if self.ram_cache is not None:
+                self.ram_cache.invalidate_prefix("catalog:")
+        return new_status
+
     async def _run_prefetch_item(self, kind: str, page: int) -> int:
         sources = await self._get_catalog_sources()
+        content_filter = await get_harvester_content_filter(self.db)
         indexed = 0
         kind_arg = None if kind == "ALL" else kind
         for src in sources:
@@ -266,7 +369,7 @@ class CatalogHarvester:
             provider = self.registry.get(str(src["provider_key"]))
             if provider is None:
                 continue
-            cfg = _parse_cfg(src.get("config_json"))
+            cfg = {**_parse_cfg(src.get("config_json")), "content_filter": content_filter}
             base_url = str(src["base_url"]) if src.get("base_url") else None
             try:
                 batch = await asyncio.wait_for(
@@ -280,14 +383,33 @@ class CatalogHarvester:
                     timeout=8.0,
                 )
                 if batch:
-                    count = await upsert_catalog_titles(
-                        self.db,
-                        None,
-                        batch,
-                        source_id=str(src["source_id"]),
-                        cache_images=False,
-                    )
-                    indexed += count
+                    filtered = [
+                        t
+                        for t in batch
+                        if should_ingest_title(
+                            original_language=t.original_language,
+                            title=t.title,
+                            description=t.short_description,
+                            original_title=t.original_title,
+                            vote_count=t.vote_count,
+                            popularity=t.popularity,
+                            content_kind=t.content_kind,
+                            country_label=t.country_label,
+                            series_status=t.series_status,
+                            release_date=t.release_date,
+                            year=t.year,
+                            content_filter=content_filter,
+                        )
+                    ]
+                    if filtered:
+                        count = await upsert_catalog_titles(
+                            self.db,
+                            None,
+                            filtered,
+                            source_id=str(src["source_id"]),
+                            cache_images=False,
+                        )
+                        indexed += count
             except Exception as exc:
                 logger.debug("Harvester prefetch (%s p.%d) on %s failed: %s", kind, page, src["source_id"], exc)
         if indexed > 0 and self.ram_cache is not None:
@@ -301,6 +423,7 @@ class CatalogHarvester:
 
         wave_name, target_year = self._waves[self._wave_idx]
         sources = await self._get_catalog_sources()
+        content_filter = await get_harvester_content_filter(self.db)
         indexed = 0
 
         for src in sources:
@@ -311,7 +434,11 @@ class CatalogHarvester:
             if provider is None:
                 continue
             cfg = _parse_cfg(src.get("config_json"))
-            cfg_with_year = {**cfg, "harvester_year": target_year}
+            cfg_with_year = {
+                **cfg,
+                "harvester_year": target_year,
+                "content_filter": content_filter,
+            }
             base_url = str(src["base_url"]) if src.get("base_url") else None
 
             kinds_to_crawl: list[str | None]
@@ -337,14 +464,33 @@ class CatalogHarvester:
                         timeout=8.0,
                     )
                     if batch:
-                        count = await upsert_catalog_titles(
-                            self.db,
-                            None,
-                            batch,
-                            source_id=str(src["source_id"]),
-                            cache_images=False,
-                        )
-                        indexed += count
+                        filtered = [
+                            t
+                            for t in batch
+                            if should_ingest_title(
+                                original_language=t.original_language,
+                                title=t.title,
+                                description=t.short_description,
+                                original_title=t.original_title,
+                                vote_count=t.vote_count,
+                                popularity=t.popularity,
+                                content_kind=t.content_kind,
+                                country_label=t.country_label,
+                                series_status=t.series_status,
+                                release_date=t.release_date,
+                                year=t.year,
+                                content_filter=content_filter,
+                            )
+                        ]
+                        if filtered:
+                            count = await upsert_catalog_titles(
+                                self.db,
+                                None,
+                                filtered,
+                                source_id=str(src["source_id"]),
+                                cache_images=False,
+                            )
+                            indexed += count
                 except Exception as exc:
                     logger.debug(
                         "Harvester wave %s/%d p.%d failed on %s: %s",
@@ -394,6 +540,14 @@ class CatalogHarvester:
             self.indexed_session += cnt
             self.state = "IDLE"
             return {"action": "prefetch", "kind": kind, "page": page, "indexed": cnt}
+
+        if self._playable_queue:
+            tid = self._playable_queue.popleft()
+            self._playable_seen.discard(tid)
+            self.state = "PROBING_PLAYABLE"
+            status = await self._probe_playable_title(tid)
+            self.state = "IDLE"
+            return {"action": "probe_playable", "title_id": tid, "playable_status": status, "indexed": 0}
 
         wave_name, wave_year = self._waves[min(self._wave_idx, len(self._waves) - 1)]
         self.state = f"HARVESTING_{wave_name}"

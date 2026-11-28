@@ -220,9 +220,9 @@ async def test_shikimori_follows_301_redirect_and_uses_io_domain():
             min_interval_sec=0.0,
         )
         assert prov.api_base == "https://shikimori.io/api"
-        items = await prov.search_anime("Re:Zero", limit=5)
+        items = await prov.search_catalog("Re:Zero", limit=5)
         assert len(items) == 1
-        assert items[0]["id"] == 31240
+        assert items[0].external_id == "31240"
         assert any("redirected=1" in u for u in seen_urls)
         assert all(ua == "BeaconMedia/1.0" for ua in seen_uas)
 
@@ -261,7 +261,7 @@ async def test_sync_extractor_nonblocking_worker_thread_and_timeout():
             ticks += 1
 
     res, _ = await asyncio.gather(
-        _call_nonblocking_bounded(slow_sync_call, 0.15, timeout=2.0),
+        _call_nonblocking_bounded(slow_sync_call, 0.15, timeout_sec=2.0),
         heartbeat(),
     )
     assert res == "rezka_ok"
@@ -269,4 +269,185 @@ async def test_sync_extractor_nonblocking_worker_thread_and_timeout():
 
     # Verify hard timeout prevents hung upstream from wedging worker
     with pytest.raises(asyncio.TimeoutError):
-        await _call_nonblocking_bounded(slow_sync_call, 0.5, timeout=0.05)
+        await _call_nonblocking_bounded(slow_sync_call, 0.5, timeout_sec=0.05)
+
+
+async def test_title_detail_external_ids_no_500_and_external_hydration(tmp_path: Path):
+    """GET /titles/{id} handles TitleExternalIdsDTO cleanly (no 500) and /by-ref/tmdb/{id} auto-hydrates missing cards."""
+    from app.core.beacon_bridge import beacon_bridge
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.themoviedb.org/3/movie/550" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": 550,
+                    "title": "Бойцовский клуб",
+                    "original_title": "Fight Club",
+                    "original_language": "en",
+                    "overview": "Сотрудник страховой компании встречает Тайлера Дёрдена.",
+                    "tagline": "Первое правило клуба",
+                    "release_date": "1999-10-15",
+                    "runtime": 139,
+                    "vote_average": 8.4,
+                    "vote_count": 28000,
+                    "popularity": 85.0,
+                    "status": "Released",
+                    "imdb_id": "tt0137523",
+                    "genres": [{"id": 18, "name": "Драма"}],
+                    "production_countries": [{"iso_3166_1": "US", "name": "США"}],
+                },
+            )
+        return httpx.Response(404, json={})
+
+    beacon_bridge.set_secret_override("TMDB_API_KEY", "test_tmdb_key")
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg = Settings(
+        base_dir=tmp_path,
+        data_dir=tmp_path / "data",
+        tmp_dir=tmp_path / "tmp",
+        seed_demo_on_startup=True,
+        harvester_enabled=False,
+    )
+    cfg.tmp_dir.mkdir(parents=True, exist_ok=True)
+    app = create_app(cfg, http_client=mock_http)
+    try:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as ac:
+                # Auto-hydrate missing TMDB movie 550 via /by-ref/tmdb/550 without 404 or 500
+                r_ref = await ac.get("/api/web/v1/cinema/titles/by-ref/tmdb/550")
+                assert r_ref.status_code == 200, r_ref.text
+                detail = r_ref.json()
+                assert detail["title"] == "Бойцовский клуб"
+                assert detail["external_ids"]["tmdb_id"] == 550
+                assert detail["external_ids"]["imdb_id"] == "tt0137523"
+
+                # Direct /titles/{title_id} call on hydrated row also returns 200 with dict external_ids
+                r_det = await ac.get(f"/api/web/v1/cinema/titles/{detail['title_id']}")
+                assert r_det.status_code == 200, r_det.text
+                assert isinstance(r_det.json()["external_ids"], dict)
+    finally:
+        beacon_bridge.clear_secret_overrides()
+        await mock_http.aclose()
+
+
+async def test_local_first_swr_language_playability_and_anime_original_no_subs(
+    client: httpx.AsyncClient, app_instance
+):
+    """Verify source=local vs remote, language & playability filters, upcoming toggle, and anime ORIGINAL no-subs."""
+    db = app_instance.state.db
+
+    # 1. Global content filter settings GET & PUT
+    r_cfg = await client.get("/api/web/v1/settings/content-filter")
+    assert r_cfg.status_code == 200, r_cfg.text
+    cfg_data = r_cfg.json()
+    assert "ru" in cfg_data["allowed_languages"]
+    assert "ar" in cfg_data["excluded_languages"]
+
+    r_put = await client.put(
+        "/api/web/v1/settings/content-filter",
+        json={
+            "allowed_languages": ["ru", "en", "ja", "ko"],
+            "excluded_languages": ["ar", "hi"],
+            "min_vote_count": 25,
+            "min_popularity": 6.0,
+            "require_ru_en_metadata": True,
+        },
+    )
+    assert r_put.status_code == 200, r_put.text
+    assert r_put.json()["min_vote_count"] == 25
+
+    # 2. Seed Arabic, Unreleased, Unavailable, and Verified titles to test display filtering
+    await db.execute(
+        """
+        INSERT INTO titles (
+            title_id, type, content_kind, title, original_title, search_text,
+            year, release_date, original_language, duration_minutes, seasons_count,
+            country_label, genres_label, rating, vote_count, popularity,
+            short_tagline, short_description, series_status, playable_status,
+            source_id, external_id, created_at, updated_at
+        ) VALUES
+        ('ttl_ar_noise', 'MOVIE', 'MOVIE', 'فيلم عربي', 'فيلم عربي', 'فيلم عربي',
+         2024, '2024-05-01', 'ar', 95, 0, 'Египет', 'Драма', 5.0, 2, 1.0,
+         '', '', 'RELEASED', 'unknown', 'src_seed_demo', 'ar_1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+        ('ttl_future_2028', 'MOVIE', 'MOVIE', 'Будущий Фильм 2028', 'Future Film 2028', 'будущий фильм 2028 future film',
+         2028, '2028-07-01', 'en', 120, 0, 'США', 'Фантастика', 0.0, 10, 20.0,
+         'Скоро', 'Описание будущего фильма', 'ANNOUNCED', 'unknown', 'src_seed_demo', 'fut_1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+        ('ttl_unavail_mv', 'MOVIE', 'MOVIE', 'Недоступный Фильм', 'Unavailable Movie', 'недоступный фильм unavailable movie',
+         2023, '2023-03-01', 'en', 110, 0, 'США', 'Боевик', 7.2, 500, 30.0,
+         'Нет потока', 'Описание недоступного фильма', 'RELEASED', 'unavailable', 'src_seed_demo', 'unav_1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+        ('ttl_verified_mv', 'MOVIE', 'MOVIE', 'Доступный Фильм', 'Verified Movie', 'доступный фильм verified movie',
+         2024, '2024-03-01', 'en', 115, 0, 'США', 'Триллер', 8.1, 1500, 50.0,
+         'Можно смотреть', 'Описание доступного фильма', 'RELEASED', 'verified', 'src_seed_demo', 'ver_1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+        """
+    )
+
+    # Local-first catalog with playable_only=true hides Arabic, Unreleased, and Unavailable
+    r_local = await client.get(
+        "/api/web/v1/cinema/catalog",
+        params={"kind": "MOVIE", "source": "local", "playable_only": "true", "limit": 50},
+    )
+    assert r_local.status_code == 200, r_local.text
+    ids_playable = {it["title_id"] for it in r_local.json()["items"]}
+    assert "ttl_verified_mv" in ids_playable
+    assert "ttl_ar_noise" not in ids_playable
+    assert "ttl_future_2028" not in ids_playable
+    assert "ttl_unavail_mv" not in ids_playable
+
+    # Upcoming toggle reveals future unreleased titles
+    r_up = await client.get(
+        "/api/web/v1/cinema/catalog",
+        params={"kind": "MOVIE", "source": "local", "upcoming_only": "true", "limit": 50},
+    )
+    assert r_up.status_code == 200, r_up.text
+    ids_upcoming = {it["title_id"] for it in r_up.json()["items"]}
+    assert "ttl_future_2028" in ids_upcoming
+    assert "ttl_verified_mv" not in ids_upcoming
+
+    # Playable-probe endpoint returns known statuses cleanly
+    r_probe = await client.post(
+        "/api/web/v1/cinema/playable-probe",
+        json={"title_ids": ["ttl_verified_mv", "ttl_unavail_mv"]},
+    )
+    assert r_probe.status_code == 200, r_probe.text
+    assert r_probe.json()["statuses"]["ttl_verified_mv"] == "verified"
+    assert r_probe.json()["statuses"]["ttl_unavail_mv"] == "unavailable"
+
+    # 3. Profile preference: prefer_anime_original_no_subs
+    r_pref = await client.patch(
+        "/api/web/v1/profiles/prof_main_web",
+        json={
+            "preferred_languages": ["ru", "en", "ja", "ko"],
+            "prefer_anime_original_no_subs": True,
+        },
+    )
+    assert r_pref.status_code == 200, r_pref.text
+    assert r_pref.json()["prefer_anime_original_no_subs"] is True
+
+    # Resolve playback on a seeded ANIME episode -> returns disable_subtitles_default=True
+    anime_ep = await db.fetchone(
+        """
+        SELECT e.title_id, e.episode_id
+        FROM episodes e
+        JOIN titles t ON t.title_id = e.title_id
+        WHERE t.content_kind = 'ANIME'
+        LIMIT 1
+        """
+    )
+    if anime_ep is not None:
+        r_play = await client.post(
+            "/api/web/v1/cinema/playback/resolve",
+            json={
+                "title_id": str(anime_ep["title_id"]),
+                "episode_id": str(anime_ep["episode_id"]),
+                "profile_id": "prof_main_web",
+            },
+        )
+        assert r_play.status_code == 200, r_play.text
+        play_body = r_play.json()
+        assert play_body["prefer_anime_original_no_subs"] is True
+        assert play_body["disable_subtitles_default"] is True
+

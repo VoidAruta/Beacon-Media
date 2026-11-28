@@ -11,12 +11,22 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
 from app.api.web_v1.auth import require_web_auth
+from app.core.content_filter import (
+    DEFAULT_ALLOWED_LANGUAGES,
+    DEFAULT_EXCLUDED_LANGUAGES,
+    ext_to_dict,
+    get_harvester_content_filter,
+    infer_original_language,
+    is_title_unreleased,
+    matches_display_filters,
+)
 from app.core.errors import ApiError
 from app.core.time_utils import now_iso, to_iso_utc, utc_now
 from app.providers.metadata_catalog import get_title_external_ids
 from app.services.catalog_sync import (
     federated_fetch_catalog_page,
     federated_search_titles,
+    hydrate_title_by_ref,
     materialize_title_if_needed,
 )
 from app.services.playback_service import PlaybackService
@@ -67,6 +77,10 @@ class CinemaProgressRequest(BaseModel):
     profile_id: str | None = None
 
 
+class PlayableProbeRequest(BaseModel):
+    title_ids: list[str] = Field(default_factory=list, max_length=60)
+
+
 async def _resolve_profile_id(request: Request, profile_id: str | None) -> str:
     db = request.app.state.db
     header_pid = (request.headers.get("X-Profile-Id") or "").strip() or None
@@ -108,12 +122,67 @@ async def _materialize_or_404(request: Request, title_id: str) -> str:
     return mat_id
 
 
+async def _load_profile_display_prefs(db: Any, profile_id: str) -> dict[str, Any]:
+    global_filter = await get_harvester_content_filter(db)
+    preferred_languages: list[str] = list(global_filter.get("allowed_languages") or DEFAULT_ALLOWED_LANGUAGES)
+    excluded_languages: list[str] = list(global_filter.get("excluded_languages") or DEFAULT_EXCLUDED_LANGUAGES)
+    require_ru_en_meta = bool(global_filter.get("require_ru_en_metadata", True))
+    prefer_anime_original_no_subs = False
+    try:
+        row = await db.fetchone(
+            """
+            SELECT preferred_languages_json, require_ru_en_metadata, prefer_anime_original_no_subs
+            FROM profiles
+            WHERE profile_id = ?
+            """,
+            (profile_id,),
+        )
+        if row is not None:
+            raw_langs = row["preferred_languages_json"]
+            if raw_langs:
+                parsed = json.loads(str(raw_langs))
+                if isinstance(parsed, list) and parsed:
+                    preferred_languages = [str(x).strip().lower() for x in parsed if str(x).strip()]
+            if row["require_ru_en_metadata"] is not None:
+                require_ru_en_meta = bool(int(row["require_ru_en_metadata"]))
+            if row["prefer_anime_original_no_subs"] is not None:
+                prefer_anime_original_no_subs = bool(int(row["prefer_anime_original_no_subs"]))
+    except Exception:
+        pass
+    return {
+        "preferred_languages": preferred_languages,
+        "excluded_languages": excluded_languages,
+        "require_ru_en_metadata": require_ru_en_meta,
+        "prefer_anime_original_no_subs": prefer_anime_original_no_subs,
+    }
+
+
 def _serialize_title_card(row: Any) -> dict[str, Any]:
     keys = row.keys()
     cached_cnt = (
         int(row["cached_episodes_count"])
         if "cached_episodes_count" in keys and row["cached_episodes_count"] is not None
         else 0
+    )
+    raw_lang = row["original_language"] if "original_language" in keys else None
+    orig_lang = (
+        str(raw_lang).strip().lower()
+        if raw_lang
+        else infer_original_language(
+            content_kind=str(row["content_kind"]),
+            country_label=str(row["country_label"]),
+        )
+    )
+    release_date = str(row["release_date"]) if "release_date" in keys and row["release_date"] else None
+    playable_status = (
+        str(row["playable_status"])
+        if "playable_status" in keys and row["playable_status"]
+        else "unknown"
+    )
+    upcoming = is_title_unreleased(
+        year=int(row["year"]),
+        release_date=release_date,
+        series_status=str(row["series_status"]),
     )
     return {
         "title_id": str(row["title_id"]),
@@ -127,6 +196,8 @@ def _serialize_title_card(row: Any) -> dict[str, Any]:
         "original_title": row["original_title"],
         "romaji_title": row["romaji_title"],
         "year": int(row["year"]),
+        "release_date": release_date,
+        "original_language": orig_lang,
         "duration_minutes": int(row["duration_minutes"]),
         "seasons_count": int(row["seasons_count"]),
         "country_label": str(row["country_label"]),
@@ -137,6 +208,8 @@ def _serialize_title_card(row: Any) -> dict[str, Any]:
         "air_day_of_week": row["air_day_of_week"],
         "poster_url": row["poster_url"],
         "backdrop_url": row["backdrop_url"],
+        "playable_status": playable_status,
+        "is_upcoming": upcoming,
         "watch_state": row["watch_state"] if "watch_state" in keys and row["watch_state"] else "UNWATCHED",
         "web_list_status": (
             row["web_list_status"]
@@ -160,9 +233,12 @@ def _serialize_title_card(row: Any) -> dict[str, Any]:
 async def cinema_home(
     request: Request,
     profile_id: str | None = Query(default=None),
+    lang: str | None = Query(default=None),
+    playable_only: bool = Query(default=True),
 ) -> dict[str, Any]:
     db = request.app.state.db
     pid = await _resolve_profile_id(request, profile_id)
+    prefs = await _load_profile_display_prefs(db, pid)
 
     # New episodes shelf: ONLY titles actively followed/watched by this user that received a new episode
     new_ep_rows = await db.fetchall(
@@ -252,7 +328,20 @@ async def cinema_home(
         """,
         (pid,),
     )
-    all_cards = [_serialize_title_card(r) for r in all_rows]
+    raw_cards = [_serialize_title_card(r) for r in all_rows]
+    all_cards = [
+        c
+        for c in raw_cards
+        if matches_display_filters(
+            c,
+            selected_lang=lang,
+            allowed_languages=None if lang else prefs["preferred_languages"],
+            excluded_languages=prefs["excluded_languages"],
+            require_ru_en_meta=prefs["require_ru_en_metadata"],
+            playable_only=playable_only,
+            upcoming_only=False,
+        )
+    ]
     spotlight = next(
         (c for c in all_cards if c["content_kind"] in ("ANIME", "DONGHUA", "DORAMA")),
         all_cards[0] if all_cards else None,
@@ -330,15 +419,22 @@ async def cinema_federated_search(
     kind: str = Query(default="ALL"),
     limit: int = Query(default=48, ge=1, le=120),
     profile_id: str | None = Query(default=None),
+    source: Literal["hybrid", "local", "remote"] = Query(default="hybrid"),
+    lang: str | None = Query(default=None),
+    playable_only: bool = Query(default=False),
+    upcoming_only: bool = Query(default=False),
+    require_ru_en: bool | None = Query(default=None),
 ) -> dict[str, Any]:
     """Hybrid 3-tier search: instant SQLite FTS5 local results + parallel live fallback with write-through."""
     db = request.app.state.db
     pid = await _resolve_profile_id(request, profile_id)
+    prefs = await _load_profile_display_prefs(db, pid)
     kind_up = kind.strip().upper()
     if kind_up not in VALID_KINDS:
         raise ApiError(400, "INVALID_KIND", f"Неподдерживаемый мир контента '{kind}'")
 
     settings = request.app.state.settings
+    persist_flag = bool(getattr(settings, "harvester_enabled", True))
     res = await federated_search_titles(
         db,
         request.app.state.provider_registry,
@@ -350,13 +446,21 @@ async def cinema_federated_search(
         per_provider_limit=12,
         timeout_sec=getattr(settings, "federated_search_timeout_sec", 3.8),
         allow_network_providers=_allow_network_providers(request),
-        persist_to_db=True,
+        persist_to_db=persist_flag,
         db_path=getattr(settings, "db_path", None),
         max_db_size_mb=int(getattr(settings, "max_db_size_mb", 5120)),
+        source_mode=source,
+        selected_lang=lang,
+        allowed_languages=None if lang else prefs["preferred_languages"],
+        excluded_languages=prefs["excluded_languages"],
+        require_ru_en_meta=prefs["require_ru_en_metadata"] if require_ru_en is None else require_ru_en,
+        playable_only=playable_only,
+        upcoming_only=upcoming_only,
     )
     return {
         "profile_id": pid,
         "query": q.strip(),
+        "source": source,
         "total": res["total"],
         "local_count": res.get("local_count", 0),
         "providers_queried": res["providers_queried"],
@@ -378,12 +482,19 @@ async def cinema_catalog(
     list_status: str | None = Query(default=None),
     q: str | None = Query(default=None),
     sort: Literal["new", "popular", "rating"] = Query(default="new"),
+    source: Literal["hybrid", "local", "remote"] = Query(default="hybrid"),
+    lang: str | None = Query(default=None),
+    playable_only: bool = Query(default=False),
+    upcoming_only: bool = Query(default=False),
+    require_ru_en: bool | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=24, ge=1, le=120),
     offset: int | None = Query(default=None, ge=0),
 ) -> dict[str, Any]:
     db = request.app.state.db
     pid = await _resolve_profile_id(request, profile_id)
+    prefs = await _load_profile_display_prefs(db, pid)
+    eff_require_ru_en = prefs["require_ru_en_metadata"] if require_ru_en is None else require_ru_en
 
     kind_up = kind.strip().upper()
     if kind_up not in VALID_KINDS:
@@ -396,6 +507,7 @@ async def cinema_catalog(
     settings = request.app.state.settings
     harvester = getattr(request.app.state, "catalog_harvester", None)
     ram_cache = getattr(request.app.state, "ram_cache", None)
+    persist_flag = bool(getattr(settings, "harvester_enabled", True))
 
     year_rows = await db.fetchall("SELECT DISTINCT year FROM titles ORDER BY year DESC")
     tag_rows = await db.fetchall(
@@ -416,9 +528,16 @@ async def cinema_catalog(
             per_provider_limit=12,
             timeout_sec=getattr(settings, "federated_search_timeout_sec", 3.8),
             allow_network_providers=_allow_network_providers(request),
-            persist_to_db=True,
+            persist_to_db=persist_flag,
             db_path=getattr(settings, "db_path", None),
             max_db_size_mb=int(getattr(settings, "max_db_size_mb", 5120)),
+            source_mode=source,
+            selected_lang=lang,
+            allowed_languages=None if lang else prefs["preferred_languages"],
+            excluded_languages=prefs["excluded_languages"],
+            require_ru_en_meta=eff_require_ru_en,
+            playable_only=playable_only,
+            upcoming_only=upcoming_only,
         )
         items = fed["items"]
         if status:
@@ -436,6 +555,7 @@ async def cinema_catalog(
         all_years = sorted(db_years | {int(c["year"]) for c in items if c.get("year")}, reverse=True)
         return {
             "profile_id": pid,
+            "source": source,
             "page": effective_page,
             "limit": limit,
             "total": len(items),
@@ -521,19 +641,20 @@ async def cinema_catalog(
             "available_tags": [str(r["tag_code"]) for r in tag_rows],
         }
 
-    # Tier-1 RAM LRU Cache lookup for hot catalog pages
+    # Tier-1 RAM LRU Cache lookup for hot catalog pages (skip for live remote revalidation)
     cache_key = (
-        f"catalog:{pid}:{kind_up}:{status or ''}:{year or ''}:"
-        f"{year_from or ''}:{year_to or ''}:{sort}:{effective_page}:{limit}"
+        f"catalog:{pid}:{source}:{kind_up}:{status or ''}:{year or ''}:"
+        f"{year_from or ''}:{year_to or ''}:{lang or ''}:{int(playable_only)}:"
+        f"{int(upcoming_only)}:{int(eff_require_ru_en)}:{sort}:{effective_page}:{limit}"
     )
-    if ram_cache is not None and not q:
+    if ram_cache is not None and not q and source != "remote":
         cached_resp = ram_cache.get(cache_key)
         if cached_resp is not None:
             if harvester is not None:
                 harvester.enqueue_prefetch(kind_up, effective_page)
             return cached_resp
 
-    # Paged hybrid catalog (Tier-2 SQLite + Tier-3 live fallback with write-through)
+    # Paged hybrid / local-first / remote-revalidate catalog
     live_page = await federated_fetch_catalog_page(
         db,
         request.app.state.provider_registry,
@@ -549,9 +670,16 @@ async def cinema_catalog(
         sort=sort,
         timeout_sec=getattr(settings, "federated_search_timeout_sec", 3.8),
         allow_network_providers=_allow_network_providers(request),
-        persist_to_db=True,
+        persist_to_db=persist_flag,
         db_path=getattr(settings, "db_path", None),
         max_db_size_mb=int(getattr(settings, "max_db_size_mb", 5120)),
+        source_mode=source,
+        selected_lang=lang,
+        allowed_languages=None if lang else prefs["preferred_languages"],
+        excluded_languages=prefs["excluded_languages"],
+        require_ru_en_meta=eff_require_ru_en,
+        playable_only=playable_only,
+        upcoming_only=upcoming_only,
     )
     all_years = sorted(
         db_years | {int(c["year"]) for c in live_page["items"] if c.get("year")},
@@ -559,6 +687,7 @@ async def cinema_catalog(
     )
     response_payload = {
         "profile_id": pid,
+        "source": source,
         "page": live_page["page"],
         "limit": live_page["limit"],
         "total": live_page["total"],
@@ -568,11 +697,43 @@ async def cinema_catalog(
         "available_tags": [str(r["tag_code"]) for r in tag_rows],
         "providers_queried": live_page["providers_queried"],
     }
-    if ram_cache is not None and not q and live_page["items"]:
+    if ram_cache is not None and not q and source != "remote" and live_page["items"]:
         ram_cache.set(cache_key, response_payload)
     if harvester is not None:
         harvester.enqueue_prefetch(kind_up, effective_page)
     return response_payload
+
+
+@router.post("/playable-probe")
+async def enqueue_playable_probe(
+    body: PlayableProbeRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Silently queue background availability probes for unknown visible cards and return known statuses."""
+    db = request.app.state.db
+    cleaned = [str(tid).strip() for tid in body.title_ids if str(tid).strip()][:60]
+    if not cleaned:
+        return {"queued": 0, "statuses": {}}
+
+    placeholders = ",".join("?" for _ in cleaned)
+    rows = await db.fetchall(
+        f"SELECT title_id, playable_status FROM titles WHERE title_id IN ({placeholders})",
+        cleaned,
+    )
+    statuses: dict[str, str] = {}
+    unknown_ids: list[str] = []
+    for r in rows:
+        tid = str(r["title_id"])
+        st = str(r["playable_status"] or "unknown")
+        statuses[tid] = st
+        if st == "unknown":
+            unknown_ids.append(tid)
+
+    harvester = getattr(request.app.state, "catalog_harvester", None)
+    queued = 0
+    if harvester is not None and unknown_ids and hasattr(harvester, "enqueue_playable_checks"):
+        queued = harvester.enqueue_playable_checks(unknown_ids)
+    return {"queued": queued, "statuses": statuses}
 
 
 @router.get("/calendar")
@@ -668,33 +829,17 @@ async def cinema_title_detail_by_ref(
     src_clean = source.strip()
     ext_clean = external_id.strip()
 
-    row = await db.fetchone(
-        """
-        SELECT t.title_id
-        FROM titles t
-        LEFT JOIN sources s ON s.source_id = t.source_id
-        WHERE (t.source_id = ? OR s.provider_key = ?) AND t.external_id = ?
-        LIMIT 1
-        """,
-        (src_clean, src_clean, ext_clean),
+    hydrated_tid = await hydrate_title_by_ref(
+        db,
+        request.app.state.provider_registry,
+        request.app.state.image_cache,
+        getattr(request.app.state, "transient_catalog", None),
+        source=src_clean,
+        external_id=ext_clean,
+        allow_network=_allow_network_providers(request),
     )
-    if row is not None:
-        return await cinema_title_detail(str(row["title_id"]), request, profile_id=profile_id)
-
-    # Fallback: allow direct title_id in external_id segment
-    direct = await db.fetchone(
-        "SELECT title_id FROM titles WHERE title_id = ? OR external_id = ? LIMIT 1",
-        (ext_clean, ext_clean),
-    )
-    if direct is not None:
-        return await cinema_title_detail(str(direct["title_id"]), request, profile_id=profile_id)
-
-    # Check transient catalog store before returning 404
-    transient = getattr(request.app.state, "transient_catalog", None)
-    if transient is not None:
-        entry = transient.get(ext_clean)
-        if entry is not None:
-            return await cinema_title_detail(entry.title_id, request, profile_id=profile_id)
+    if hydrated_tid:
+        return await cinema_title_detail(hydrated_tid, request, profile_id=profile_id)
 
     raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{src_clean}/{ext_clean}' не найден")
 
@@ -784,7 +929,7 @@ async def cinema_title_detail(
         (title_id,),
     )
 
-    ext = await get_title_external_ids(db, title_id)
+    ext = ext_to_dict(await get_title_external_ids(db, title_id))
 
     # Related seasons / sequels shelf (same franchise prefix or matching original title root)
     related_cards: list[dict[str, Any]] = []
@@ -1147,6 +1292,11 @@ async def cinema_resolve_playback(
         "selected_audio_type": resolved.audio_type,
         "available_audio": available_audio,
         "subtitles": getattr(resolved, "subtitles", []) or [],
+        "prefer_anime_original_no_subs": bool(bundle.get("prefer_anime_original_no_subs", False)),
+        "disable_subtitles_default": bool(
+            bundle.get("prefer_anime_original_no_subs", False)
+            and str(title_full["content_kind"]) == "ANIME"
+        ),
         "is_cached": bool(bundle.get("is_cached", False)),
         "duration_sec": int(ep_row["duration_sec"] or 0),
         "resume_position_sec": resume_sec,

@@ -3,6 +3,7 @@ import {
   Cast,
   Check,
   FolderSearch,
+  Globe,
   HardDrive,
   Laptop,
   Loader2,
@@ -20,7 +21,9 @@ import type { SettingsSection } from '../lib/router';
 import type {
   CachedEpisodeRecord,
   CacheSettingsInfo,
+  ContentFilterSettings,
   DeviceInfo,
+  LanguageOption,
   PairedDeviceType,
   WebProfileInfo,
 } from '../types';
@@ -90,6 +93,33 @@ export function SettingsView({
   const [autoCleanup24h, setAutoCleanup24h] = useState(true);
   const [cacheBusy, setCacheBusy] = useState(false);
 
+  // Languages & Content Filter state (global harvester + per-profile)
+  const [contentFilter, setContentFilter] = useState<ContentFilterSettings | null>(null);
+  const [allowedLangs, setAllowedLangs] = useState<string[]>(['ru', 'en', 'ja', 'ko', 'fr', 'de', 'es', 'it']);
+  const [excludedLangs, setExcludedLangs] = useState<string[]>(['ar', 'hi', 'ta', 'te', 'fa', 'ur', 'bn']);
+  const [minVoteCountInput, setMinVoteCountInput] = useState('20');
+  const [minPopularityInput, setMinPopularityInput] = useState('5');
+  const [globalRequireRuEn, setGlobalRequireRuEn] = useState(true);
+  const [langOptions, setLangOptions] = useState<LanguageOption[]>([
+    { code: 'ru', label: 'Русский' },
+    { code: 'en', label: 'Английский' },
+    { code: 'ja', label: 'Японский' },
+    { code: 'ko', label: 'Корейский' },
+    { code: 'zh', label: 'Китайский' },
+    { code: 'fr', label: 'Французский' },
+    { code: 'de', label: 'Немецкий' },
+    { code: 'es', label: 'Испанский' },
+    { code: 'it', label: 'Итальянский' },
+    { code: 'tr', label: 'Турецкий' },
+    { code: 'ar', label: 'Арабский' },
+    { code: 'hi', label: 'Хинди' },
+  ]);
+  const [profileLangs, setProfileLangs] = useState<string[]>(['ru', 'en', 'ja', 'ko', 'fr', 'de', 'es', 'it']);
+  const [profileRequireRuEn, setProfileRequireRuEn] = useState(true);
+  const [profileAnimeOriginalNoSubs, setProfileAnimeOriginalNoSubs] = useState(false);
+  const [savingContentFilter, setSavingContentFilter] = useState(false);
+  const [savingProfilePrefs, setSavingProfilePrefs] = useState(false);
+
   const notify = useCallback((kind: 'ok' | 'err', text: string) => {
     setBanner({ kind, text });
   }, []);
@@ -122,6 +152,36 @@ export function SettingsView({
     }
   }, [notify]);
 
+  const loadContentFilter = useCallback(async () => {
+    try {
+      const cfg = await api.getContentFilterSettings();
+      setContentFilter(cfg);
+      setAllowedLangs(cfg.allowed_languages || ['ru', 'en', 'ja', 'ko', 'fr', 'de', 'es', 'it']);
+      setExcludedLangs(cfg.excluded_languages || []);
+      setMinVoteCountInput(String(cfg.min_vote_count ?? 20));
+      setMinPopularityInput(String(cfg.min_popularity ?? 5));
+      setGlobalRequireRuEn(Boolean(cfg.require_ru_en_metadata ?? true));
+      if (cfg.available_languages && cfg.available_languages.length > 0) {
+        setLangOptions(cfg.available_languages);
+      }
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось загрузить фильтры контента');
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    const activeProf = profiles.find((p) => p.profile_id === activeProfileId);
+    if (activeProf) {
+      setProfileLangs(
+        activeProf.preferred_languages && activeProf.preferred_languages.length > 0
+          ? activeProf.preferred_languages
+          : ['ru', 'en', 'ja', 'ko', 'fr', 'de', 'es', 'it'],
+      );
+      setProfileRequireRuEn(activeProf.require_ru_en_metadata ?? true);
+      setProfileAnimeOriginalNoSubs(Boolean(activeProf.prefer_anime_original_no_subs));
+    }
+  }, [profiles, activeProfileId]);
+
   useEffect(() => {
     if (!newDevProfileId && profiles.length > 0) {
       const tvProf = profiles.find((p) => p.ui_mode === 'senior_tv') || profiles[0];
@@ -134,8 +194,10 @@ export function SettingsView({
       void loadDevices();
     } else if (activeSection === 'cache') {
       void loadCache();
+    } else if (activeSection === 'content') {
+      void loadContentFilter();
     }
-  }, [activeSection, loadDevices, loadCache]);
+  }, [activeSection, loadDevices, loadCache, loadContentFilter]);
 
   async function handleCreateDevice(e: FormEvent) {
     e.preventDefault();
@@ -329,6 +391,60 @@ export function SettingsView({
     }
   }
 
+  function toggleLangInList(list: string[], code: string): string[] {
+    return list.includes(code) ? list.filter((c) => c !== code) : [...list, code];
+  }
+
+  async function handleSaveGlobalContentFilter(e: FormEvent) {
+    e.preventDefault();
+    if (allowedLangs.length === 0) {
+      notify('err', 'Выберите хотя бы один разрешённый язык для загрузки');
+      return;
+    }
+    setSavingContentFilter(true);
+    setBanner(null);
+    try {
+      const saved = await api.updateContentFilterSettings({
+        allowed_languages: allowedLangs,
+        excluded_languages: excludedLangs.filter((c) => !allowedLangs.includes(c)),
+        min_vote_count: Math.max(0, Number(minVoteCountInput) || 0),
+        min_popularity: Math.max(0, Number(minPopularityInput) || 0),
+        require_ru_en_metadata: globalRequireRuEn,
+      });
+      setContentFilter(saved);
+      setAllowedLangs(saved.allowed_languages);
+      setExcludedLangs(saved.excluded_languages);
+      notify('ok', 'Глобальные правила загрузки и языков сохранены');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось сохранить правила фильтрации');
+    } finally {
+      setSavingContentFilter(false);
+    }
+  }
+
+  async function handleSaveProfileContentPrefs(e: FormEvent) {
+    e.preventDefault();
+    if (profileLangs.length === 0) {
+      notify('err', 'Выберите хотя бы один язык отображения для профиля');
+      return;
+    }
+    setSavingProfilePrefs(true);
+    setBanner(null);
+    try {
+      await api.updateProfile(activeProfileId, {
+        preferred_languages: profileLangs,
+        require_ru_en_metadata: profileRequireRuEn,
+        prefer_anime_original_no_subs: profileAnimeOriginalNoSubs,
+      });
+      await onProfilesChanged();
+      notify('ok', 'Настройки языков и аниме для профиля сохранены');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось обновить настройки профиля');
+    } finally {
+      setSavingProfilePrefs(false);
+    }
+  }
+
   function renderDeviceIcon(type?: PairedDeviceType) {
     if (type === 'MOBILE') return <Smartphone className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />;
     if (type === 'WEB_BROWSER') return <Laptop className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />;
@@ -346,7 +462,7 @@ export function SettingsView({
           </p>
         </div>
 
-        <div className="flex items-center gap-1 p-1 rounded-xl bg-[#181C23] border border-white/[0.08] self-start sm:self-auto">
+        <div className="flex items-center gap-1 p-1 rounded-xl bg-[#181C23] border border-white/[0.08] self-start sm:self-auto overflow-x-auto max-w-full no-scrollbar">
           <button
             type="button"
             onClick={() => onSectionChange('devices')}
@@ -370,6 +486,18 @@ export function SettingsView({
           >
             <Users className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Профили</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSectionChange('content')}
+            className={`h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              activeSection === 'content'
+                ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Globe className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Языки и контент</span>
           </button>
           <button
             type="button"
@@ -799,7 +927,218 @@ export function SettingsView({
         </div>
       )}
 
-      {/* TAB 3: Офлайн-кэш */}
+      {/* TAB 3: Языки и фильтрация контента */}
+      {activeSection === 'content' && (
+        <div className="space-y-6">
+          {/* Per-profile preferences (display languages + anime original Japanese without subtitles) */}
+          <form
+            onSubmit={handleSaveProfileContentPrefs}
+            className="rounded-2xl bg-[#181C23] border border-white/[0.08] p-5 space-y-4"
+          >
+            <div>
+              <h2 className="text-sm font-semibold text-white">
+                Предпочтения активного профиля
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Управляет языками показа на витрине и режимом воспроизведения аниме для выбранного профиля.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-slate-300">Языки контента на витрине</div>
+              <div className="flex flex-wrap gap-2">
+                {langOptions.map((opt) => {
+                  const selected = profileLangs.includes(opt.code);
+                  return (
+                    <button
+                      key={`prof-${opt.code}`}
+                      type="button"
+                      onClick={() => setProfileLangs((prev) => toggleLangInList(prev, opt.code))}
+                      className={`h-8 px-3 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                        selected
+                          ? 'bg-[#E8A838]/20 border-[#E8A838]/60 text-[#F2B84B]'
+                          : 'bg-[#0F1115] border-white/10 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {opt.label} ({opt.code})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2.5 pt-1">
+              <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={profileRequireRuEn}
+                  onChange={(e) => setProfileRequireRuEn(e.target.checked)}
+                  className="accent-[#E8A838] w-4 h-4 mt-0.5 shrink-0"
+                />
+                <span>
+                  Показывать только тайтлы с русским или английским названием и описанием (скрывать нелокализованный контент)
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={profileAnimeOriginalNoSubs}
+                  onChange={(e) => setProfileAnimeOriginalNoSubs(e.target.checked)}
+                  className="accent-[#E8A838] w-4 h-4 mt-0.5 shrink-0"
+                />
+                <span>
+                  <strong className="font-semibold text-white">
+                    Предпочитать оригинал (Японский) без субтитров для аниме
+                  </strong>
+                  <span className="block text-slate-400 mt-0.5">
+                    При запуске аниме плеер будет автоматически выбирать оригинальную японскую аудиодорожку и отключать субтитры по умолчанию (с мягким откатом на русскую озвучку, если оригинал недоступен).
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="submit"
+                disabled={savingProfilePrefs}
+                className="h-9 px-4 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{savingProfilePrefs ? 'Сохранение...' : 'Сохранить для профиля'}</span>
+              </button>
+            </div>
+          </form>
+
+          {/* Global Harvester ingestion rules */}
+          <form
+            onSubmit={handleSaveGlobalContentFilter}
+            className="rounded-2xl bg-[#181C23] border border-white/[0.08] p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white">
+                  Глобальные правила загрузки каталога (Harvester / TMDB)
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Фильтрует новые карточки до записи в SQLite, чтобы база не засорялась невостребованными региональными релизами.
+                </p>
+              </div>
+              {contentFilter && (
+                <span className="text-[11px] font-mono text-slate-400 hidden sm:inline">
+                  Голосов ≥ {contentFilter.min_vote_count}
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-slate-300">Разрешённые языки оригинала</div>
+              <div className="flex flex-wrap gap-2">
+                {langOptions.map((opt) => {
+                  const selected = allowedLangs.includes(opt.code);
+                  return (
+                    <button
+                      key={`allow-${opt.code}`}
+                      type="button"
+                      onClick={() => {
+                        setAllowedLangs((prev) => toggleLangInList(prev, opt.code));
+                        setExcludedLangs((prev) => prev.filter((c) => c !== opt.code));
+                      }}
+                      className={`h-8 px-3 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                        selected
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : 'bg-[#0F1115] border-white/10 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {opt.label} ({opt.code})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-slate-300">Исключённые языки</div>
+              <div className="flex flex-wrap gap-2">
+                {langOptions.map((opt) => {
+                  const excluded = excludedLangs.includes(opt.code);
+                  return (
+                    <button
+                      key={`excl-${opt.code}`}
+                      type="button"
+                      onClick={() => {
+                        setExcludedLangs((prev) => toggleLangInList(prev, opt.code));
+                        setAllowedLangs((prev) => prev.filter((c) => c !== opt.code));
+                      }}
+                      className={`h-8 px-3 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                        excluded
+                          ? 'bg-red-500/15 border-red-500/40 text-red-300'
+                          : 'bg-[#0F1115] border-white/10 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {opt.label} ({opt.code})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Минимум оценок TMDB (vote_count)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={50000}
+                  value={minVoteCountInput}
+                  onChange={(e) => setMinVoteCountInput(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-[#E8A838]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Минимальная популярность (popularity)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  step="0.5"
+                  value={minPopularityInput}
+                  onChange={(e) => setMinPopularityInput(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-[#E8A838]"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={globalRequireRuEn}
+                  onChange={(e) => setGlobalRequireRuEn(e.target.checked)}
+                  className="accent-[#E8A838] w-4 h-4"
+                />
+                <span>Требовать русские или английские метаданные при загрузке</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={savingContentFilter}
+                className="h-9 px-4 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{savingContentFilter ? 'Сохранение...' : 'Сохранить правила'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* TAB 4: Офлайн-кэш */}
       {activeSection === 'cache' && (
         <div className="space-y-6">
           <form

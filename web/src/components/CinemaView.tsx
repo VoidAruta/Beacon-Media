@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
+  CheckCircle2,
+  Clock,
   HardDrive,
   Play,
   Radio,
@@ -62,7 +64,22 @@ const YEAR_RANGE_PRESETS: Array<{
   { id: 'before_2010', label: 'До 2010', to: 2009 },
 ];
 
+const LANGUAGE_FILTER_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: 'Все языки' },
+  { value: 'ru', label: 'Русский' },
+  { value: 'en', label: 'Английский' },
+  { value: 'ja', label: 'Японский' },
+  { value: 'ko', label: 'Корейский' },
+  { value: 'eu', label: 'Европейские' },
+];
+
 function MediaPosterCard({ item, onSelect }: { item: TitleCard; onSelect: (card: TitleCard) => void }) {
+  const hasTopBadges = Boolean(
+    item.is_cached ||
+      item.playable_status === 'verified' ||
+      item.is_upcoming ||
+      (item.sources && item.sources.length > 1),
+  );
   return (
     <button
       type="button"
@@ -75,12 +92,24 @@ function MediaPosterCard({ item, onSelect }: { item: TitleCard; onSelect: (card:
           alt={item.title}
           className="w-full h-full transition-transform duration-200 group-hover:scale-[1.03]"
         />
-        {(item.is_cached || (item.sources && item.sources.length > 1)) && (
-          <div className="absolute top-2 left-2 flex flex-wrap items-center gap-1">
+        {hasTopBadges && (
+          <div className="absolute top-2 left-2 right-2 flex flex-wrap items-center gap-1">
             {item.is_cached && (
               <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/85 text-[#08120B] text-[10px] font-semibold inline-flex items-center gap-0.5">
                 <HardDrive className="w-2.5 h-2.5" aria-hidden="true" />
                 <span>Кэш</span>
+              </span>
+            )}
+            {!item.is_cached && item.playable_status === 'verified' && (
+              <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/80 text-[#07150C] text-[10px] font-semibold inline-flex items-center gap-0.5">
+                <CheckCircle2 className="w-2.5 h-2.5" aria-hidden="true" />
+                <span>Доступно</span>
+              </span>
+            )}
+            {item.is_upcoming && (
+              <span className="px-1.5 py-0.5 rounded-md bg-amber-400/90 text-[#120E04] text-[10px] font-semibold inline-flex items-center gap-0.5">
+                <Clock className="w-2.5 h-2.5" aria-hidden="true" />
+                <span>Скоро</span>
               </span>
             )}
             {item.sources && item.sources.length > 1 && (
@@ -295,9 +324,14 @@ export function CinemaView({
   const [tagFilter, setTagFilter] = useState<string>('');
   const [sortOrder, setSortOrder] = useState<'new' | 'popular' | 'rating'>(initQ.sort);
   const [activeListTab, setActiveListTab] = useState<Exclude<WebListStatus, 'NONE'>>(initQ.listStatus);
+  const [langFilter, setLangFilter] = useState<string>(initQ.lang || '');
+  const [playableOnly, setPlayableOnly] = useState<boolean>(initQ.playableOnly ?? true);
+  const [upcomingOnly, setUpcomingOnly] = useState<boolean>(initQ.upcomingOnly ?? false);
 
   const [homeData, setHomeData] = useState<CinemaHomeData | null>(null);
   const [catalogData, setCatalogData] = useState<CinemaCatalogData | null>(null);
+  const [pendingRemoteItems, setPendingRemoteItems] = useState<TitleCard[]>([]);
+  const [backgroundRefreshing, setBackgroundRefreshing] = useState(false);
   const [calendarData, setCalendarData] = useState<CinemaCalendarData | null>(null);
   const [tvChannels, setTvChannels] = useState<TvChannelInfo[]>([]);
   const [tvCategories, setTvCategories] = useState<TvCategoryInfo[]>([]);
@@ -310,6 +344,7 @@ export function CinemaView({
   const [livePlay, setLivePlay] = useState<TvChannelInfo | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const skipNextUrlSyncRef = useRef<boolean>(false);
+  const probedIdsRef = useRef<Set<string>>(new Set());
 
   // Sync URL query params on browser Back/Forward when initialQuery changes
   useEffect(() => {
@@ -321,6 +356,9 @@ export function CinemaView({
     setYearFilter(initialQuery.year);
     setSortOrder(initialQuery.sort);
     setActiveListTab(initialQuery.listStatus);
+    setLangFilter(initialQuery.lang || '');
+    setPlayableOnly(initialQuery.playableOnly ?? true);
+    setUpcomingOnly(initialQuery.upcomingOnly ?? false);
   }, [
     initialQuery?.tab,
     initialQuery?.q,
@@ -328,6 +366,9 @@ export function CinemaView({
     initialQuery?.year,
     initialQuery?.sort,
     initialQuery?.listStatus,
+    initialQuery?.lang,
+    initialQuery?.playableOnly,
+    initialQuery?.upcomingOnly,
   ]);
 
   // Keep URL query parameters synchronized with storefront filters so F5 never resets state
@@ -344,12 +385,26 @@ export function CinemaView({
       q: searchQuery,
       sort: sortOrder,
       listStatus: activeListTab,
+      lang: langFilter,
+      playableOnly,
+      upcomingOnly,
     });
     const currentUrl = `${window.location.pathname}${window.location.search}`;
     if (currentUrl !== nextUrl && window.location.pathname === '/') {
       window.history.replaceState(window.history.state, '', nextUrl);
     }
-  }, [isActive, section, yearRange, yearFilter, searchQuery, sortOrder, activeListTab]);
+  }, [
+    isActive,
+    section,
+    yearRange,
+    yearFilter,
+    searchQuery,
+    sortOrder,
+    activeListTab,
+    langFilter,
+    playableOnly,
+    upcomingOnly,
+  ]);
 
   const isSearching = searchQuery.trim().length > 0;
   const effectiveSection: CinemaSection = isSearching && section === 'HOME' ? 'MOVIE' : section;
@@ -357,6 +412,39 @@ export function CinemaView({
     () => YEAR_RANGE_PRESETS.find((p) => p.id === yearRange) || YEAR_RANGE_PRESETS[0],
     [yearRange],
   );
+
+  const filterSearchItemsByYear = useCallback(
+    (items: TitleCard[]) => {
+      let filtered = items;
+      if (yearFilter) {
+        filtered = filtered.filter((x) => String(x.year) === yearFilter);
+      } else {
+        if (activePreset.from !== undefined) {
+          filtered = filtered.filter((x) => x.year >= activePreset.from!);
+        }
+        if (activePreset.to !== undefined) {
+          filtered = filtered.filter((x) => x.year <= activePreset.to!);
+        }
+      }
+      return filtered;
+    },
+    [yearFilter, activePreset.from, activePreset.to],
+  );
+
+  const applyPendingRemoteItems = useCallback(() => {
+    setCatalogData((prev) => {
+      if (!prev || pendingRemoteItems.length === 0) return prev;
+      const seen = new Set(prev.items.map((x) => x.title_id));
+      const fresh = pendingRemoteItems.filter((x) => !seen.has(x.title_id));
+      if (fresh.length === 0) return prev;
+      return {
+        ...prev,
+        items: [...fresh, ...prev.items],
+        total: Math.max(prev.total, prev.items.length + fresh.length),
+      };
+    });
+    setPendingRemoteItems([]);
+  }, [pendingRemoteItems]);
 
   const loadData = useCallback(async () => {
     if (abortRef.current) {
@@ -366,6 +454,8 @@ export function CinemaView({
     abortRef.current = controller;
 
     setLoading(true);
+    setBackgroundRefreshing(false);
+    setPendingRemoteItems([]);
     setCatalogPage(1);
     try {
       if (isSearching && searchQuery.trim().length >= 2) {
@@ -377,37 +467,79 @@ export function CinemaView({
           section === 'DORAMA'
             ? section
             : 'ALL';
-        const res = await api.searchCinema(
-          {
-            q: searchQuery.trim(),
-            kind: targetKind,
-            limit: 48,
-            profile_id: profileId,
-          },
-          { signal: controller.signal },
-        );
-        if (controller.signal.aborted) return;
-        let filteredItems = res.items;
-        if (yearFilter) {
-          filteredItems = filteredItems.filter((x) => String(x.year) === yearFilter);
-        } else {
-          if (activePreset.from !== undefined) {
-            filteredItems = filteredItems.filter((x) => x.year >= activePreset.from!);
+        const baseSearchParams = {
+          q: searchQuery.trim(),
+          kind: targetKind,
+          limit: 48,
+          profile_id: profileId,
+          lang: langFilter || undefined,
+          playable_only: upcomingOnly ? false : playableOnly,
+          upcoming_only: upcomingOnly,
+        };
+
+        // Phase 1: Instant local SQLite FTS search (0 external network wait)
+        let localItems: TitleCard[] = [];
+        try {
+          const localRes = await api.searchCinema(
+            { ...baseSearchParams, source: 'local' },
+            { signal: controller.signal },
+          );
+          if (controller.signal.aborted) return;
+          localItems = filterSearchItemsByYear(localRes.items);
+          setCatalogData({
+            profile_id: localRes.profile_id,
+            source: 'local',
+            page: 1,
+            has_more: false,
+            total: localItems.length,
+            items: localItems,
+            available_years: Array.from(new Set(localRes.items.map((x) => x.year))).sort((a, b) => b - a),
+            available_tags: [],
+            provider_statuses: localRes.provider_statuses,
+          });
+          if (localItems.length > 0 && abortRef.current === controller) {
+            setLoading(false);
           }
-          if (activePreset.to !== undefined) {
-            filteredItems = filteredItems.filter((x) => x.year <= activePreset.to!);
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+        }
+
+        // Phase 2: Silent background remote search & merge
+        if (controller.signal.aborted) return;
+        setBackgroundRefreshing(true);
+        try {
+          const remoteRes = await api.searchCinema(
+            { ...baseSearchParams, source: 'remote' },
+            { signal: controller.signal },
+          );
+          if (controller.signal.aborted) return;
+          const remoteItems = filterSearchItemsByYear(remoteRes.items);
+          const localIds = new Set(localItems.map((x) => x.title_id));
+          const novel = remoteItems.filter((x) => !localIds.has(x.title_id));
+
+          if (localItems.length === 0 || window.scrollY < 160) {
+            const merged = [...localItems, ...novel];
+            setCatalogData({
+              profile_id: remoteRes.profile_id,
+              source: 'hybrid',
+              page: 1,
+              has_more: false,
+              total: merged.length,
+              items: merged,
+              available_years: Array.from(new Set(merged.map((x) => x.year))).sort((a, b) => b - a),
+              available_tags: [],
+              provider_statuses: remoteRes.provider_statuses,
+            });
+          } else if (novel.length > 0) {
+            setPendingRemoteItems(novel);
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+        } finally {
+          if (abortRef.current === controller) {
+            setBackgroundRefreshing(false);
           }
         }
-        setCatalogData({
-          profile_id: res.profile_id,
-          page: 1,
-          has_more: false,
-          total: filteredItems.length,
-          items: filteredItems,
-          available_years: Array.from(new Set(res.items.map((x) => x.year))).sort((a, b) => b - a),
-          available_tags: [],
-          provider_statuses: res.provider_statuses,
-        });
         return;
       }
 
@@ -436,22 +568,80 @@ export function CinemaView({
           setCatalogData(cat);
         }
       } else {
-        const cat = await api.getCinemaCatalog(
-          {
-            profile_id: profileId,
-            kind: section,
-            status: statusFilter || undefined,
-            year: yearFilter || undefined,
-            year_from: yearFilter ? undefined : activePreset.from,
-            year_to: yearFilter ? undefined : activePreset.to,
-            tag: tagFilter || undefined,
-            sort: sortOrder,
-            page: 1,
-            limit: 36,
-          },
-          { signal: controller.signal },
-        );
-        if (!controller.signal.aborted) setCatalogData(cat);
+        const baseCatalogParams = {
+          profile_id: profileId,
+          kind: section,
+          status: statusFilter || undefined,
+          year: yearFilter || undefined,
+          year_from: yearFilter ? undefined : activePreset.from,
+          year_to: yearFilter ? undefined : activePreset.to,
+          tag: tagFilter || undefined,
+          lang: langFilter || undefined,
+          playable_only: upcomingOnly ? false : playableOnly,
+          upcoming_only: upcomingOnly,
+          sort: sortOrder,
+          page: 1,
+          limit: 36,
+        };
+
+        // Phase 1: Instant local SQLite catalog paint (Stale-While-Revalidate)
+        let localCat: CinemaCatalogData | null = null;
+        try {
+          localCat = await api.getCinemaCatalog(
+            { ...baseCatalogParams, source: 'local' },
+            { signal: controller.signal },
+          );
+          if (controller.signal.aborted) return;
+          setCatalogData(localCat);
+          if (localCat.items.length > 0 && abortRef.current === controller) {
+            setLoading(false);
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+        }
+
+        // Phase 2: Silent background remote fetch without blocking or jumping scroll
+        if (controller.signal.aborted) return;
+        setBackgroundRefreshing(true);
+        try {
+          const remoteCat = await api.getCinemaCatalog(
+            { ...baseCatalogParams, source: 'remote' },
+            { signal: controller.signal },
+          );
+          if (controller.signal.aborted) return;
+          const prevItems = localCat?.items || [];
+          const seenIds = new Set(prevItems.map((x) => x.title_id));
+          const novel = remoteCat.items.filter((x) => !seenIds.has(x.title_id));
+
+          if (prevItems.length === 0) {
+            setCatalogData(remoteCat);
+          } else if (novel.length > 0) {
+            if (window.scrollY < 160) {
+              setCatalogData((prev) => {
+                if (!prev) return remoteCat;
+                const currSeen = new Set(prev.items.map((x) => x.title_id));
+                const fresh = novel.filter((x) => !currSeen.has(x.title_id));
+                return {
+                  ...prev,
+                  has_more: Boolean(prev.has_more || remoteCat.has_more),
+                  total: Math.max(prev.total, prev.items.length + fresh.length),
+                  available_years: Array.from(
+                    new Set([...(prev.available_years || []), ...(remoteCat.available_years || [])]),
+                  ).sort((a, b) => b - a),
+                  items: [...prev.items, ...fresh],
+                };
+              });
+            } else {
+              setPendingRemoteItems(novel);
+            }
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+        } finally {
+          if (abortRef.current === controller) {
+            setBackgroundRefreshing(false);
+          }
+        }
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -470,8 +660,12 @@ export function CinemaView({
     activePreset.from,
     activePreset.to,
     tagFilter,
+    langFilter,
+    playableOnly,
+    upcomingOnly,
     sortOrder,
     activeListTab,
+    filterSearchItemsByYear,
   ]);
 
   const handleLoadMore = useCallback(async () => {
@@ -488,7 +682,11 @@ export function CinemaView({
         year_from: yearFilter ? undefined : activePreset.from,
         year_to: yearFilter ? undefined : activePreset.to,
         tag: tagFilter || undefined,
+        lang: langFilter || undefined,
+        playable_only: upcomingOnly ? false : playableOnly,
+        upcoming_only: upcomingOnly,
         sort: sortOrder,
+        source: 'hybrid',
         page: nextPage,
         limit: 36,
       });
@@ -518,6 +716,9 @@ export function CinemaView({
     activePreset.from,
     activePreset.to,
     tagFilter,
+    langFilter,
+    playableOnly,
+    upcomingOnly,
     sortOrder,
   ]);
 
@@ -530,6 +731,55 @@ export function CinemaView({
       if (abortRef.current) abortRef.current.abort();
     };
   }, [loadData, isSearching, refreshToken]);
+
+  // Silent background availability probing for visible unknown cards
+  useEffect(() => {
+    if (!catalogData || catalogData.items.length === 0 || upcomingOnly) return;
+    const unknownIds = catalogData.items
+      .slice(0, 24)
+      .filter(
+        (it) =>
+          it.is_materialized !== false &&
+          (!it.playable_status || it.playable_status === 'unknown') &&
+          !probedIdsRef.current.has(it.title_id),
+      )
+      .map((it) => it.title_id);
+    if (unknownIds.length === 0) return;
+
+    unknownIds.forEach((id) => probedIdsRef.current.add(id));
+    let active = true;
+    const t = window.setTimeout(() => {
+      api
+        .probePlayableTitles(unknownIds)
+        .then((res) => {
+          if (!active || !res.statuses) return;
+          const statusEntries = Object.entries(res.statuses);
+          if (statusEntries.length === 0) return;
+          setCatalogData((prev) => {
+            if (!prev) return prev;
+            let changed = false;
+            const nextItems = prev.items
+              .map((it) => {
+                const st = res.statuses[it.title_id];
+                if (st && st !== it.playable_status) {
+                  changed = true;
+                  return { ...it, playable_status: st };
+                }
+                return it;
+              })
+              .filter((it) => !(playableOnly && it.playable_status === 'unavailable'));
+            return changed ? { ...prev, items: nextItems } : prev;
+          });
+        })
+        .catch(() => {
+          // non-blocking availability probe
+        });
+    }, 350);
+    return () => {
+      active = false;
+      window.clearTimeout(t);
+    };
+  }, [catalogData?.items, playableOnly, upcomingOnly]);
 
   const todayDow = useMemo(() => {
     const js = new Date().getDay();
@@ -976,6 +1226,19 @@ export function CinemaView({
                 </select>
 
                 <select
+                  aria-label="Фильтр по языку"
+                  value={langFilter}
+                  onChange={(e) => setLangFilter(e.target.value)}
+                  className="h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-slate-200"
+                >
+                  {LANGUAGE_FILTER_OPTIONS.map((opt) => (
+                    <option key={opt.value || 'all'} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
                   aria-label="Сортировка"
                   value={sortOrder}
                   onChange={(e) => setSortOrder(e.target.value as 'new' | 'popular' | 'rating')}
@@ -989,29 +1252,85 @@ export function CinemaView({
             )}
           </div>
 
-          {/* Quick Year Range Segmented Filter */}
+          {/* Quick Year Range + Playable / Upcoming Toggles */}
           {section !== 'LISTS' && (
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-              {YEAR_RANGE_PRESETS.map((preset) => {
-                const active = !yearFilter && yearRange === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => {
-                      setYearFilter('');
-                      setYearRange(preset.id);
-                    }}
-                    className={`h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap tabular-nums cursor-pointer transition-colors ${
-                      active
-                        ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
-                        : 'bg-[#181C23] border border-white/[0.06] text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                {YEAR_RANGE_PRESETS.map((preset) => {
+                  const active = !yearFilter && yearRange === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => {
+                        setYearFilter('');
+                        setYearRange(preset.id);
+                      }}
+                      className={`h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap tabular-nums cursor-pointer transition-colors ${
+                        active
+                          ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                          : 'bg-[#181C23] border border-white/[0.06] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUpcomingOnly(false);
+                    setPlayableOnly((v) => !v);
+                  }}
+                  className={`h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    playableOnly && !upcomingOnly
+                      ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-300'
+                      : 'bg-[#181C23] border border-white/[0.06] text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Только доступные к просмотру</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setUpcomingOnly((v) => !v)}
+                  className={`h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    upcomingOnly
+                      ? 'bg-amber-400/20 border border-amber-400/45 text-amber-200'
+                      : 'bg-[#181C23] border border-white/[0.06] text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Скоро выйдет</span>
+                </button>
+
+                {backgroundRefreshing && (
+                  <span className="text-[11px] text-slate-400 inline-flex items-center gap-1 pl-1 whitespace-nowrap">
+                    <RefreshCw className="w-3 h-3 animate-spin text-[#E8A838]" aria-hidden="true" />
+                    <span className="hidden sm:inline">Обновление...</span>
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Unobtrusive banner when silent remote refresh brings new cards while scrolled */}
+          {pendingRemoteItems.length > 0 && (
+            <div className="px-4 py-2.5 rounded-xl bg-[#181C23] border border-[#E8A838]/40 flex items-center justify-between gap-3 text-xs">
+              <span className="text-slate-200">
+                Появились новинки (+{pendingRemoteItems.length}) из внешних каталогов
+              </span>
+              <button
+                type="button"
+                onClick={applyPendingRemoteItems}
+                className="h-7 px-3 rounded-lg bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] font-semibold cursor-pointer whitespace-nowrap"
+              >
+                Показать
+              </button>
             </div>
           )}
 

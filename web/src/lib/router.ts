@@ -13,7 +13,7 @@ export type CinemaSection =
 
 export type YearRangePreset = 'all' | '2020_2026' | '2010_2019' | 'before_2010';
 export type CatalogSort = 'new' | 'popular' | 'rating';
-export type SettingsSection = 'devices' | 'profiles' | 'cache';
+export type SettingsSection = 'devices' | 'profiles' | 'content' | 'cache';
 
 export interface CatalogQueryState {
   tab: CinemaSection;
@@ -22,6 +22,9 @@ export interface CatalogQueryState {
   q: string;
   sort: CatalogSort;
   listStatus: Exclude<WebListStatus, 'NONE'>;
+  lang?: string;
+  playableOnly?: boolean;
+  upcomingOnly?: boolean;
 }
 
 export type AppRoute =
@@ -71,7 +74,7 @@ const VALID_LIST_TABS = new Set<Exclude<WebListStatus, 'NONE'>>([
 ]);
 
 const VALID_CURATOR_TABS = new Set<CuratorTab>(['remote', 'profile', 'tv', 'sources']);
-const VALID_SETTINGS_SECTIONS = new Set<SettingsSection>(['devices', 'profiles', 'cache']);
+const VALID_SETTINGS_SECTIONS = new Set<SettingsSection>(['devices', 'profiles', 'content', 'cache']);
 
 export function defaultCatalogQuery(): CatalogQueryState {
   return {
@@ -81,6 +84,9 @@ export function defaultCatalogQuery(): CatalogQueryState {
     q: '',
     sort: 'new',
     listStatus: 'WATCHING',
+    lang: '',
+    playableOnly: true,
+    upcomingOnly: false,
   };
 }
 
@@ -112,8 +118,13 @@ export function parseCatalogQuery(search: string): CatalogQueryState {
     : 'WATCHING';
 
   const q = sp.get('q') || '';
+  const lang = (sp.get('lang') || '').trim().toLowerCase();
+  const rawPlayable = sp.get('playable');
+  const playableOnly = rawPlayable === '0' || rawPlayable === 'false' ? false : true;
+  const rawUpcoming = sp.get('upcoming');
+  const upcomingOnly = rawUpcoming === '1' || rawUpcoming === 'true';
 
-  return { tab, yearRange, year, q, sort, listStatus };
+  return { tab, yearRange, year, q, sort, listStatus, lang, playableOnly, upcomingOnly };
 }
 
 export function buildCatalogUrl(state: Partial<CatalogQueryState>): string {
@@ -136,6 +147,15 @@ export function buildCatalogUrl(state: Partial<CatalogQueryState>): string {
   }
   if (merged.tab === 'LISTS' && merged.listStatus !== 'WATCHING') {
     sp.set('list', merged.listStatus.toLowerCase());
+  }
+  if (merged.lang && merged.lang.trim()) {
+    sp.set('lang', merged.lang.trim().toLowerCase());
+  }
+  if (merged.playableOnly === false) {
+    sp.set('playable', '0');
+  }
+  if (merged.upcomingOnly) {
+    sp.set('upcoming', '1');
   }
 
   const qs = sp.toString();

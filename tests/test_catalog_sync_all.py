@@ -27,6 +27,7 @@ def _make_cfg(tmp_path: Path, *, seed_demo: bool = False) -> Settings:
         live_search_timeout_sec=3.0,
         catalog_sync_batch_limit=25,
         shikimori_min_interval_sec=0.0,
+        harvester_enabled=False,
     )
 
 

@@ -26,6 +26,8 @@ export interface TitleCard {
   original_title?: string | null;
   romaji_title?: string | null;
   year: number;
+  release_date?: string | null;
+  original_language?: string | null;
   duration_minutes: number;
   seasons_count: number;
   country_label: string;
@@ -36,6 +38,8 @@ export interface TitleCard {
   air_day_of_week?: number | null;
   poster_url?: string | null;
   backdrop_url?: string | null;
+  playable_status?: 'unknown' | 'verified' | 'unavailable';
+  is_upcoming?: boolean;
   watch_state: string;
   web_list_status: WebListStatus;
   current_episode_id?: string | null;
@@ -181,6 +185,7 @@ export interface ProviderSearchStatus {
 
 export interface CinemaCatalogData {
   profile_id: string;
+  source?: 'hybrid' | 'local' | 'remote';
   page?: number;
   limit?: number;
   has_more?: boolean;
@@ -217,6 +222,8 @@ export interface ResolvedPlayback {
   selected_audio_type: 'DUB' | 'SUB' | 'ORIGINAL';
   available_audio: AudioTrack[];
   subtitles?: SubtitleTrack[];
+  prefer_anime_original_no_subs?: boolean;
+  disable_subtitles_default?: boolean;
   is_cached?: boolean;
   duration_sec: number;
   resume_position_sec: number;
@@ -294,6 +301,9 @@ export interface WebProfileInfo {
   display_name: string;
   ui_mode: string;
   allowed_kinds: string[];
+  preferred_languages?: string[];
+  require_ru_en_metadata?: boolean;
+  prefer_anime_original_no_subs?: boolean;
   onboarding_completed: boolean;
   profile_confidence: number;
   content_filters_summary: string;
@@ -306,6 +316,20 @@ export interface WebProfileInfo {
     title: string;
   } | null;
   updated_at: string;
+}
+
+export interface LanguageOption {
+  code: string;
+  label: string;
+}
+
+export interface ContentFilterSettings {
+  allowed_languages: string[];
+  excluded_languages: string[];
+  min_vote_count: number;
+  min_popularity: number;
+  require_ru_en_metadata: boolean;
+  available_languages?: LanguageOption[];
 }
 
 export interface ProfileHistoryData {

@@ -162,6 +162,13 @@ async def test_online_extractors_aniliberty_timings_direct_link_and_graceful_fal
                     {
                         "id": 9100,
                         "alias": "frieren-beyond-journeys-end",
+                        "name": {
+                            "main": "Провожающая в последний путь Фрирен",
+                            "english": "Frieren",
+                        },
+                        "year": 2023,
+                        "type": {"value": "TV"},
+                        "episodes_total": 1,
                         "episodes": [
                             {
                                 "ordinal": 1,

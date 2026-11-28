@@ -389,6 +389,9 @@ export function VideoPlayerModal({
         setPlayback(res);
         setSelectedStudio(res.selected_studio);
         setSelectedAudioType(res.selected_audio_type);
+        if (res.disable_subtitles_default && !localSubTrack) {
+          setSelectedSubId('off');
+        }
         setDuration(res.duration_sec || 0);
         setLoading(false);
       })
@@ -1495,7 +1498,7 @@ export function VideoPlayerModal({
                         className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/10 text-xs text-white"
                       >
                         <option value="off" className="bg-[#12161E]">
-                          Выключены
+                          Выкл (Без субтитров)
                         </option>
                         {subtitleTracks.map((st) => (
                           <option key={st.id} value={st.id} className="bg-[#12161E]">

@@ -336,9 +336,9 @@ export default function App() {
     <div className="min-h-screen bg-[#0F1115] text-[#F3F5F9] flex flex-col">
       {/* Compact Sticky Top Bar */}
       <header className="sticky top-0 z-30 h-[52px] bg-[#0F1115]/95 backdrop-blur-md border-b border-white/[0.08]">
-        <div className="max-w-7xl h-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-3">
+        <div className="max-w-7xl h-full mx-auto px-2.5 sm:px-6 flex items-center justify-between gap-1.5 sm:gap-3 overflow-x-clip">
           {/* Left: Brand + compact system metrics */}
-          <div className="flex items-center gap-4 min-w-0">
+          <div className="flex items-center gap-3 min-w-0 shrink">
             <a
               href="/"
               onClick={(e) => {
@@ -347,9 +347,10 @@ export default function App() {
                 savedCatalogScrollRef.current = 0;
                 pushRoute('/', { name: 'catalog', query: defaultCatalogQuery() });
               }}
-              className="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+              className="text-sm sm:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
             >
-              Beacon Media
+              <span className="sm:hidden">Beacon</span>
+              <span className="hidden sm:inline">Beacon Media</span>
             </a>
 
             {metrics && (
@@ -380,10 +381,10 @@ export default function App() {
             )}
           </div>
 
-          {/* Center: True URL-routed top navigation */}
+          {/* Center: True URL-routed top navigation (horizontally scrollable on ultra-narrow viewports) */}
           <nav
             aria-label="Основная навигация"
-            className="flex items-center gap-1 p-1 rounded-xl bg-[#181C23] border border-white/[0.06] shrink-0"
+            className="flex items-center gap-0.5 sm:gap-1 p-1 rounded-xl bg-[#181C23] border border-white/[0.06] min-w-0 overflow-x-auto no-scrollbar"
           >
             <a
               href="/"
@@ -391,14 +392,14 @@ export default function App() {
                 e.preventDefault();
                 navigateToCatalog();
               }}
-              className={`h-8 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+              className={`h-8 px-2 sm:px-3 rounded-lg text-xs font-medium flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                 route.name === 'catalog' || route.name === 'title'
                   ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
-              <Film className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Кинотеатр</span>
+              <Film className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Кино</span>
             </a>
 
             <a
@@ -407,13 +408,13 @@ export default function App() {
                 e.preventDefault();
                 openCurator('sources');
               }}
-              className={`h-8 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+              className={`h-8 px-2 sm:px-3 rounded-lg text-xs font-medium flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                 route.name === 'curator'
                   ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
-              <Server className="w-3.5 h-3.5" aria-hidden="true" />
+              <Server className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>Источники</span>
             </a>
 
@@ -423,31 +424,32 @@ export default function App() {
                 e.preventDefault();
                 openSettings('devices');
               }}
-              className={`h-8 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+              aria-label="Настройки"
+              className={`h-8 px-2 sm:px-3 rounded-lg text-xs font-medium flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                 route.name === 'settings'
                   ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
-              <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+              <Settings className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span className="hidden sm:inline">Настройки</span>
             </a>
           </nav>
 
           {/* Right: Compact Profile Switcher + Logout */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <div ref={profileMenuRef} className="relative">
               <button
                 type="button"
                 onClick={() => setProfileMenuOpen((o) => !o)}
                 aria-label="Переключить профиль"
-                className="h-9 px-2.5 sm:px-3 rounded-xl bg-[#181C23] hover:bg-white/[0.08] border border-white/[0.08] text-xs font-medium text-slate-100 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                className="h-9 px-2 sm:px-3 rounded-xl bg-[#181C23] hover:bg-white/[0.08] border border-white/[0.08] text-xs font-medium text-slate-100 inline-flex items-center gap-1 sm:gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
               >
                 <User className="w-3.5 h-3.5 text-[#E8A838] shrink-0" aria-hidden="true" />
-                <span className="max-w-[96px] sm:max-w-[130px] truncate">
+                <span className="max-w-[56px] sm:max-w-[130px] truncate">
                   {activeProfile?.display_name || 'Профиль'}
                 </span>
-                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0 hidden sm:block" aria-hidden="true" />
               </button>
 
               {profileMenuOpen && (
@@ -497,7 +499,7 @@ export default function App() {
                   setAuthenticated(false);
                 }}
                 aria-label="Выйти из режима куратора"
-                className="h-9 px-2.5 rounded-xl text-xs font-medium text-slate-300 hover:text-white hover:bg-white/[0.06] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                className="h-9 px-2 sm:px-2.5 rounded-xl text-xs font-medium text-slate-300 hover:text-white hover:bg-white/[0.06] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
                 <span className="hidden md:inline">Выйти</span>

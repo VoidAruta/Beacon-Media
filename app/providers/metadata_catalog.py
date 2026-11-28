@@ -12,6 +12,11 @@ from typing import Any, Literal
 import httpx
 
 from app.core.beacon_bridge import beacon_bridge
+from app.core.content_filter import (
+    infer_original_language,
+    is_title_unreleased,
+    should_ingest_title,
+)
 from app.core.time_utils import now_iso, parse_iso_utc
 from app.db.connection import Database
 from app.media.image_cache import ImageCacheService
@@ -364,6 +369,12 @@ async def upsert_catalog_titles(
                     )
 
         search_text = _build_search_text_local(t)
+        orig_lang = infer_original_language(
+            t.original_language,
+            content_kind=t.content_kind,
+            country_label=t.country_label,
+        )
+        p_stat = t.playable_status if t.playable_status in ("unknown", "verified", "unavailable") else "unknown"
         await db.execute(
             """
             INSERT INTO titles (
@@ -373,8 +384,9 @@ async def upsert_catalog_titles(
                 series_status, air_day_of_week, next_episode_at,
                 poster_url, backdrop_url, poster_source_url, backdrop_source_url,
                 is_calibration_blitz, blitz_short_line, source_id, external_id,
+                original_language, release_date, vote_count, popularity, playable_status,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(title_id) DO UPDATE SET
                 title = excluded.title,
                 original_title = COALESCE(excluded.original_title, titles.original_title),
@@ -391,6 +403,15 @@ async def upsert_catalog_titles(
                 backdrop_url = COALESCE(excluded.backdrop_url, titles.backdrop_url),
                 poster_source_url = COALESCE(excluded.poster_source_url, titles.poster_source_url),
                 backdrop_source_url = COALESCE(excluded.backdrop_source_url, titles.backdrop_source_url),
+                original_language = COALESCE(excluded.original_language, titles.original_language),
+                release_date = COALESCE(excluded.release_date, titles.release_date),
+                vote_count = MAX(titles.vote_count, excluded.vote_count),
+                popularity = MAX(titles.popularity, excluded.popularity),
+                playable_status = CASE
+                    WHEN titles.playable_status = 'verified' THEN 'verified'
+                    WHEN excluded.playable_status != 'unknown' THEN excluded.playable_status
+                    ELSE titles.playable_status
+                END,
                 updated_at = excluded.updated_at
             """,
             (
@@ -421,6 +442,11 @@ async def upsert_catalog_titles(
                 t.blitz_short_line,
                 source_id,
                 t.external_id,
+                orig_lang,
+                t.release_date,
+                int(t.vote_count or 0),
+                float(t.popularity or 0.0),
+                p_stat,
                 now_str,
                 now_str,
             ),
@@ -617,7 +643,12 @@ class TmdbCatalogProvider(BaseMediaProvider):
             or f"TMDB #{tmdb_id}"
         )
         orig_str = data.get("original_title") or data.get("original_name")
-        year = _parse_year(data.get("release_date") or data.get("first_air_date"), 2024)
+        release_date_raw = data.get("release_date") or data.get("first_air_date")
+        release_date_str = str(release_date_raw).strip() if release_date_raw else None
+        year = _parse_year(release_date_str, 2024)
+        orig_lang_raw = str(data.get("original_language") or "").strip().lower() or None
+        vote_count = int(data.get("vote_count") or 0)
+        popularity = float(data.get("popularity") or 0.0)
 
         runtime_raw = data.get("runtime")
         if not runtime_raw and data.get("episode_run_time"):
@@ -625,8 +656,10 @@ class TmdbCatalogProvider(BaseMediaProvider):
         duration_min = int(runtime_raw or (110 if media_type == "movie" else 45))
 
         status_raw = str(data.get("status") or "").lower()
-        if media_type == "movie":
-            series_status: Literal["RELEASED", "ONGOING", "COMPLETED", "ANNOUNCED"] = "RELEASED"
+        if is_title_unreleased(tmdb_status=status_raw, release_date=release_date_str, year=year):
+            series_status: Literal["RELEASED", "ONGOING", "COMPLETED", "ANNOUNCED"] = "ANNOUNCED"
+        elif media_type == "movie":
+            series_status = "RELEASED"
         elif "returning" in status_raw or "production" in status_raw:
             series_status = "ONGOING"
         elif "planned" in status_raw or "rumored" in status_raw:
@@ -664,6 +697,12 @@ class TmdbCatalogProvider(BaseMediaProvider):
         title_id = f"ttl_tmdb_{media_type}_{tmdb_id}"
         seasons_count = 0 if media_type == "movie" else int(data.get("number_of_seasons") or 1)
 
+        default_audio_tracks = [AudioTrackDTO("Дубляж", "Русский дубляж", "DUB", "ru")]
+        if kind == "ANIME":
+            default_audio_tracks.append(
+                AudioTrackDTO("Оригинал (Японский)", "Оригинал (Японский, без субтитров)", "ORIGINAL", "ja")
+            )
+
         episodes: list[EpisodeDTO] = []
         if media_type == "movie":
             episodes.append(
@@ -675,7 +714,7 @@ class TmdbCatalogProvider(BaseMediaProvider):
                     subtitle=None,
                     duration_sec=duration_min * 60,
                     external_episode_id=f"tmdb:{media_type}:{tmdb_id}:0:0",
-                    available_audio=[AudioTrackDTO("Дубляж", "Русский дубляж", "DUB", "ru")],
+                    available_audio=list(default_audio_tracks),
                 )
             )
         else:
@@ -692,7 +731,7 @@ class TmdbCatalogProvider(BaseMediaProvider):
                         subtitle=None,
                         duration_sec=duration_min * 60,
                         external_episode_id=f"tmdb:{media_type}:{tmdb_id}:{s_num}:{ep_n}",
-                        available_audio=[AudioTrackDTO("Дубляж", "Русский дубляж", "DUB", "ru")],
+                        available_audio=list(default_audio_tracks),
                     )
                 )
 
@@ -724,6 +763,10 @@ class TmdbCatalogProvider(BaseMediaProvider):
                 "tmdb_media_type": media_type,
                 "imdb_id": str(imdb_id) if imdb_id else None,
             },
+            original_language=orig_lang_raw,
+            release_date=release_date_str,
+            vote_count=vote_count,
+            popularity=popularity,
         )
 
     async def fetch_collections(self, limit: int = 12, *, page: int = 1) -> list[MediaTitleDTO]:
@@ -831,13 +874,49 @@ class TmdbCatalogProvider(BaseMediaProvider):
         else:
             return []
 
+        content_filter = cfg.get("content_filter") if isinstance(cfg.get("content_filter"), dict) else None
         results: list[MediaTitleDTO] = []
-        for entry in (listing.get("results") or [])[:capped]:
+        for entry in (listing.get("results") or []):
+            if len(results) >= capped:
+                break
             if not isinstance(entry, dict) or not entry.get("id"):
                 continue
+            if content_filter is not None:
+                e_lang = entry.get("original_language")
+                e_title = str(entry.get("title") or entry.get("name") or entry.get("original_title") or entry.get("original_name") or "")
+                e_orig = entry.get("original_title") or entry.get("original_name")
+                e_rel = entry.get("release_date") or entry.get("first_air_date")
+                if not should_ingest_title(
+                    original_language=str(e_lang) if e_lang else None,
+                    title=e_title,
+                    description=str(entry.get("overview") or ""),
+                    original_title=str(e_orig) if e_orig else None,
+                    vote_count=int(entry.get("vote_count") or 0) if entry.get("vote_count") is not None else None,
+                    popularity=float(entry.get("popularity") or 0.0) if entry.get("popularity") is not None else None,
+                    content_kind=kind_up if kind_up != "ALL" else None,
+                    release_date=str(e_rel) if e_rel else None,
+                    content_filter=content_filter,
+                ):
+                    continue
             detail = await self.get_title_details(f"{media_type}:{entry['id']}")
-            if detail is not None:
-                results.append(detail)
+            if detail is None:
+                continue
+            if content_filter is not None and not should_ingest_title(
+                original_language=detail.original_language,
+                title=detail.title,
+                description=detail.short_description,
+                original_title=detail.original_title,
+                vote_count=detail.vote_count,
+                popularity=detail.popularity,
+                content_kind=detail.content_kind,
+                country_label=detail.country_label,
+                series_status=detail.series_status,
+                release_date=detail.release_date,
+                year=detail.year,
+                content_filter=content_filter,
+            ):
+                continue
+            results.append(detail)
         return results
 
     async def search_catalog(
@@ -1023,11 +1102,13 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
         romaji = str(item.get("name") or "").strip()
         display_title = title_ru or romaji or f"Anime #{shiki_id}"
 
-        year = _parse_year(item.get("aired_on") or item.get("released_on"), 2024)
+        release_date_raw = item.get("aired_on") or item.get("released_on")
+        release_date_str = str(release_date_raw).strip() if release_date_raw else None
+        year = _parse_year(release_date_str, 2024)
         status_raw = str(item.get("status") or "released").lower()
         if status_raw == "ongoing":
             series_status: Literal["RELEASED", "ONGOING", "COMPLETED", "ANNOUNCED"] = "ONGOING"
-        elif status_raw == "anons":
+        elif status_raw == "anons" or is_title_unreleased(release_date=release_date_str, year=year):
             series_status = "ANNOUNCED"
         else:
             series_status = "RELEASED" if is_movie else "COMPLETED"
@@ -1059,6 +1140,7 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
         content_kind: Literal["MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"] = (
             "MOVIE" if is_movie else ("DONGHUA" if is_donghua else "ANIME")
         )
+        orig_lang = "zh" if is_donghua else "ja"
 
         img_obj = item.get("image") or {}
         poster_src = self._abs_image_url(img_obj.get("original") or img_obj.get("preview"))
@@ -1075,6 +1157,12 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
             total_eps = 12 if series_status != "ONGOING" else 1
         title_id = f"ttl_shiki_{shiki_id}"
 
+        anime_audio_tracks = [
+            AudioTrackDTO("AniLiberty", "AniLiberty (RUS)", "DUB", "ru"),
+            AudioTrackDTO("Субтитры", "Японский + субтитры", "SUB", "ja"),
+            AudioTrackDTO("Оригинал (Японский)", "Оригинал (Японский, без субтитров)", "ORIGINAL", "ja"),
+        ]
+
         episodes: list[EpisodeDTO] = []
         if is_movie:
             episodes.append(
@@ -1086,7 +1174,7 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
                     subtitle=None,
                     duration_sec=duration_min * 60,
                     external_episode_id=f"shiki:{shiki_id}:0:0",
-                    available_audio=[AudioTrackDTO("AniLiberty", "AniLiberty (RUS)", "DUB", "ru")],
+                    available_audio=list(anime_audio_tracks),
                 )
             )
         else:
@@ -1101,10 +1189,7 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
                         subtitle=None,
                         duration_sec=duration_min * 60,
                         external_episode_id=f"shiki:{shiki_id}:1:{ep_n}",
-                        available_audio=[
-                            AudioTrackDTO("AniLiberty", "AniLiberty (RUS)", "DUB", "ru"),
-                            AudioTrackDTO("Субтитры", "Японский + субтитры", "SUB", "ja"),
-                        ],
+                        available_audio=list(anime_audio_tracks),
                     )
                 )
 
@@ -1136,6 +1221,9 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
                 "shikimori_id": shiki_id,
                 "mal_id": int(shiki_id) if shiki_id.isdigit() else None,
             },
+            original_language=orig_lang,
+            release_date=release_date_str,
+            popularity=round(rating * 10.0, 1),
         )
 
     async def fetch_calendar(self, limit: int = 12) -> list[MediaTitleDTO]:
@@ -1218,8 +1306,27 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
             ]
         else:
             items = await self.fetch_collections(limit=capped, page=max(1, page))
+        content_filter = cfg.get("content_filter") if isinstance(cfg.get("content_filter"), dict) else None
         if kind_up != "ALL":
             items = [i for i in items if i.content_kind == kind_up]
+        if content_filter is not None:
+            items = [
+                i
+                for i in items
+                if should_ingest_title(
+                    original_language=i.original_language,
+                    title=i.title,
+                    description=i.short_description,
+                    original_title=i.original_title,
+                    content_kind=i.content_kind,
+                    country_label=i.country_label,
+                    series_status=i.series_status,
+                    release_date=i.release_date,
+                    year=i.year,
+                    content_filter=content_filter,
+                    enforce_thresholds=False,
+                )
+            ]
         return items[:capped]
 
     async def search_catalog(

@@ -36,6 +36,7 @@ def _make_cfg(tmp_path: Path, **overrides) -> Settings:
         shikimori_min_interval_sec=0.0,
         media_cache_dir=cache_dir,
         media_cache_min_free_bytes=100 * 1024 * 1024,
+        harvester_enabled=False,
     )
     kwargs.update(overrides)
     return Settings(**kwargs)

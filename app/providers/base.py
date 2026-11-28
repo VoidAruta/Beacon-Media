@@ -119,6 +119,27 @@ def has_russian_audio_marker(
     return bool(text and _RU_AUDIO_RE.search(text))
 
 
+def is_original_japanese_audio_label(text: str | None) -> bool:
+    """Detect Japanese / Original / RAW audio tracks (without forced dubbing)."""
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    markers = (
+        "оригинал",
+        "original",
+        "orig",
+        "японск",
+        "japanese",
+        "jpn",
+        "raw",
+        "(ja)",
+        "[ja]",
+    )
+    if any(m in low for m in markers):
+        return True
+    return low in ("ja", "jp", "jpn", "raw", "original", "orig")
+
+
 def detect_audio_metadata(
     text: str,
     *,
@@ -128,7 +149,9 @@ def detect_audio_metadata(
 ) -> tuple[str, str, Literal["DUB", "SUB", "ORIGINAL"]]:
     low = (text or "").lower()
     audio_type: Literal["DUB", "SUB", "ORIGINAL"] = "DUB"
-    if "sub" in low or "субтитр" in low:
+    if is_original_japanese_audio_label(text) and ("sub" not in low and "субтитр" not in low):
+        audio_type = "ORIGINAL"
+    elif "sub" in low or "субтитр" in low:
         audio_type = "SUB"
     elif "orig" in low or "оригинал" in low:
         audio_type = "ORIGINAL"
@@ -137,19 +160,34 @@ def detect_audio_metadata(
         for pref in preferred:
             pref_low = pref.casefold()
             for v in voices:
-                if pref_low in str(v).casefold():
-                    studio = str(v).strip()
-                    return studio, studio, audio_type
+                v_str = str(v).strip()
+                if pref_low in v_str.casefold():
+                    v_type = audio_type
+                    if is_original_japanese_audio_label(v_str) and "sub" not in v_str.lower() and "субтитр" not in v_str.lower():
+                        v_type = "ORIGINAL"
+                    elif "sub" in v_str.lower() or "субтитр" in v_str.lower():
+                        v_type = "SUB"
+                    return v_str, v_str, v_type
 
     if voices:
         studio = str(voices[0]).strip()
         if studio:
-            return studio, studio, audio_type
+            v_type = audio_type
+            if is_original_japanese_audio_label(studio) and "sub" not in studio.lower() and "субтитр" not in studio.lower():
+                v_type = "ORIGINAL"
+            elif "sub" in studio.lower() or "субтитр" in studio.lower():
+                v_type = "SUB"
+            return studio, studio, v_type
 
     if preferred:
         for pref in preferred:
             if pref.casefold() in (text or "").casefold():
                 return pref, pref, audio_type
+
+    if audio_type == "ORIGINAL" and default_studio == "Русская озвучка":
+        if any(k in low for k in ("япон", "japan", "jpn", "(ja)", "[ja]", "raw")) or low in ("ja", "jp", "jpn", "raw"):
+            return "Японский (Оригинал)", "Японский (Оригинал)", "ORIGINAL"
+        return "Оригинал", "Оригинал", "ORIGINAL"
 
     return default_studio, default_studio, audio_type
 
@@ -208,11 +246,16 @@ class MediaTitleDTO:
     tags: list[tuple[str, str]] = field(default_factory=list)
     episodes: list[EpisodeDTO] = field(default_factory=list)
     external_ids: dict[str, Any] = field(default_factory=dict)
+    original_language: str | None = None
+    release_date: str | None = None
+    vote_count: int = 0
+    popularity: float = 0.0
+    playable_status: Literal["unknown", "verified", "unavailable"] = "unknown"
 
 
 @dataclass
 class TitleExternalIdsDTO:
-    title_id: str
+    title_id: str = ""
     tmdb_id: int | None = None
     tmdb_media_type: str | None = None
     imdb_id: str | None = None

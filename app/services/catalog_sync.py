@@ -12,6 +12,13 @@ from typing import Any
 
 from fastapi import FastAPI
 
+from app.core.content_filter import (
+    get_harvester_content_filter,
+    infer_original_language,
+    is_title_unreleased,
+    matches_display_filters,
+    should_ingest_title,
+)
 from app.core.errors import ApiError
 from app.core.time_utils import now_iso
 from app.db.connection import Database
@@ -211,6 +218,11 @@ def _row_to_dto_summary(row: dict[str, Any], ext_row: dict[str, Any] | None) -> 
         poster_source_url=row.get("poster_url"),
         backdrop_source_url=row.get("backdrop_url"),
         external_ids=ext,
+        original_language=row.get("original_language"),
+        release_date=row.get("release_date"),
+        vote_count=int(row.get("vote_count") or 0),
+        popularity=float(row.get("popularity") or 0.0),
+        playable_status=str(row.get("playable_status") or "unknown"),  # type: ignore[arg-type]
     )
 
 
@@ -285,6 +297,20 @@ def serialize_federated_card(
     ep_count = int(s.get("episodes_count") or len(dto.episodes) or (1 if dto.type == "MOVIE" else 0))
     primary_source_id = str(s.get("source_id") or (sources[0]["source_id"] if sources else ""))
     primary_provider_key = str(s.get("provider_key") or (sources[0]["provider_key"] if sources else ""))
+    orig_lang = infer_original_language(
+        s.get("original_language") or dto.original_language,
+        content_kind=dto.content_kind,
+        country_label=dto.country_label,
+    )
+    rel_date = s.get("release_date") or dto.release_date
+    p_status = str(s.get("playable_status") or dto.playable_status or "unknown")
+    if p_status == "unknown" and cached_count > 0:
+        p_status = "verified"
+    is_upcoming = is_title_unreleased(
+        series_status=dto.series_status,
+        release_date=str(rel_date) if rel_date else None,
+        year=int(dto.year or 0),
+    )
     return {
         "title_id": dto.title_id,
         "source_id": primary_source_id,
@@ -317,6 +343,10 @@ def serialize_federated_card(
         "is_materialized": is_materialized,
         "is_cached": cached_count > 0,
         "cached_episodes_count": cached_count,
+        "original_language": orig_lang,
+        "release_date": rel_date,
+        "playable_status": p_status,
+        "is_upcoming": is_upcoming,
     }
 
 
@@ -571,6 +601,7 @@ def _merge_provider_batches(
             if rec["sqlite_row"]
             else {code for tt, code in dto.tags if tt == "STOP_FLAG"}
         )
+        card["_short_description"] = dto.short_description
         serialized.append(card)
     return serialized
 
@@ -672,11 +703,21 @@ async def federated_search_titles(
     persist_to_db: bool = True,
     db_path: Path | None = None,
     max_db_size_mb: int = 5120,
+    source_mode: str = "hybrid",
+    selected_lang: str | None = None,
+    allowed_languages: list[str] | None = None,
+    excluded_languages: list[str] | None = None,
+    require_ru_en_meta: bool = False,
+    playable_only: bool = False,
+    upcoming_only: bool = False,
 ) -> dict[str, Any]:
     """Hybrid 3-tier search: instant SQLite FTS5 local results + parallel live fallback with write-through."""
     cleaned = query.strip()
+    mode = (source_mode or "hybrid").strip().lower()
+    if mode not in ("hybrid", "local", "remote"):
+        mode = "hybrid"
     if len(cleaned) < 2:
-        return {"items": [], "providers_queried": 0, "provider_statuses": [], "total": 0}
+        return {"items": [], "providers_queried": 0, "provider_statuses": [], "total": 0, "source_mode": mode}
 
     wanted_set = {k.upper() for k in content_kinds} if content_kinds else None
     sqlite_by_tid, key_to_tid, cached_by_title, hidden_ids, profile_stops = (
@@ -715,77 +756,80 @@ async def federated_search_titles(
             seen_local.add(tid)
             sqlite_matches.append(sr)
 
-    src_rows = await db.fetchall(
-        """
-        SELECT * FROM sources
-        WHERE enabled = 1 AND provider_key != 'seed_demo'
-        ORDER BY COALESCE(catalog_priority, priority) ASC, priority ASC, source_id ASC
-        """
-    )
-    active = _select_active_sources(
-        src_rows,
-        registry,
-        content_kinds=wanted_set,
-        allow_network_providers=allow_network_providers,
-    )
-    cap = clamp_catalog_limit(per_provider_limit)
-    search_kind = next(iter(wanted_set)) if (wanted_set is not None and len(wanted_set) == 1) else None
-
-    tasks = []
-    for src, provider, cfg, _src_kinds in active:
-        base_url = str(src["base_url"]) if src["base_url"] else None
-        tasks.append(
-            asyncio.wait_for(
-                provider.search_catalog(
-                    cleaned,
-                    search_kind,
-                    limit=cap,
-                    base_url=base_url,
-                    config=cfg,
-                ),
-                timeout=timeout_sec,
-            )
-        )
-
+    active: list[tuple[dict[str, Any], Any, dict[str, Any], list[str]]] = []
     provider_batches: list[tuple[dict[str, Any], list[MediaTitleDTO]]] = []
     provider_statuses: list[dict[str, Any]] = []
 
-    if tasks:
-        raw_results = await asyncio.gather(*tasks, return_exceptions=True)
-        for (src, _prov, _cfg, _sk), res in zip(active, raw_results):
-            sid = str(src["source_id"])
-            pkey = str(src["provider_key"])
-            sname = str(src["name"])
-            if isinstance(res, asyncio.TimeoutError):
-                provider_statuses.append(
-                    {"source_id": sid, "provider_key": pkey, "name": sname, "status": "timeout", "count": 0}
+    if mode != "local":
+        src_rows = await db.fetchall(
+            """
+            SELECT * FROM sources
+            WHERE enabled = 1 AND provider_key != 'seed_demo'
+            ORDER BY COALESCE(catalog_priority, priority) ASC, priority ASC, source_id ASC
+            """
+        )
+        active = _select_active_sources(
+            src_rows,
+            registry,
+            content_kinds=wanted_set,
+            allow_network_providers=allow_network_providers,
+        )
+        cap = clamp_catalog_limit(per_provider_limit)
+        search_kind = next(iter(wanted_set)) if (wanted_set is not None and len(wanted_set) == 1) else None
+        content_filter = await get_harvester_content_filter(db)
+
+        tasks = []
+        for src, provider, cfg, _src_kinds in active:
+            base_url = str(src["base_url"]) if src["base_url"] else None
+            tasks.append(
+                asyncio.wait_for(
+                    provider.search_catalog(
+                        cleaned,
+                        search_kind,
+                        limit=cap,
+                        base_url=base_url,
+                        config={**cfg, "content_filter": content_filter},
+                    ),
+                    timeout=timeout_sec,
                 )
-                continue
-            if isinstance(res, Exception) or not isinstance(res, list):
-                provider_statuses.append(
-                    {"source_id": sid, "provider_key": pkey, "name": sname, "status": "error", "count": 0}
-                )
-                continue
-            filtered = [
-                item
-                for item in res
-                if (wanted_set is None or item.content_kind in wanted_set)
-            ]
-            provider_batches.append((src, filtered))
-            provider_statuses.append(
-                {
-                    "source_id": sid,
-                    "provider_key": pkey,
-                    "name": sname,
-                    "status": "ok",
-                    "count": len(filtered),
-                }
             )
 
-    if persist_to_db and provider_batches:
-        await _persist_live_batches_to_sqlite(
-            db, provider_batches, db_path=db_path, max_db_size_mb=max_db_size_mb
-        )
+        if tasks:
+            raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+            for (src, _prov, _cfg, _sk), res in zip(active, raw_results):
+                sid = str(src["source_id"])
+                pkey = str(src["provider_key"])
+                sname = str(src["name"])
+                if isinstance(res, asyncio.TimeoutError):
+                    provider_statuses.append(
+                        {"source_id": sid, "provider_key": pkey, "name": sname, "status": "timeout", "count": 0}
+                    )
+                    continue
+                if isinstance(res, Exception) or not isinstance(res, list):
+                    provider_statuses.append(
+                        {"source_id": sid, "provider_key": pkey, "name": sname, "status": "error", "count": 0}
+                    )
+                    continue
+                filtered = [
+                    item
+                    for item in res
+                    if (wanted_set is None or item.content_kind in wanted_set)
+                ]
+                provider_batches.append((src, filtered))
+                provider_statuses.append(
+                    {
+                        "source_id": sid,
+                        "provider_key": pkey,
+                        "name": sname,
+                        "status": "ok",
+                        "count": len(filtered),
+                    }
+                )
+
+        if persist_to_db and provider_batches:
+            await _persist_live_batches_to_sqlite(
+                db, provider_batches, db_path=db_path, max_db_size_mb=max_db_size_mb
+            )
 
     merged = _merge_provider_batches(
         provider_batches,
@@ -796,6 +840,15 @@ async def federated_search_titles(
         include_sqlite_seed=sqlite_matches,
     )
 
+    apply_display_filter = bool(
+        (selected_lang and selected_lang.strip().lower() not in ("", "all"))
+        or allowed_languages
+        or excluded_languages
+        or require_ru_en_meta
+        or playable_only
+        or upcoming_only
+    )
+
     visible: list[dict[str, Any]] = []
     for card in merged:
         if card["title_id"] in hidden_ids:
@@ -803,6 +856,25 @@ async def federated_search_titles(
         if profile_stops and (card["_stop_flags"] & profile_stops):
             continue
         if wanted_set is not None and card["content_kind"] not in wanted_set:
+            continue
+        if apply_display_filter and not matches_display_filters(
+            original_language=card.get("original_language"),
+            title=str(card.get("title") or ""),
+            description=str(card.get("_short_description") or card.get("short_tagline") or ""),
+            original_title=card.get("original_title"),
+            content_kind=card.get("content_kind"),
+            country_label=card.get("country_label"),
+            series_status=card.get("series_status"),
+            release_date=card.get("release_date"),
+            year=int(card.get("year") or 0),
+            playable_status=card.get("playable_status"),
+            allowed_languages=allowed_languages,
+            excluded_languages=excluded_languages,
+            selected_lang=selected_lang,
+            require_ru_en_meta=require_ru_en_meta,
+            playable_only=playable_only,
+            upcoming_only=upcoming_only,
+        ):
             continue
         title_cf = str(card["title"]).casefold()
         orig_cf = str(card.get("original_title") or "").casefold()
@@ -818,6 +890,7 @@ async def federated_search_titles(
     visible.sort(
         key=lambda c: (
             int(c["_rel"]),
+            0 if c.get("playable_status") == "verified" else 1,
             0 if c.get("_is_playable") else 1,
             0 if c.get("is_materialized") else 1,
             -float(c["rating"]),
@@ -829,6 +902,7 @@ async def federated_search_titles(
         c.pop("_rel", None)
         c.pop("_is_playable", None)
         c.pop("_stop_flags", None)
+        c.pop("_short_description", None)
 
     sliced = visible[:limit]
     return {
@@ -837,6 +911,7 @@ async def federated_search_titles(
         "local_count": len(sqlite_matches),
         "providers_queried": len(active),
         "provider_statuses": provider_statuses,
+        "source_mode": mode,
     }
 
 
@@ -859,71 +934,99 @@ async def federated_fetch_catalog_page(
     persist_to_db: bool = True,
     db_path: Path | None = None,
     max_db_size_mb: int = 5120,
+    source_mode: str = "hybrid",
+    selected_lang: str | None = None,
+    allowed_languages: list[str] | None = None,
+    excluded_languages: list[str] | None = None,
+    require_ru_en_meta: bool = False,
+    playable_only: bool = False,
+    upcoming_only: bool = False,
 ) -> dict[str, Any]:
     """Fetch one page across Tier-2 SQLite + live sources ordered by catalog_priority with fresh-year priority."""
     req_page = max(1, page)
     kind_up = kind.strip().upper()
     wanted_set = None if kind_up == "ALL" else {kind_up}
+    mode = (source_mode or "hybrid").strip().lower()
+    if mode not in ("hybrid", "local", "remote"):
+        mode = "hybrid"
 
     sqlite_by_tid, key_to_tid, cached_by_title, hidden_ids, profile_stops = (
         await _load_sqlite_overlays(db, profile_id)
     )
 
-    src_rows = await db.fetchall(
-        """
-        SELECT * FROM sources
-        WHERE enabled = 1 AND provider_key != 'seed_demo'
-        ORDER BY COALESCE(catalog_priority, priority) ASC, priority ASC, source_id ASC
-        """
-    )
-    active = _select_active_sources(
-        src_rows,
-        registry,
-        content_kinds=wanted_set,
-        allow_network_providers=allow_network_providers,
-    )
-
-    per_provider_cap = clamp_catalog_limit(min(25, max(12, limit)))
-    tasks = []
-    for src, provider, cfg, _sk in active:
-        base_url = str(src["base_url"]) if src["base_url"] else None
-        tasks.append(
-            asyncio.wait_for(
-                provider.fetch_catalog(
-                    None if kind_up == "ALL" else kind_up,
-                    per_provider_cap,
-                    page=req_page,
-                    base_url=base_url,
-                    config=cfg,
-                ),
-                timeout=timeout_sec,
-            )
-        )
-
+    active: list[tuple[dict[str, Any], Any, dict[str, Any], list[str]]] = []
     provider_batches: list[tuple[dict[str, Any], list[MediaTitleDTO]]] = []
     raw_batch_counts: list[int] = []
-    if tasks:
-        raw_results = await asyncio.gather(*tasks, return_exceptions=True)
-        for (src, _prov, _cfg, _sk), res in zip(active, raw_results):
-            if isinstance(res, Exception) or not isinstance(res, list):
-                continue
-            filtered = [
-                item
-                for item in res
-                if (wanted_set is None or item.content_kind in wanted_set)
-            ]
-            raw_batch_counts.append(len(filtered))
-            if filtered:
-                provider_batches.append((src, filtered))
+    per_provider_cap = clamp_catalog_limit(min(25, max(12, limit)))
 
-    if persist_to_db and provider_batches:
-        await _persist_live_batches_to_sqlite(
-            db, provider_batches, db_path=db_path, max_db_size_mb=max_db_size_mb
+    if mode != "local":
+        src_rows = await db.fetchall(
+            """
+            SELECT * FROM sources
+            WHERE enabled = 1 AND provider_key != 'seed_demo'
+            ORDER BY COALESCE(catalog_priority, priority) ASC, priority ASC, source_id ASC
+            """
         )
+        active = _select_active_sources(
+            src_rows,
+            registry,
+            content_kinds=wanted_set,
+            allow_network_providers=allow_network_providers,
+        )
+        content_filter = await get_harvester_content_filter(db)
+        tasks = []
+        for src, provider, cfg, _sk in active:
+            base_url = str(src["base_url"]) if src["base_url"] else None
+            tasks.append(
+                asyncio.wait_for(
+                    provider.fetch_catalog(
+                        None if kind_up == "ALL" else kind_up,
+                        per_provider_cap,
+                        page=req_page,
+                        base_url=base_url,
+                        config={**cfg, "content_filter": content_filter},
+                    ),
+                    timeout=timeout_sec,
+                )
+            )
 
-    # Always include Tier-2 SQLite cards matching filters on page 1 or when local library is populated
+        if tasks:
+            raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+            for (src, _prov, _cfg, _sk), res in zip(active, raw_results):
+                if isinstance(res, Exception) or not isinstance(res, list):
+                    continue
+                filtered = [
+                    item
+                    for item in res
+                    if (wanted_set is None or item.content_kind in wanted_set)
+                    and should_ingest_title(
+                        original_language=item.original_language,
+                        title=item.title,
+                        description=item.short_description,
+                        original_title=item.original_title,
+                        vote_count=item.vote_count,
+                        popularity=item.popularity,
+                        content_kind=item.content_kind,
+                        country_label=item.country_label,
+                        series_status=item.series_status,
+                        release_date=item.release_date,
+                        year=item.year,
+                        content_filter=content_filter,
+                        enforce_thresholds=False,
+                    )
+                ]
+                raw_batch_counts.append(len(filtered))
+                if filtered:
+                    provider_batches.append((src, filtered))
+
+        if persist_to_db and provider_batches:
+            await _persist_live_batches_to_sqlite(
+                db, provider_batches, db_path=db_path, max_db_size_mb=max_db_size_mb
+            )
+
+    # Always include Tier-2 SQLite cards in local mode, on page 1, or when local library is populated
     sqlite_seed: list[dict[str, Any]] | None = None
-    if req_page == 1 or not active or len(sqlite_by_tid) >= limit:
+    if mode == "local" or req_page == 1 or not active or len(sqlite_by_tid) >= limit:
         sqlite_seed = [
             sr
             for sr in sqlite_by_tid.values()
@@ -937,6 +1040,15 @@ async def federated_fetch_catalog_page(
         cached_by_title,
         transient_store=transient_store,
         include_sqlite_seed=sqlite_seed,
+    )
+
+    apply_display_filter = bool(
+        (selected_lang and selected_lang.strip().lower() not in ("", "all"))
+        or allowed_languages
+        or excluded_languages
+        or require_ru_en_meta
+        or playable_only
+        or upcoming_only
     )
 
     visible: list[dict[str, Any]] = []
@@ -956,6 +1068,25 @@ async def federated_fetch_catalog_page(
             continue
         if year_to is not None and card_year > year_to:
             continue
+        if apply_display_filter and not matches_display_filters(
+            original_language=card.get("original_language"),
+            title=str(card.get("title") or ""),
+            description=str(card.get("_short_description") or card.get("short_tagline") or ""),
+            original_title=card.get("original_title"),
+            content_kind=card.get("content_kind"),
+            country_label=card.get("country_label"),
+            series_status=card.get("series_status"),
+            release_date=card.get("release_date"),
+            year=card_year,
+            playable_status=card.get("playable_status"),
+            allowed_languages=allowed_languages,
+            excluded_languages=excluded_languages,
+            selected_lang=selected_lang,
+            require_ru_en_meta=require_ru_en_meta,
+            playable_only=playable_only,
+            upcoming_only=upcoming_only,
+        ):
+            continue
         visible.append(card)
 
     if sort == "new":
@@ -974,6 +1105,7 @@ async def federated_fetch_catalog_page(
         visible.sort(
             key=lambda x: (
                 0 if int(x["year"] or 0) >= 2010 else 1,
+                0 if x.get("playable_status") == "verified" else 1,
                 0 if x.get("_is_playable") else 1,
                 -float(x["rating"]),
                 -int(x["year"]),
@@ -984,6 +1116,7 @@ async def federated_fetch_catalog_page(
     for c in visible:
         c.pop("_is_playable", None)
         c.pop("_stop_flags", None)
+        c.pop("_short_description", None)
 
     has_remote_more = any(cnt >= min(per_provider_cap, 8) for cnt in raw_batch_counts)
     offset = (req_page - 1) * limit
@@ -1007,7 +1140,196 @@ async def federated_fetch_catalog_page(
         "has_more": has_more,
         "items": page_items,
         "providers_queried": len(active),
+        "source_mode": mode,
     }
+
+
+async def hydrate_title_by_ref(
+    db: Database,
+    registry: ProviderRegistry,
+    image_cache: ImageCacheService | None,
+    transient_store: TransientCatalogStore | None,
+    *,
+    source: str,
+    external_id: str,
+) -> str | None:
+    """Resolve /title/:source/:externalId locally (titles / title_external_ids / transient),
+    and if still missing from SQLite, hydrate it automatically from TMDB / Shikimori / AniLiberty."""
+    src_raw = (source or "").strip()
+    ext_raw = (external_id or "").strip()
+    if not ext_raw:
+        return None
+    src_low = src_raw.lower()
+
+    # 1. Exact match in titles table by source_id or provider_key + external_id
+    row = await db.fetchone(
+        """
+        SELECT t.title_id
+        FROM titles t
+        JOIN sources s ON s.source_id = t.source_id
+        WHERE t.external_id = ?
+          AND (t.source_id = ? OR s.provider_key = ?)
+        LIMIT 1
+        """,
+        (ext_raw, src_raw, src_raw),
+    )
+    if row is not None:
+        return str(row["title_id"])
+
+    # 2. Match via title_external_ids (e.g. /title/tmdb/998877, /title/shikimori/52991, /title/imdb/tt1234567)
+    ext_num: int | None = None
+    m_num = re.search(r"(\d+)$", ext_raw)
+    if m_num:
+        ext_num = int(m_num.group(1))
+
+    if src_low in ("tmdb", "tmdb_catalog", "src_tmdb_catalog") and ext_num is not None:
+        r2 = await db.fetchone(
+            "SELECT title_id FROM title_external_ids WHERE tmdb_id = ? LIMIT 1",
+            (ext_num,),
+        )
+        if r2 is not None:
+            return str(r2["title_id"])
+    elif src_low in ("shikimori", "shiki", "shikimori_catalog", "src_shikimori_catalog"):
+        shiki_key = str(ext_num) if ext_num is not None else ext_raw
+        r2 = await db.fetchone(
+            "SELECT title_id FROM title_external_ids WHERE shikimori_id = ? LIMIT 1",
+            (shiki_key,),
+        )
+        if r2 is not None:
+            return str(r2["title_id"])
+    elif src_low in ("aniliberty", "online_extractors", "src_online_extractors"):
+        alias = ext_raw[3:] if ext_raw.startswith("al:") else ext_raw
+        r2 = await db.fetchone(
+            "SELECT title_id FROM title_external_ids WHERE aniliberty_alias = ? LIMIT 1",
+            (alias,),
+        )
+        if r2 is not None:
+            return str(r2["title_id"])
+    elif src_low == "imdb" or ext_raw.lower().startswith("tt"):
+        r2 = await db.fetchone(
+            "SELECT title_id FROM title_external_ids WHERE lower(imdb_id) = lower(?) LIMIT 1",
+            (ext_raw,),
+        )
+        if r2 is not None:
+            return str(r2["title_id"])
+
+    # 3. Direct title_id match or fallback external_id match in titles
+    if src_low == "local":
+        r3 = await db.fetchone("SELECT title_id FROM titles WHERE title_id = ?", (ext_raw,))
+        if r3 is not None:
+            return str(r3["title_id"])
+
+    r_any = await db.fetchone(
+        "SELECT title_id FROM titles WHERE external_id = ? OR title_id = ? LIMIT 1",
+        (ext_raw, ext_raw),
+    )
+    if r_any is not None:
+        return str(r_any["title_id"])
+
+    # 4. Check transient in-memory catalog store (e.g. from live search)
+    if transient_store is not None:
+        for entry in list(transient_store._items.values()):
+            if entry.dto.external_id == ext_raw and (
+                entry.primary_source_id == src_raw
+                or entry.primary_provider_key == src_raw
+                or src_low in entry.primary_provider_key.lower()
+                or src_low == "local"
+            ):
+                mat = await materialize_title_if_needed(
+                    db, registry, image_cache, transient_store, entry.title_id
+                )
+                if mat:
+                    return mat
+
+    # 5. Hydrate directly from external provider (TMDB / Shikimori / AniLiberty) and persist to SQLite
+    target_provider_key: str | None = None
+    default_source_id: str | None = None
+    default_source_name: str = src_raw
+    default_kinds: list[str] = ["MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"]
+    lookup_keys: list[str] = []
+
+    if src_low in ("tmdb", "tmdb_catalog", "src_tmdb_catalog"):
+        target_provider_key = "tmdb_catalog"
+        default_source_id = "src_tmdb_catalog"
+        default_source_name = "TMDB Catalog (Meta)"
+        if ":" in ext_raw:
+            lookup_keys = [ext_raw]
+        elif "/" in ext_raw:
+            parts = ext_raw.split("/", 1)
+            lookup_keys = [f"{parts[0]}:{parts[1]}"]
+        elif ext_num is not None:
+            lookup_keys = [f"movie:{ext_num}", f"tv:{ext_num}"]
+    elif src_low in ("shikimori", "shiki", "shikimori_catalog", "src_shikimori_catalog"):
+        target_provider_key = "shikimori_catalog"
+        default_source_id = "src_shikimori_catalog"
+        default_source_name = "Shikimori Catalog (Anime)"
+        default_kinds = ["ANIME", "DONGHUA", "MOVIE"]
+        lookup_keys = [str(ext_num) if ext_num is not None else ext_raw]
+    elif src_low in ("aniliberty", "online_extractors", "src_online_extractors"):
+        target_provider_key = "online_extractors"
+        default_source_id = "src_online_extractors"
+        default_source_name = "Online Extractors (AniLiberty / HDRezka)"
+        default_kinds = ["ANIME", "MOVIE", "SERIES", "DORAMA"]
+        lookup_keys = [ext_raw if ext_raw.startswith("al:") else f"al:{ext_raw}"]
+
+    if not target_provider_key or not lookup_keys:
+        return None
+
+    provider = registry.get(target_provider_key)
+    if provider is None:
+        return None
+
+    hydrated_dto: MediaTitleDTO | None = None
+    for lk in lookup_keys:
+        try:
+            hydrated_dto = await asyncio.wait_for(
+                provider.get_title_details(lk),
+                timeout=6.0,
+            )
+            if hydrated_dto is not None:
+                break
+        except Exception as exc:
+            logger.debug("External hydration failed for %s/%s: %s", target_provider_key, lk, exc)
+
+    if hydrated_dto is None:
+        return None
+
+    # Ensure source row exists before inserting title (FK safety)
+    src_row = await db.fetchone(
+        "SELECT source_id FROM sources WHERE provider_key = ? ORDER BY enabled DESC, priority ASC LIMIT 1",
+        (target_provider_key,),
+    )
+    if src_row is not None:
+        target_source_id = str(src_row["source_id"])
+    else:
+        target_source_id = default_source_id or f"src_{target_provider_key}"
+        now_str = now_iso()
+        await db.execute(
+            """
+            INSERT OR IGNORE INTO sources (
+                source_id, name, provider_key, base_url, content_kinds_json,
+                enabled, priority, sync_interval_min, config_json, cookies_status,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, NULL, ?, 1, 950, 720, '{}', 'OK', ?, ?)
+            """,
+            (target_source_id, default_source_name, target_provider_key, json.dumps(default_kinds), now_str, now_str),
+        )
+
+    await upsert_catalog_titles(
+        db,
+        image_cache,
+        [hydrated_dto],
+        source_id=target_source_id,
+        cache_images=False,
+    )
+    saved = await db.fetchone("SELECT title_id FROM titles WHERE title_id = ?", (hydrated_dto.title_id,))
+    if saved is not None:
+        return str(saved["title_id"])
+    fallback = await db.fetchone(
+        "SELECT title_id FROM titles WHERE source_id = ? AND external_id = ? LIMIT 1",
+        (target_source_id, hydrated_dto.external_id),
+    )
+    return str(fallback["title_id"]) if fallback is not None else None
 
 
 async def materialize_title_if_needed(

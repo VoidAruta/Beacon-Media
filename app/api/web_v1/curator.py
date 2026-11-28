@@ -15,6 +15,14 @@ from pydantic import BaseModel, Field
 
 from app.api.web_v1.auth import require_web_auth
 from app.core.config import default_remote_config
+from app.core.content_filter import (
+    AVAILABLE_LANGUAGE_OPTIONS,
+    DEFAULT_ALLOWED_LANGUAGES,
+    ext_to_dict,
+    get_harvester_content_filter,
+    normalize_lang_codes,
+    save_harvester_content_filter,
+)
 from app.core.errors import ApiError
 from app.core.security import get_recent_auth_failures
 from app.core.time_utils import now_iso, utc_now
@@ -173,6 +181,17 @@ class ProfilePatchRequest(BaseModel):
     ui_mode: Literal["senior_tv", "web_full"] | None = None
     allowed_kinds: list[str] | None = None
     content_filters_summary: str | None = Field(default=None, max_length=200)
+    preferred_languages: list[str] | None = None
+    require_ru_en_metadata: bool | None = None
+    prefer_anime_original_no_subs: bool | None = None
+
+
+class ContentFilterSettingsRequest(BaseModel):
+    allowed_languages: list[str] = Field(default_factory=lambda: list(DEFAULT_ALLOWED_LANGUAGES))
+    excluded_languages: list[str] = Field(default_factory=list)
+    min_vote_count: int = Field(default=20, ge=0, le=50000)
+    min_popularity: float = Field(default=5.0, ge=0.0, le=10000.0)
+    require_ru_en_metadata: bool = True
 
 
 class TitlePrefPutRequest(BaseModel):
@@ -766,14 +785,24 @@ async def device_sync_now(
 # ---------------------------------------------------------------------------
 
 
+def _parse_profile_languages(row: Any) -> list[str]:
+    keys = row.keys()
+    if "preferred_languages_json" in keys and row["preferred_languages_json"]:
+        try:
+            parsed = json.loads(str(row["preferred_languages_json"]))
+            if isinstance(parsed, list) and parsed:
+                return normalize_lang_codes(parsed)
+        except Exception:
+            pass
+    return list(DEFAULT_ALLOWED_LANGUAGES)
+
+
 @router.get("/profiles")
 async def list_web_profiles(request: Request) -> dict[str, Any]:
     db = request.app.state.db
     rows = await db.fetchall(
         """
-        SELECT profile_id, display_name, ui_mode, allowed_kinds_json,
-               onboarding_completed, profile_confidence, content_filters_summary,
-               home_version, catalog_version, tv_version, updated_at
+        SELECT *
         FROM profiles
         ORDER BY CASE WHEN ui_mode = 'senior_tv' THEN 0 ELSE 1 END, display_name
         """
@@ -781,6 +810,7 @@ async def list_web_profiles(request: Request) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     for r in rows:
         pid = str(r["profile_id"])
+        keys = r.keys()
         pin = await db.fetchone(
             """
             SELECT p.pin_id, p.title_id, p.badge_text, p.expires_at, t.title
@@ -798,6 +828,9 @@ async def list_web_profiles(request: Request) -> dict[str, Any]:
                 "display_name": str(r["display_name"]),
                 "ui_mode": str(r["ui_mode"]),
                 "allowed_kinds": json.loads(str(r["allowed_kinds_json"])),
+                "preferred_languages": _parse_profile_languages(r),
+                "require_ru_en_metadata": bool(int(r["require_ru_en_metadata"])) if "require_ru_en_metadata" in keys and r["require_ru_en_metadata"] is not None else True,
+                "prefer_anime_original_no_subs": bool(int(r["prefer_anime_original_no_subs"])) if "prefer_anime_original_no_subs" in keys and r["prefer_anime_original_no_subs"] is not None else False,
                 "onboarding_completed": bool(r["onboarding_completed"]),
                 "profile_confidence": float(r["profile_confidence"]),
                 "content_filters_summary": str(r["content_filters_summary"]),
@@ -915,6 +948,21 @@ async def patch_web_profile(
         updates.append("content_filters_summary = ?")
         params.append(body.content_filters_summary.strip())
 
+    if body.preferred_languages is not None:
+        cleaned_langs = normalize_lang_codes(body.preferred_languages)
+        if not cleaned_langs:
+            raise ApiError(400, "INVALID_LANGUAGES", "Выберите хотя бы один язык")
+        updates.append("preferred_languages_json = ?")
+        params.append(json.dumps(cleaned_langs, ensure_ascii=False))
+
+    if body.require_ru_en_metadata is not None:
+        updates.append("require_ru_en_metadata = ?")
+        params.append(1 if body.require_ru_en_metadata else 0)
+
+    if body.prefer_anime_original_no_subs is not None:
+        updates.append("prefer_anime_original_no_subs = ?")
+        params.append(1 if body.prefer_anime_original_no_subs else 0)
+
     if updates:
         updates.append("updated_at = ?")
         params.append(now_iso())
@@ -923,16 +971,57 @@ async def patch_web_profile(
             f"UPDATE profiles SET {', '.join(updates)} WHERE profile_id = ?",
             params,
         )
+        _invalidate_ram_cache(request)
 
     row = await db.fetchone("SELECT * FROM profiles WHERE profile_id = ?", (profile_id,))
     assert row is not None
+    keys = row.keys()
     return {
         "profile_id": str(row["profile_id"]),
         "display_name": str(row["display_name"]),
         "ui_mode": str(row["ui_mode"]),
         "allowed_kinds": json.loads(str(row["allowed_kinds_json"])),
+        "preferred_languages": _parse_profile_languages(row),
+        "require_ru_en_metadata": bool(int(row["require_ru_en_metadata"])) if "require_ru_en_metadata" in keys and row["require_ru_en_metadata"] is not None else True,
+        "prefer_anime_original_no_subs": bool(int(row["prefer_anime_original_no_subs"])) if "prefer_anime_original_no_subs" in keys and row["prefer_anime_original_no_subs"] is not None else False,
         "content_filters_summary": str(row["content_filters_summary"]),
         "updated_at": str(row["updated_at"]),
+    }
+
+
+@router.get("/settings/content-filter")
+async def get_web_content_filter_settings(request: Request) -> dict[str, Any]:
+    """Return global harvester language/popularity ingestion rules and available language options."""
+    db = request.app.state.db
+    cfg = await get_harvester_content_filter(db)
+    return {
+        **cfg,
+        "available_languages": AVAILABLE_LANGUAGE_OPTIONS,
+    }
+
+
+@router.put("/settings/content-filter")
+async def put_web_content_filter_settings(
+    body: ContentFilterSettingsRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Update global harvester language/popularity ingestion rules in app_settings."""
+    db = request.app.state.db
+    saved = await save_harvester_content_filter(
+        db,
+        {
+            "allowed_languages": body.allowed_languages,
+            "excluded_languages": body.excluded_languages,
+            "min_vote_count": body.min_vote_count,
+            "min_popularity": body.min_popularity,
+            "require_ru_en_metadata": body.require_ru_en_metadata,
+        },
+        updated_at=now_iso(),
+    )
+    _invalidate_ram_cache(request)
+    return {
+        **saved,
+        "available_languages": AVAILABLE_LANGUAGE_OPTIONS,
     }
 
 
@@ -1920,7 +2009,7 @@ async def get_title_match_candidates(title_id: str, request: Request) -> dict[st
     if title_row is None:
         raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
 
-    ext = await get_title_external_ids(db, tid)
+    ext = ext_to_dict(await get_title_external_ids(db, tid))
     src_row = await db.fetchone(
         """
         SELECT * FROM sources
@@ -1957,6 +2046,7 @@ async def get_title_match_candidates(title_id: str, request: Request) -> dict[st
         episode_number=1,
         episodes_count=int(title_row["episodes_count"] or 0) or None,
         external_ids=TitleExternalIdsDTO(
+            title_id=tid,
             tmdb_id=ext.get("tmdb_id"),
             tmdb_media_type=ext.get("tmdb_media_type"),
             imdb_id=ext.get("imdb_id"),
@@ -2061,12 +2151,12 @@ async def override_title_match(
     await upsert_title_external_ids(
         db,
         tid,
-        ext_payload,
+        **ext_payload,
         force_overwrite_match=True,
     )
     await db.execute("DELETE FROM stream_cache WHERE title_id = ?", (tid,))
     _invalidate_ram_cache(request)
-    updated_ext = await get_title_external_ids(db, tid)
+    updated_ext = ext_to_dict(await get_title_external_ids(db, tid))
     return {
         "ok": True,
         "title_id": tid,

@@ -8,6 +8,7 @@ import type {
   CinemaCalendarData,
   CinemaCatalogData,
   CinemaHomeData,
+  ContentFilterSettings,
   DeviceInfo,
   DiagnosticRecord,
   MatchCandidatesResponse,
@@ -242,6 +243,9 @@ export const api = {
       ui_mode?: 'senior_tv' | 'web_full';
       allowed_kinds?: string[];
       content_filters_summary?: string;
+      preferred_languages?: string[];
+      require_ru_en_metadata?: boolean;
+      prefer_anime_original_no_subs?: boolean;
     },
   ) =>
     requestJson<{
@@ -249,10 +253,26 @@ export const api = {
       display_name: string;
       ui_mode: string;
       allowed_kinds: string[];
+      preferred_languages?: string[];
+      require_ru_en_metadata?: boolean;
+      prefer_anime_original_no_subs?: boolean;
       content_filters_summary: string;
       updated_at: string;
     }>(`/api/web/v1/profiles/${encodeURIComponent(profileId)}`, {
       method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  getContentFilterSettings: () =>
+    requestJson<ContentFilterSettings>('/api/web/v1/settings/content-filter'),
+  updateContentFilterSettings: (body: {
+    allowed_languages: string[];
+    excluded_languages: string[];
+    min_vote_count: number;
+    min_popularity: number;
+    require_ru_en_metadata: boolean;
+  }) =>
+    requestJson<ContentFilterSettings>('/api/web/v1/settings/content-filter', {
+      method: 'PUT',
       body: JSON.stringify(body),
     }),
   deleteProfile: (profileId: string) =>
@@ -441,6 +461,10 @@ export const api = {
       kind?: string;
       limit?: number;
       profile_id?: string;
+      source?: 'hybrid' | 'local' | 'remote';
+      lang?: string;
+      playable_only?: boolean;
+      upcoming_only?: boolean;
     },
     opts?: { signal?: AbortSignal },
   ) => {
@@ -453,6 +477,7 @@ export const api = {
     return requestJson<{
       profile_id: string;
       query: string;
+      source?: 'hybrid' | 'local' | 'remote';
       total: number;
       local_count?: number;
       providers_queried: number;
@@ -472,6 +497,10 @@ export const api = {
       list_status?: string;
       q?: string;
       sort?: string;
+      source?: 'hybrid' | 'local' | 'remote';
+      lang?: string;
+      playable_only?: boolean;
+      upcoming_only?: boolean;
       page?: number;
       limit?: number;
     },
@@ -487,6 +516,14 @@ export const api = {
       signal: opts?.signal,
     });
   },
+  probePlayableTitles: (titleIds: string[]) =>
+    requestJson<{ queued: number; statuses: Record<string, 'unknown' | 'verified' | 'unavailable'> }>(
+      '/api/web/v1/cinema/playable-probe',
+      {
+        method: 'POST',
+        body: JSON.stringify({ title_ids: titleIds }),
+      },
+    ),
   getCinemaTitle: (titleId: string, profileId?: string) => {
     const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
     return requestJson<TitleDetail>(`/api/web/v1/cinema/titles/${encodeURIComponent(titleId)}${qs}`);

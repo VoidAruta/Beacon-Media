@@ -278,12 +278,18 @@ class PlaybackService:
             )
 
         prof_row = await db.fetchone(
-            "SELECT ui_mode FROM profiles WHERE profile_id = ?", (profile_id,)
+            "SELECT ui_mode, prefer_anime_original_no_subs FROM profiles WHERE profile_id = ?",
+            (profile_id,),
         )
         ui_mode = (
             str(prof_row["ui_mode"])
             if prof_row is not None and prof_row["ui_mode"] in ("senior_tv", "web_full")
             else "senior_tv"
+        )
+        prefer_anime_orig = bool(
+            prof_row is not None
+            and "prefer_anime_original_no_subs" in prof_row.keys()
+            and int(prof_row["prefer_anime_original_no_subs"] or 0) == 1
         )
 
         effective_height = _clamp_height(max_height, caps.get("max_h"))
@@ -300,6 +306,13 @@ class PlaybackService:
                 str(ep_row["available_audio_json"]),
             )
         )
+        if (
+            preferred_voiceovers is None
+            and prefer_anime_orig
+            and str(title_row["content_kind"]) == "ANIME"
+        ):
+            orig_prefs = ["Оригинал (Японский)", "Оригинал", "Japanese", "ORIGINAL", "ja", "RAW"]
+            studios = orig_prefs + [s for s in studios if s not in orig_prefs]
 
         now = utc_now()
         now_str = to_iso_utc(now)
@@ -445,6 +458,7 @@ class PlaybackService:
         )
 
         attempts_errors: list[str] = []
+        playable_sources_tried = 0
         resolved: ResolvedStreamDTO | None = None
         winning_source_id: str | None = None
         per_source_timeout = float(getattr(settings, "provider_resolve_timeout_sec", 6.5))
@@ -455,6 +469,7 @@ class PlaybackService:
             provider = registry.get(pkey)
             if provider is None or provider.is_metadata_only:
                 continue
+            playable_sources_tried += 1
 
             src_cfg = _parse_config_json(src["config_json"])
             ctx = PlaybackContextDTO(
@@ -554,6 +569,19 @@ class PlaybackService:
             break
 
         if resolved is None or winning_source_id is None:
+            if playable_sources_tried > 0:
+                try:
+                    await db.execute(
+                        """
+                        UPDATE titles
+                        SET playable_status = CASE WHEN playable_status = 'verified' THEN 'verified' ELSE 'unavailable' END,
+                            playable_checked_at = ?
+                        WHERE title_id = ?
+                        """,
+                        (now_str, title_id),
+                    )
+                except Exception:
+                    pass
             detail = (
                 "; ".join(attempts_errors[-3:])
                 if attempts_errors
@@ -566,6 +594,14 @@ class PlaybackService:
                 retryable=True,
                 retry_after_sec=5,
             )
+
+        try:
+            await db.execute(
+                "UPDATE titles SET playable_status = 'verified', playable_checked_at = ? WHERE title_id = ?",
+                (now_str, title_id),
+            )
+        except Exception:
+            pass
 
         expires_str = to_iso_utc(now + timedelta(seconds=settings.stream_ttl_seconds))
         assert expires_str is not None
@@ -657,6 +693,7 @@ class PlaybackService:
             "client_headers": client_headers,
             "expires_str": expires_str,
             "cache_hit": False,
+            "prefer_anime_original_no_subs": prefer_anime_orig,
         }
 
     @staticmethod
