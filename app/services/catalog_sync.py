@@ -897,16 +897,29 @@ async def materialize_title_if_needed(
     if src_row is None:
         return None
 
-    # Enrich empty episode lists lazily on click when provider supports get_title_details
-    if not dto.episodes:
+    # Enrich empty or placeholder single-episode series lists lazily on user click
+    needs_enrich = (not dto.episodes) or (dto.type == "SERIES" and len(dto.episodes) <= 1)
+    if needs_enrich:
         provider = registry.get(entry.primary_provider_key)
         if provider is not None:
             try:
-                detailed = await asyncio.wait_for(
-                    provider.get_title_details(dto.external_id), timeout=4.5
-                )
-                if detailed is not None:
-                    dto = _merge_two_dtos(dto, detailed, keep_title_id=dto.title_id)
+                if entry.primary_provider_key == "stremio_addon" and hasattr(provider, "get_meta"):
+                    cfg = _parse_json_dict(src_row["config_json"])
+                    manifest_url = str(src_row["base_url"] or cfg.get("manifest_url") or "").strip()
+                    if manifest_url:
+                        media_t = "movie" if dto.type == "MOVIE" else "series"
+                        meta_dto, _meta_eps = await asyncio.wait_for(
+                            provider.get_meta(manifest_url, media_t, dto.external_id),
+                            timeout=4.5,
+                        )
+                        if meta_dto is not None:
+                            dto = _merge_two_dtos(dto, meta_dto, keep_title_id=dto.title_id)
+                else:
+                    detailed = await asyncio.wait_for(
+                        provider.get_title_details(dto.external_id), timeout=4.5
+                    )
+                    if detailed is not None:
+                        dto = _merge_two_dtos(dto, detailed, keep_title_id=dto.title_id)
             except Exception as exc:
                 logger.debug("Lazy enrich get_title_details(%s) failed: %s", title_id, exc)
 

@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 CREATE TABLE IF NOT EXISTS cached_episodes (
     cache_id TEXT PRIMARY KEY,
     title_id TEXT NOT NULL REFERENCES titles(title_id) ON DELETE CASCADE,
-    episode_id TEXT NOT NULL UNIQUE REFERENCES episodes(episode_id) ON DELETE CASCADE,
+    episode_id TEXT NOT NULL UNIQUE,
     season_number INTEGER NOT NULL DEFAULT 1,
     episode_number INTEGER NOT NULL DEFAULT 1,
     voiceover TEXT,
@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS cached_episodes (
     error_message TEXT,
     watched_at TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (title_id, episode_id) REFERENCES episodes(title_id, episode_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_cached_episodes_title

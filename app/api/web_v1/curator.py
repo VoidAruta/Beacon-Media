@@ -977,8 +977,6 @@ async def create_source(
         ),
     )
     await db.execute("DELETE FROM stream_cache")
-    if body.enabled:
-        schedule_source_sync(request.app, source_id)
     row = await db.fetchone("SELECT * FROM sources WHERE source_id = ?", (source_id,))
     assert row is not None
     return _serialize_source_row(row, registry)

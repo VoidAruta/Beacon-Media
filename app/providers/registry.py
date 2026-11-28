@@ -138,6 +138,46 @@ async def ensure_online_extractors_source(db: Database, registry: ProviderRegist
             ),
         )
 
+    shiki_prov = registry.get("shikimori_catalog")
+    if shiki_prov is not None:
+        await db.execute(
+            """
+            INSERT OR IGNORE INTO sources (
+                source_id, name, provider_key, base_url, content_kinds_json,
+                enabled, priority, sync_interval_min, config_json, cookies_status,
+                last_sync_at, created_at, updated_at
+            ) VALUES (?, ?, ?, NULL, ?, 1, 950, 720, '{}', 'OK', NULL, ?, ?)
+            """,
+            (
+                "src_shikimori_catalog",
+                shiki_prov.display_name,
+                shiki_prov.provider_key,
+                json.dumps(["ANIME", "DONGHUA", "MOVIE"]),
+                now,
+                now,
+            ),
+        )
+
+    tmdb_prov = registry.get("tmdb_catalog")
+    if tmdb_prov is not None:
+        await db.execute(
+            """
+            INSERT OR IGNORE INTO sources (
+                source_id, name, provider_key, base_url, content_kinds_json,
+                enabled, priority, sync_interval_min, config_json, cookies_status,
+                last_sync_at, created_at, updated_at
+            ) VALUES (?, ?, ?, NULL, ?, 1, 960, 720, '{}', 'OK', NULL, ?, ?)
+            """,
+            (
+                "src_tmdb_catalog",
+                tmdb_prov.display_name,
+                tmdb_prov.provider_key,
+                json.dumps(["MOVIE", "SERIES", "DORAMA", "ANIME", "DONGHUA"]),
+                now,
+                now,
+            ),
+        )
+
     for cat_id, label, sort_order in SEED_TV_CATEGORIES:
         await db.execute(
             """

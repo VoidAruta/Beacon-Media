@@ -17,6 +17,8 @@ from app.schemas.tv_v1 import (
 from app.services.catalog_sync import federated_search_titles
 from app.services.recommender import (
     build_catalog_config,
+    decode_cursor,
+    encode_cursor,
     get_allowed_kinds,
     query_catalog_items,
     search_titles,
@@ -123,12 +125,10 @@ async def search_catalog(
         offset = int(cursor or 0) if (cursor and str(cursor).isdigit()) else 0
         # Normalize base64 cursor compatibility if search_titles cursor used
         if cursor and not str(cursor).isdigit():
-            from app.core.cursor import decode_cursor
             offset = decode_cursor(cursor)
         total = len(raw_items)
         page = raw_items[offset : offset + limit]
         has_more = (offset + limit) < total
-        from app.core.cursor import encode_cursor
         next_cursor = encode_cursor(offset + limit) if has_more else None
         cards = [
             TitleCard(

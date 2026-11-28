@@ -249,7 +249,7 @@ class OfflineCacheService:
             self._worker_task.cancel()
             try:
                 await asyncio.wait_for(self._worker_task, timeout=1.0)
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
         self._worker_task = None
 

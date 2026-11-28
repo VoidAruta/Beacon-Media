@@ -67,7 +67,7 @@ async def test_federated_search_timeout_cutoff_dedup_and_lazy_sqlite(tmp_path: P
         if "aniliberty" in host:
             if path.endswith("/anime/catalog/releases"):
                 page = int(request.url.params.get("page", "1"))
-                if "f[search]" in url:
+                if "f[search]" in request.url.params:
                     return httpx.Response(
                         200,
                         json=[
