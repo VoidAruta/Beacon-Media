@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 import ipaddress
 import json
 import logging
+import math
 import re
 import shutil
 import time
@@ -14,12 +15,17 @@ from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 
+from app.core.beacon_bridge import beacon_bridge
 from app.core.errors import ApiError
-from app.core.proxy_router import resolve_source_proxy_policy
+from app.core.proxy_router import (
+    create_http_client,
+    resolve_default_proxy_url,
+    resolve_source_proxy_policy,
+)
 from app.core.time_utils import now_iso
 from app.db.connection import Database
-from app.providers.base import PlaybackContextDTO
-from app.providers.metadata_catalog import get_title_external_ids
+from app.providers.base import PlaybackContextDTO, TitleExternalIdsDTO
+from app.providers.metadata_catalog import get_title_external_ids, upsert_title_external_ids
 from app.providers.registry import ProviderRegistry
 from app.providers.torrents.models import (
     TorrentCandidateDTO,
@@ -53,10 +59,11 @@ _EP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"Сезон\s*(\d{1,2}).*?Серия\s*(\d{1,3})", re.IGNORECASE),
 )
 _EP_ONLY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:^|[\s._\-\[\(])E(\d{1,3})(?:[\s._\-\]\)]|$)", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])E[Pp]?[.\-_ ]?0*(\d{1,3})(?:v\d)?(?![A-Za-z0-9])", re.IGNORECASE),
     re.compile(r"(?:^|[\s._\-])-\s*(\d{1,3})(?:v\d)?(?:[\s._\-\[\(]|$)"),
-    re.compile(r"(?:Episode|Ep\.?|Серия)\s*0?(\d{1,3})\b", re.IGNORECASE),
-    re.compile(r"\[0?(\d{1,3})(?:v\d)?\]"),
+    re.compile(r"(?:Episode|Ep\.?|Серия|Seriya)\s*0*(\d{1,3})\b", re.IGNORECASE),
+    re.compile(r"\b0*(\d{1,3})(?:\s*-\s*[яй])?\s*(?:сери[яиюё]|seriya)\b", re.IGNORECASE),
+    re.compile(r"\[0*(\d{1,3})(?:v\d)?\]"),
 )
 _SAMPLE_RE = re.compile(r"(?:^|[/\\._\-\s])(sample|trailer|ncop|nced|pv\d*|cm\d*|menu)(?:[/\\._\-\s]|$)", re.IGNORECASE)
 
@@ -234,8 +241,142 @@ def build_external_player_links(stream_http_url: str, title: str | None = None) 
     }
 
 
+async def ensure_imdb_id_for_title(
+    db: Database,
+    registry: ProviderRegistry | None,
+    *,
+    title_id: str,
+    title_row: Mapping[str, Any],
+    ext_ids: TitleExternalIdsDTO | None,
+) -> TitleExternalIdsDTO | None:
+    """Enrich missing imdb_id from TMDB /movie|/tv/{id}/external_ids or TVmaze (with proxy support)."""
+    if ext_ids and ext_ids.imdb_id:
+        return ext_ids
+
+    tmdb_id = ext_ids.tmdb_id if ext_ids else None
+    tmdb_media_type = ext_ids.tmdb_media_type if ext_ids else None
+    tvmaze_id = ext_ids.tvmaze_id if ext_ids else None
+
+    if tmdb_id is None:
+        ext_ref = str(title_row.get("external_id") or "").strip()
+        m_ref = re.match(r"^(movie|tv):(\d+)$", ext_ref, re.IGNORECASE)
+        if m_ref:
+            tmdb_media_type = tmdb_media_type or m_ref.group(1).lower()
+            tmdb_id = int(m_ref.group(2))
+        else:
+            m_tid = re.match(r"^ttl_tmdb_(movie|tv)_(\d+)$", title_id, re.IGNORECASE)
+            if m_tid:
+                tmdb_media_type = tmdb_media_type or m_tid.group(1).lower()
+                tmdb_id = int(m_tid.group(2))
+
+    if not tmdb_id and not tvmaze_id:
+        return ext_ids
+
+    resolved_imdb: str | None = None
+
+    # 1. Try TMDB external_ids endpoint (using source proxy or default proxy)
+    if tmdb_id:
+        api_key: str | None = None
+        if registry is not None:
+            tmdb_prov = registry.get("tmdb_catalog")
+            if tmdb_prov is not None and hasattr(tmdb_prov, "_get_api_key"):
+                try:
+                    api_key = tmdb_prov._get_api_key()
+                except Exception:
+                    api_key = None
+        if not api_key:
+            raw_k = beacon_bridge.get_secret("TMDB_API_KEY")
+            api_key = raw_k.strip() if raw_k and raw_k.strip() else None
+
+        if api_key:
+            media_type = (
+                tmdb_media_type
+                if tmdb_media_type in ("movie", "tv")
+                else ("movie" if str(title_row.get("type") or "") == "MOVIE" else "tv")
+            )
+            proxy_url: str | None = None
+            try:
+                tmdb_src = await db.fetchone(
+                    "SELECT proxy_mode, proxy_profile_id, proxy_media FROM sources WHERE provider_key = 'tmdb_catalog' AND enabled = 1 LIMIT 1"
+                )
+                if tmdb_src is not None:
+                    pol = await resolve_source_proxy_policy(db, tmdb_src)
+                    proxy_url = pol.proxy_url
+                if not proxy_url:
+                    proxy_url = await resolve_default_proxy_url(db)
+            except Exception:
+                proxy_url = None
+
+            url = f"https://api.themoviedb.org/3/{media_type}/{int(tmdb_id)}/external_ids"
+            headers = {"Accept": "application/json"}
+            params: dict[str, Any] = {}
+            if api_key.startswith("eyJ") or len(api_key) > 45:
+                headers["Authorization"] = f"Bearer {api_key}"
+            else:
+                params["api_key"] = api_key
+
+            for p_url in ([proxy_url] if proxy_url else [None]):
+                hc = create_http_client(
+                    proxy_url=p_url,
+                    timeout=httpx.Timeout(4.5, connect=2.5),
+                )
+                try:
+                    resp = await hc.get(url, params=params, headers=headers)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        cand_imdb = str((data or {}).get("imdb_id") or "").strip()
+                        if cand_imdb.startswith("tt"):
+                            resolved_imdb = cand_imdb
+                            break
+                except Exception as exc:
+                    logger.debug("TMDB external_ids lookup failed for %s: %s", title_id, exc)
+                finally:
+                    await hc.aclose()
+
+    # 2. Fallback: TVmaze show details carry externals.imdb without needing an API key
+    if not resolved_imdb and tvmaze_id:
+        proxy_url = None
+        try:
+            proxy_url = await resolve_default_proxy_url(db)
+        except Exception:
+            proxy_url = None
+        hc = create_http_client(
+            proxy_url=proxy_url,
+            timeout=httpx.Timeout(4.0, connect=2.0),
+        )
+        try:
+            resp = await hc.get(f"https://api.tvmaze.com/shows/{int(tvmaze_id)}")
+            if resp.status_code == 200:
+                data = resp.json()
+                ext_obj = (data or {}).get("externals") or {}
+                cand_imdb = str(ext_obj.get("imdb") or "").strip()
+                if cand_imdb.startswith("tt"):
+                    resolved_imdb = cand_imdb
+        except Exception as exc:
+            logger.debug("TVmaze imdb lookup failed for %s: %s", title_id, exc)
+        finally:
+            await hc.aclose()
+
+    if resolved_imdb:
+        try:
+            await upsert_title_external_ids(
+                db,
+                title_id,
+                tmdb_id=tmdb_id,
+                tmdb_media_type=tmdb_media_type,
+                imdb_id=resolved_imdb,
+            )
+            refreshed = await get_title_external_ids(db, title_id)
+            if refreshed is not None:
+                return refreshed
+        except Exception as exc:
+            logger.debug("Persist enriched imdb_id failed for %s: %s", title_id, exc)
+
+    return ext_ids
+
+
 class TorrServerClient:
-    """Async HTTP client for TorrServer MatriX API (/echo, /torrents, /stream)."""
+    """Async HTTP client for TorrServer MatriX API (/echo, /torrents, /ffp, /stream)."""
 
     def __init__(
         self,
@@ -364,6 +505,50 @@ class TorrServerClient:
             return data if isinstance(data, dict) else {}
         except Exception as exc:
             raise ApiError(502, "TORRSERVER_ERROR", f"Не удалось получить файлы торрента: {exc}") from exc
+        finally:
+            if owns:
+                await client.aclose()
+
+    async def probe_ffprobe_duration(
+        self,
+        info_hash: str,
+        file_index: int = 1,
+        *,
+        timeout: float = 4.0,
+    ) -> int:
+        """Query GET {torrserver_url}/ffp/{hash}/{file_id} for real format.duration in seconds."""
+        ih = extract_info_hash(info_hash) or str(info_hash or "").strip().lower()
+        if not ih:
+            return 0
+        idx = max(1, int(file_index))
+        client, owns = self._client_ctx(timeout=timeout)
+        try:
+            resp = await client.get(
+                f"{self.base_url}/ffp/{quote(ih, safe='')}/{idx}",
+                auth=self._auth(),
+                timeout=timeout,
+            )
+            if resp.status_code >= 400:
+                return 0
+            data = resp.json()
+            if not isinstance(data, dict):
+                return 0
+            fmt = data.get("format")
+            raw_dur: Any = fmt.get("duration") if isinstance(fmt, dict) else None
+            if raw_dur is None and isinstance(data.get("streams"), list):
+                for st in data["streams"]:
+                    if isinstance(st, dict) and st.get("duration") is not None:
+                        raw_dur = st.get("duration")
+                        break
+            if raw_dur is None:
+                return 0
+            dur_val = float(raw_dur)
+            if not math.isfinite(dur_val) or dur_val <= 0:
+                return 0
+            return int(round(dur_val))
+        except Exception as exc:
+            logger.debug("TorrServer /ffp probe skipped for %s/%s: %s", ih, idx, exc)
+            return 0
         finally:
             if owns:
                 await client.aclose()
@@ -530,6 +715,122 @@ class TorrServerClient:
         return f"{self.base_url}/stream?{q}&play" if play else f"{self.base_url}/stream?{q}"
 
 
+async def resolve_torrent_with_torrserver(
+    db: Database,
+    *,
+    link: str,
+    title: str | None = None,
+    poster: str | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+    file_idx: int | None = None,
+    selected_file_id: int | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    probe_duration: bool = True,
+) -> dict[str, Any]:
+    """Add magnet/infoHash to TorrServer, pick episode file, probe duration & build stream URLs."""
+    ts_cfg = await get_torrserver_config(db)
+    ts_url = str(ts_cfg.get("url") or "").strip()
+    if not ts_url:
+        raise ApiError(
+            400,
+            "TORRSERVER_NOT_CONFIGURED",
+            "TorrServer не настроен. Укажите адрес TorrServer в Настройках → Торрент-движок.",
+        )
+
+    client = TorrServerClient(
+        ts_url,
+        username=str(ts_cfg.get("username") or ""),
+        password=str(ts_cfg.get("password") or ""),
+        http_client=http_client,
+    )
+
+    added = await client.add_torrent(
+        link,
+        title=title,
+        poster=poster,
+        save_to_db=True,
+    )
+    ih = (
+        extract_info_hash(str(added.get("hash") or ""))
+        or extract_info_hash(link)
+        or str(added.get("hash") or "").strip().lower()
+    )
+    if not ih:
+        raise ApiError(502, "TORRSERVER_NO_HASH", "TorrServer не вернул infoHash раздачи")
+
+    files = TorrServerClient.parse_file_stats(added)
+    if not files:
+        # Poll briefly while TorrServer fetches torrent metadata
+        for _ in range(3):
+            await asyncio.sleep(0.5)
+            info = await client.get_torrent_info(ih)
+            files = TorrServerClient.parse_file_stats(info)
+            if files:
+                break
+
+    if selected_file_id is not None:
+        picked = next((f for f in files if f.id == selected_file_id), None)
+        if picked is None:
+            picked = TorrServerClient.pick_episode_file(
+                files,
+                season=season,
+                episode=episode,
+                preferred_file_idx=file_idx,
+            )
+    else:
+        picked = TorrServerClient.pick_episode_file(
+            files,
+            season=season,
+            episode=episode,
+            preferred_file_idx=file_idx,
+        )
+
+    file_index = picked.id if picked is not None else max(1, (file_idx or 0) + 1)
+    file_name = picked.name if picked is not None else (title or f"{ih}.mkv")
+
+    duration_sec = (
+        await client.probe_ffprobe_duration(ih, file_index=file_index, timeout=4.0)
+        if probe_duration
+        else 0
+    )
+
+    if bool(ts_cfg.get("auto_cleanup", True)):
+        await client.cleanup_old_torrents(
+            int(ts_cfg.get("max_torrents") or 10),
+            keep_hash=ih,
+        )
+
+    direct_url = client.build_stream_url(ih, file_index=file_index, play=True)
+    has_auth = bool(str(ts_cfg.get("username") or "").strip() or str(ts_cfg.get("password") or "").strip())
+    proxy_url = f"/api/web/v1/torrents/stream?hash={quote(ih)}&index={file_index}"
+    ffmpeg_ok = bool(shutil.which("ffmpeg"))
+    remux_url = f"/api/web/v1/torrents/remux?hash={quote(ih)}&index={file_index}" if ffmpeg_ok else None
+
+    is_mkv = file_name.lower().endswith((".mkv", ".avi", ".ts", ".m2ts"))
+    # Prefer authenticated Beacon stream wrapper when Basic Auth is set or browser plays MKV remux
+    player_url = proxy_url if has_auth else direct_url
+    if is_mkv and ffmpeg_ok and bool(ts_cfg.get("prefer_remux_for_mkv", False)):
+        player_url = remux_url or player_url
+
+    ext_links = build_external_player_links(direct_url, title=file_name)
+    return {
+        "ok": True,
+        "info_hash": ih,
+        "selected_file_id": file_index,
+        "selected_file": picked.to_dict() if picked else None,
+        "files": [f.to_dict() for f in files if f.is_video] or [f.to_dict() for f in files],
+        "stream_url": player_url,
+        "torrserver_url": direct_url,
+        "proxy_stream_url": proxy_url,
+        "remux_url": remux_url,
+        "ffmpeg_available": ffmpeg_ok,
+        "is_mkv": is_mkv,
+        "duration_sec": duration_sec,
+        "external_links": ext_links,
+    }
+
+
 class TorrentResolverService:
     """Unified torrent search, availability probe & TorrServer playback resolver."""
 
@@ -562,6 +863,13 @@ class TorrentResolverService:
     ) -> dict[str, Any]:
         title_id = str(title_row["title_id"])
         ext_ids = await get_title_external_ids(db, title_id)
+        ext_ids = await ensure_imdb_id_for_title(
+            db,
+            registry,
+            title_id=title_id,
+            title_row=title_row,
+            ext_ids=ext_ids,
+        )
         imdb_id = ext_ids.imdb_id if ext_ids else None
         tmdb_id = ext_ids.tmdb_id if ext_ids else None
         kp_id = ext_ids.kp_id if ext_ids else None
@@ -619,13 +927,16 @@ class TorrentResolverService:
                     return sname, items, None
 
                 if pkey == "jacred" and hasattr(prov, "search_torrents"):
+                    jac_query = (custom_query or "").strip() or title_ru
+                    jac_orig = None if (custom_query or "").strip() else (orig_title or romaji_title)
                     items = await asyncio.wait_for(
                         prov.search_torrents(
-                            query=title_ru,
-                            original_title=orig_title or romaji_title,
+                            query=jac_query,
+                            original_title=jac_orig,
                             imdb_id=imdb_id,
                             kp_id=kp_id,
                             year=year,
+                            content_type=content_type,
                             base_url=base_url,
                             config=cfg,
                             source_id=sid,
@@ -664,6 +975,7 @@ class TorrentResolverService:
                         content_kind=content_kind,
                         season_number=season or 1,
                         episode_number=episode or 1,
+                        external_id=str(title_row.get("external_id") or ""),
                         external_ids=ext_ids,
                         source_id=sid,
                         source_base_url=base_url,

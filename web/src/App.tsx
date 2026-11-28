@@ -363,8 +363,6 @@ export default function App() {
     );
   }
 
-  const activeProfile =
-    profiles.find((p) => p.profile_id === activeProfileId) || profiles[0] || null;
   const harvesterRunning = Boolean(metrics?.harvester?.running && !metrics?.harvester?.paused);
   const titleTarget: TitleRouteTarget | null =
     route.name === 'title'

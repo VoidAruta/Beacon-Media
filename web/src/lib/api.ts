@@ -418,21 +418,35 @@ export const api = {
     }),
 
   // Network & Proxy Profiles (Split-Routing)
-  getProxies: () =>
-    requestJson<{ proxies: ProxyProfile[] }>('/api/web/v1/network/proxies'),
-  createProxy: (body: { name: string; proxy_url: string; is_default?: boolean }) =>
-    requestJson<ProxyProfile>('/api/web/v1/network/proxies', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
-  updateProxy: (
+  getProxies: async () => {
+    const res = await requestJson<{ proxies?: ProxyProfile[]; items?: ProxyProfile[] }>(
+      '/api/web/v1/network/proxies',
+    );
+    return { proxies: res.proxies ?? res.items ?? [] };
+  },
+  createProxy: async (body: { name: string; proxy_url: string; is_default?: boolean }) => {
+    const res = await requestJson<ProxyProfile | { proxy: ProxyProfile }>(
+      '/api/web/v1/network/proxies',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    );
+    return 'proxy' in res ? res.proxy : res;
+  },
+  updateProxy: async (
     proxyId: string,
     body: Partial<{ name: string; proxy_url: string; is_default: boolean }>,
-  ) =>
-    requestJson<ProxyProfile>(`/api/web/v1/network/proxies/${encodeURIComponent(proxyId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    }),
+  ) => {
+    const res = await requestJson<ProxyProfile | { proxy: ProxyProfile }>(
+      `/api/web/v1/network/proxies/${encodeURIComponent(proxyId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+    );
+    return 'proxy' in res ? res.proxy : res;
+  },
   deleteProxy: (proxyId: string) =>
     requestJson<{ deleted: boolean; id: string }>(
       `/api/web/v1/network/proxies/${encodeURIComponent(proxyId)}`,

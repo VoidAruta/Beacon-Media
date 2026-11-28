@@ -221,6 +221,25 @@ export interface CinemaCalendarData {
   new_episodes: TitleCard[];
 }
 
+export interface QualityVariantItem {
+  label: string;
+  quality: string;
+  resolution_height: number;
+  height?: number;
+  info_hash?: string | null;
+  magnet?: string | null;
+  link: string;
+  file_idx?: number | null;
+  seeders: number;
+  size_label?: string;
+  audio_label?: string;
+  source_name?: string;
+  title?: string;
+  season?: number | null;
+  episode?: number | null;
+  is_active?: boolean;
+}
+
 export interface ResolvedPlayback {
   stream_id: string;
   title_id: string;
@@ -244,6 +263,8 @@ export interface ResolvedPlayback {
   intro_start_sec?: number | null;
   intro_end_sec?: number | null;
   credits_start_sec?: number | null;
+  quality_variants?: QualityVariantItem[];
+  alternative_streams?: QualityVariantItem[];
   next_episode?: {
     episode_id: string;
     season_number: number;
@@ -483,6 +504,7 @@ export interface TorrentResolveResult {
   remux_url?: string | null;
   ffmpeg_available: boolean;
   is_mkv: boolean;
+  duration_sec?: number;
   external_links: {
     http: string;
     vlc: string;

@@ -240,6 +240,30 @@ class CatalogHarvester:
         except Exception:
             pass
 
+    async def _backfill_poster_urls(self) -> None:
+        """Ensure poster_url/backdrop_url fall back to remote source URLs for on-demand poster proxy."""
+        try:
+            await self.db.execute(
+                """
+                UPDATE titles
+                SET poster_url = poster_source_url
+                WHERE (poster_url IS NULL OR trim(poster_url) = '')
+                  AND poster_source_url IS NOT NULL
+                  AND trim(poster_source_url) != ''
+                """
+            )
+            await self.db.execute(
+                """
+                UPDATE titles
+                SET backdrop_url = backdrop_source_url
+                WHERE (backdrop_url IS NULL OR trim(backdrop_url) = '')
+                  AND backdrop_source_url IS NOT NULL
+                  AND trim(backdrop_source_url) != ''
+                """
+            )
+        except Exception:
+            pass
+
     async def _get_catalog_sources(self) -> list[dict[str, Any]]:
         rows = await self.db.fetchall(
             """
@@ -271,13 +295,16 @@ class CatalogHarvester:
                 timeout=6.0,
             )
             if detail is not None:
-                return await upsert_catalog_titles(
+                cnt = await upsert_catalog_titles(
                     self.db,
                     None,
                     [detail],
                     source_id=str(row["source_id"]),
                     cache_images=False,
                 )
+                if cnt > 0:
+                    await self._backfill_poster_urls()
+                return cnt
         except Exception as exc:
             logger.debug("Harvester realtime refresh skipped for %s: %s", title_id, exc)
         return 0
@@ -449,8 +476,10 @@ class CatalogHarvester:
                         indexed += count
             except Exception as exc:
                 logger.debug("Harvester prefetch (%s p.%d) on %s failed: %s", kind, page, src["source_id"], exc)
-        if indexed > 0 and self.ram_cache is not None:
-            self.ram_cache.invalidate_prefix("catalog:")
+        if indexed > 0:
+            await self._backfill_poster_urls()
+            if self.ram_cache is not None:
+                self.ram_cache.invalidate_prefix("catalog:")
         return indexed
 
     async def _run_wave_step(self) -> int:
@@ -547,8 +576,10 @@ class CatalogHarvester:
             self._wave_idx = (self._wave_idx + 1) % len(self._waves)
         await self._save_persisted_cursor()
 
-        if indexed > 0 and self.ram_cache is not None:
-            self.ram_cache.invalidate_prefix("catalog:")
+        if indexed > 0:
+            await self._backfill_poster_urls()
+            if self.ram_cache is not None:
+                self.ram_cache.invalidate_prefix("catalog:")
         return indexed
 
     async def step_once(self) -> dict[str, Any]:
@@ -697,8 +728,10 @@ class CatalogHarvester:
 
         self.indexed_session += indexed
         self.state = "IDLE"
-        if indexed > 0 and self.ram_cache is not None:
-            self.ram_cache.invalidate_prefix("catalog:")
+        if indexed > 0:
+            await self._backfill_poster_urls()
+            if self.ram_cache is not None:
+                self.ram_cache.invalidate_prefix("catalog:")
         return indexed
 
     async def run_loop(self) -> None:

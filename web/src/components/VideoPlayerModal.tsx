@@ -139,6 +139,7 @@ export function VideoPlayerModal({
   initialAudioType,
   profileId = 'prof_main_web',
   liveChannel,
+  torrentData,
   onClose,
   onProgressSaved,
 }: VideoPlayerModalProps) {
@@ -261,11 +262,19 @@ export function VideoPlayerModal({
     [torrentResolved, torrentFileId],
   );
 
+  useEffect(() => {
+    const td = Number(torrentResolved?.duration_sec || 0);
+    if (mode === 'torrent' && td > 0) {
+      setDuration((prev) => (prev > 15 ? prev : td));
+    }
+  }, [mode, torrentResolved?.duration_sec]);
+
   // Live refs so the single 2.5s HUD auto-hide timer never depends on currentTime
   const playingRef = useRef(playing);
   const settingsOpenRef = useRef(settingsOpen);
   const episodesDrawerOpenRef = useRef(episodesDrawerOpen);
   const isScrubbingRef = useRef(isScrubbing);
+  const pendingSeekSecRef = useRef<number | null>(null);
   playingRef.current = playing;
   settingsOpenRef.current = settingsOpen;
   episodesDrawerOpenRef.current = episodesDrawerOpen;
@@ -1205,8 +1214,29 @@ export function VideoPlayerModal({
           }}
           onLoadedMetadata={() => {
             const v = videoRef.current;
-            if (v && Number.isFinite(v.duration) && v.duration > 0) {
+            const knownDur = Number(playback?.duration_sec || torrentResolved?.duration_sec || 0);
+            if (v && Number.isFinite(v.duration) && v.duration > 15) {
               setDuration(v.duration);
+            } else if (knownDur > 0) {
+              setDuration(knownDur);
+            }
+            if (v && pendingSeekSecRef.current !== null && pendingSeekSecRef.current > 1) {
+              const target = pendingSeekSecRef.current;
+              pendingSeekSecRef.current = null;
+              try {
+                v.currentTime = target;
+              } catch {
+                // ignore seek before buffer ready
+              }
+            }
+          }}
+          onDurationChange={() => {
+            const v = videoRef.current;
+            const knownDur = Number(playback?.duration_sec || torrentResolved?.duration_sec || 0);
+            if (v && Number.isFinite(v.duration) && v.duration > 15) {
+              setDuration(v.duration);
+            } else if (knownDur > 0) {
+              setDuration((prev) => (prev > 15 ? prev : knownDur));
             }
           }}
           onError={() => {
@@ -1685,12 +1715,25 @@ export function VideoPlayerModal({
                     <div className="grid grid-cols-2 gap-2.5">
                       <div className="space-y-1.5">
                         <div className="text-[11px] font-medium text-slate-400">Качество</div>
-                        <div className="flex gap-1">
-                          {QUALITIES.map((q) => (
+                        <div className="flex flex-wrap gap-1">
+                          {(playback?.quality_variants && playback.quality_variants.length > 0
+                            ? Array.from(
+                                new Set(
+                                  playback.quality_variants
+                                    .map((v) => Number((v as { resolution_height?: number }).resolution_height || 0))
+                                    .filter((h) => h > 0),
+                                ),
+                              ).sort((a, b) => b - a)
+                            : QUALITIES
+                          ).map((q) => (
                             <button
                               key={q}
                               type="button"
                               onClick={() => {
+                                const cur = videoRef.current?.currentTime || currentTime;
+                                if (cur > 1) {
+                                  pendingSeekSecRef.current = cur;
+                                }
                                 setQuality(q);
                                 if (activeTitleId) {
                                   void api

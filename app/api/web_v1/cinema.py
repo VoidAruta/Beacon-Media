@@ -1518,7 +1518,9 @@ async def cinema_resolve_playback(
             and str(title_full["content_kind"]) == "ANIME"
         ),
         "is_cached": bool(bundle.get("is_cached", False)),
-        "duration_sec": int(ep_row["duration_sec"] or 0),
+        "duration_sec": int(bundle.get("duration_sec") or ep_row["duration_sec"] or 0),
+        "quality_variants": bundle.get("quality_variants") or [],
+        "alternative_streams": bundle.get("alternative_streams") or [],
         "resume_position_sec": resume_sec,
         "intro_start_sec": ep_row["intro_start_sec"],
         "intro_end_sec": ep_row["intro_end_sec"],

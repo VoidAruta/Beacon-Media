@@ -34,6 +34,10 @@ _TMDB_SIZE_RE = re.compile(
     r"^(https?://image\.tmdb\.org/t/p/)(?:original|w\d+)(/.+)$",
     re.IGNORECASE,
 )
+_SHIKIMORI_ONE_RE = re.compile(
+    r"^(https?://(?:[^/]+\.)?)shikimori\.one(?=(?::\d+)?(?:/|$))",
+    re.IGNORECASE,
+)
 
 _EXT_BY_CONTENT_TYPE = {
     "image/webp": ".webp",
@@ -54,10 +58,11 @@ _CONTENT_TYPE_BY_EXT = {
 
 
 def optimize_poster_url(url: str, size: str = "w342") -> str:
-    """Rewrite TMDB high-res poster URLs to compact w342 thumbnails by default."""
+    """Rewrite legacy shikimori.one domain to shikimori.io and TMDB high-res posters to w342."""
     cleaned = (url or "").strip()
     if not cleaned:
         return ""
+    cleaned = _SHIKIMORI_ONE_RE.sub(r"\1shikimori.io", cleaned)
     chosen = size.strip().lower() if size else "w342"
     if chosen not in ALLOWED_TMDB_SIZES:
         chosen = "w342"
@@ -142,12 +147,12 @@ async def _fetch_poster_bytes(
     max_redirects: int = 3,
 ) -> tuple[bytes, str]:
     """Fetch remote image with SSRF checks on every redirect hop and strict 5 MB limit."""
-    current = url
+    current = _SHIKIMORI_ONE_RE.sub(r"\1shikimori.io", url)
     for _ in range(max_redirects + 1):
         validate_upstream_url(current, allow_private=allow_private)
         resp = await client.get(
             current,
-            headers={"Accept": "image/avif,image/webp,image/*,*/*;q=0.8"},
+            headers={"Accept": "image/avif,image/webp,image/*,*/*;q=0.8", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
             follow_redirects=False,
             timeout=8.0,
         )
@@ -156,7 +161,7 @@ async def _fetch_poster_bytes(
             await resp.aclose()
             if not loc:
                 raise ApiError(502, "POSTER_BAD_REDIRECT", "Redirect without Location")
-            current = urljoin(current, loc)
+            current = _SHIKIMORI_ONE_RE.sub(r"\1shikimori.io", urljoin(current, loc))
             continue
         if resp.status_code >= 400:
             code = resp.status_code
@@ -238,7 +243,7 @@ async def get_cached_poster(
     proxy_url = await _resolve_poster_proxy_url(db, optimized_url)
     if proxy_manager is not None and proxy_url:
         client: Any = proxy_manager.get_routed_client(
-            ProxyRoutePolicy(proxy_mode="auto_fallback", proxy_url=proxy_url)
+            ProxyRoutePolicy(proxy_mode="proxy", proxy_url=proxy_url)
         )
     else:
         client = request.app.state.http_client
@@ -251,8 +256,23 @@ async def get_cached_poster(
         )
     except ApiError:
         raise
-    except (httpx.HTTPError, OSError) as exc:
-        raise ApiError(502, "POSTER_FETCH_FAILED", f"Failed to fetch poster: {exc}") from exc
+    except (httpx.HTTPError, OSError) as first_exc:
+        try:
+            async with httpx.AsyncClient(
+                trust_env=True,
+                verify=False,
+                timeout=httpx.Timeout(12.0, connect=4.0),
+                follow_redirects=False,
+            ) as fb_client:
+                body, content_type = await _fetch_poster_bytes(
+                    fb_client,
+                    optimized_url,
+                    allow_private=allow_priv,
+                )
+        except ApiError:
+            raise
+        except (httpx.HTTPError, OSError) as exc:
+            raise ApiError(502, "POSTER_FETCH_FAILED", f"Failed to fetch poster: {type(exc).__name__}: {exc}") from first_exc
 
     ext = _EXT_BY_CONTENT_TYPE.get(content_type, ".jpg")
     root = cache_dir.resolve()

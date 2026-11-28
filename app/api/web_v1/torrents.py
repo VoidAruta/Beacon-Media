@@ -19,9 +19,9 @@ from app.services.catalog_sync import materialize_title_if_needed
 from app.services.torrserver import (
     TorrentResolverService,
     TorrServerClient,
-    build_external_player_links,
     get_torrserver_config,
     mask_torrserver_config,
+    resolve_torrent_with_torrserver,
     save_torrserver_config,
 )
 
@@ -145,101 +145,19 @@ async def resolve_torrent_playback(
     body: TorrentResolveRequest,
     request: Request,
 ) -> dict[str, Any]:
-    """Add magnet/infoHash to TorrServer, pick episode file, cleanup old torrents, and return stream URLs."""
-    db = request.app.state.db
-    ts_cfg = await get_torrserver_config(db)
-    ts_url = str(ts_cfg.get("url") or "").strip()
-    if not ts_url:
-        raise ApiError(
-            400,
-            "TORRSERVER_NOT_CONFIGURED",
-            "TorrServer не настроен. Укажите адрес TorrServer в Настройках → Торрент-движок.",
-        )
-
-    client = TorrServerClient(
-        ts_url,
-        username=str(ts_cfg.get("username") or ""),
-        password=str(ts_cfg.get("password") or ""),
-        http_client=getattr(request.app.state, "http_client", None),
-    )
-
-    added = await client.add_torrent(
-        body.link,
+    """Add magnet/infoHash to TorrServer, pick episode file, probe duration & return stream URLs."""
+    return await resolve_torrent_with_torrserver(
+        request.app.state.db,
+        link=body.link,
         title=body.title,
         poster=body.poster,
-        save_to_db=True,
+        season=body.season,
+        episode=body.episode,
+        file_idx=body.file_idx,
+        selected_file_id=body.selected_file_id,
+        http_client=getattr(request.app.state, "http_client", None),
+        probe_duration=True,
     )
-    ih = (
-        extract_info_hash(str(added.get("hash") or ""))
-        or extract_info_hash(body.link)
-        or str(added.get("hash") or "").strip().lower()
-    )
-    if not ih:
-        raise ApiError(502, "TORRSERVER_NO_HASH", "TorrServer не вернул infoHash раздачи")
-
-    files = TorrServerClient.parse_file_stats(added)
-    if not files:
-        # Poll briefly while TorrServer fetches torrent metadata
-        for _ in range(3):
-            await asyncio.sleep(0.5)
-            info = await client.get_torrent_info(ih)
-            files = TorrServerClient.parse_file_stats(info)
-            if files:
-                break
-
-    if body.selected_file_id is not None:
-        picked = next((f for f in files if f.id == body.selected_file_id), None)
-        if picked is None:
-            picked = TorrServerClient.pick_episode_file(
-                files,
-                season=body.season,
-                episode=body.episode,
-                preferred_file_idx=body.file_idx,
-            )
-    else:
-        picked = TorrServerClient.pick_episode_file(
-            files,
-            season=body.season,
-            episode=body.episode,
-            preferred_file_idx=body.file_idx,
-        )
-
-    file_index = picked.id if picked is not None else max(1, (body.file_idx or 0) + 1)
-    file_name = picked.name if picked is not None else (body.title or f"{ih}.mkv")
-
-    if bool(ts_cfg.get("auto_cleanup", True)):
-        await client.cleanup_old_torrents(
-            int(ts_cfg.get("max_torrents") or 10),
-            keep_hash=ih,
-        )
-
-    direct_url = client.build_stream_url(ih, file_index=file_index, play=True)
-    has_auth = bool(str(ts_cfg.get("username") or "").strip() or str(ts_cfg.get("password") or "").strip())
-    proxy_url = f"/api/web/v1/torrents/stream?hash={quote(ih)}&index={file_index}"
-    ffmpeg_ok = bool(shutil.which("ffmpeg"))
-    remux_url = f"/api/web/v1/torrents/remux?hash={quote(ih)}&index={file_index}" if ffmpeg_ok else None
-
-    is_mkv = file_name.lower().endswith((".mkv", ".avi", ".ts", ".m2ts"))
-    # Prefer authenticated Beacon stream wrapper when Basic Auth is set or browser plays MKV remux
-    player_url = proxy_url if has_auth else direct_url
-    if is_mkv and ffmpeg_ok and bool(ts_cfg.get("prefer_remux_for_mkv", False)):
-        player_url = remux_url or player_url
-
-    ext_links = build_external_player_links(direct_url, title=file_name)
-    return {
-        "ok": True,
-        "info_hash": ih,
-        "selected_file_id": file_index,
-        "selected_file": picked.to_dict() if picked else None,
-        "files": [f.to_dict() for f in files if f.is_video] or [f.to_dict() for f in files],
-        "stream_url": player_url,
-        "torrserver_url": direct_url,
-        "proxy_stream_url": proxy_url,
-        "remux_url": remux_url,
-        "ffmpeg_available": ffmpeg_ok,
-        "is_mkv": is_mkv,
-        "external_links": ext_links,
-    }
 
 
 @router.get("/torrents/stream")
@@ -341,6 +259,8 @@ async def remux_torrserver_audio_aac(
         "copy",
         "-c:a",
         "aac",
+        "-threads",
+        "2",
         "-ac",
         "2",
         "-b:a",

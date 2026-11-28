@@ -1,13 +1,27 @@
-node_modules/
-build/
-dist/
-coverage/
-.DS_Store
-*.log
-.env*
-!.env.example
+# База данных, кэш обложек и локальные настройки
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+
+# Python и виртуальные окружения
+.venv/
+venv/
 __pycache__/
 *.py[cod]
+*.egg-info/
 .pytest_cache/
-.venv/
-data/
+
+# Node.js и сборка фронтенда
+node_modules/
+web/node_modules/
+web/dist/
+.vite/
+
+# Секреты, логи и временные файлы
+.env
+.env.*
+*.log
+.DS_Store
+.home/

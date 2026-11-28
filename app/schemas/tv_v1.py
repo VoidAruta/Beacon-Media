@@ -286,6 +286,8 @@ class PlaybackResolveResponse(BaseModel):
     is_season_finale: bool
     is_series_finale: bool
     next_episode: NextEpisodeInfo | None = None
+    quality_variants: list[dict[str, Any]] = Field(default_factory=list)
+    alternative_streams: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # --- 2.6 Catalog & Search ---

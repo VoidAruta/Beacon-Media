@@ -1,6 +1,7 @@
 """JacRed JSON API torrent indexer provider (IMDb, Kinopoisk ID & title search)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
@@ -194,6 +195,26 @@ class JacRedProvider(BaseMediaProvider):
             if owns:
                 await client.aclose()
 
+    async def _fetch_jacred_json(
+        self, url: str, cfg: dict[str, Any], timeout: float = 10.0
+    ) -> Any:
+        try:
+            return await self._get_json(url, config=cfg, timeout=timeout)
+        except Exception as exc:
+            err_low = str(exc).lower()
+            if "certificate" not in err_low and "ssl" not in err_low and "jacred.xyz" not in url:
+                raise
+            async with httpx.AsyncClient(
+                verify=False,
+                trust_env=True,
+                timeout=timeout,
+                follow_redirects=True,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            ) as client:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                return resp.json()
+
     async def search_torrents(
         self,
         *,
@@ -202,6 +223,7 @@ class JacRedProvider(BaseMediaProvider):
         imdb_id: str | None = None,
         kp_id: int | str | None = None,
         year: int | None = None,
+        content_type: str | None = None,
         base_url: str | None = None,
         config: dict[str, Any] | None = None,
         source_id: str = "src_jacred",
@@ -212,32 +234,116 @@ class JacRedProvider(BaseMediaProvider):
         root = (base_url or str(cfg.get("base_url") or "https://jacred.xyz")).strip().rstrip("/")
         api_key = str(cfg.get("api_key") or "").strip()
 
-        # JacRed v1.0 /api/v1.0/torrents accepts search, title, title_original, imdb, kp, year, apikey
-        params: dict[str, Any] = {}
-        if query and query.strip():
-            params["search"] = query.strip()
-            params["title"] = query.strip()
-        if original_title and original_title.strip():
-            params["title_original"] = original_title.strip()
+        q_ru = (query or "").strip()
+        q_orig = (original_title or "").strip()
+        clean_imdb = ""
         if imdb_id and str(imdb_id).strip():
-            clean_imdb = str(imdb_id).strip()
-            params["imdb"] = clean_imdb if clean_imdb.startswith("tt") else f"tt{clean_imdb}"
-        if kp_id is not None and str(kp_id).strip().isdigit():
-            params["kp"] = str(kp_id).strip()
-        if year and int(year) > 1900:
-            params["year"] = int(year)
-        if api_key:
-            params["apikey"] = api_key
+            raw_imdb = str(imdb_id).strip()
+            clean_imdb = raw_imdb if raw_imdb.startswith("tt") else f"tt{raw_imdb}"
+        clean_kp = str(kp_id).strip() if kp_id is not None and str(kp_id).strip().isdigit() else ""
+        is_series = str(content_type or "").upper() == "SERIES"
 
-        if not params:
+        def _base_ids() -> dict[str, Any]:
+            p: dict[str, Any] = {}
+            if clean_imdb:
+                p["imdb"] = clean_imdb
+            if clean_kp:
+                p["kp"] = clean_kp
+            if api_key:
+                p["apikey"] = api_key
+            return p
+
+        param_batches: list[dict[str, Any]] = []
+        if q_ru:
+            p1 = _base_ids()
+            p1["search"] = q_ru
+            p1["title"] = q_ru
+            # Omit strict release year for series/doramas so multi-season packs are preserved
+            if year and int(year) > 1900 and not is_series:
+                p1["year"] = int(year)
+            param_batches.append(p1)
+
+        if q_orig and q_orig.casefold() != q_ru.casefold():
+            p2 = _base_ids()
+            p2["search"] = q_orig
+            p2["title_original"] = q_orig
+            if year and int(year) > 1900 and not is_series:
+                p2["year"] = int(year)
+            param_batches.append(p2)
+
+        if not param_batches and (clean_imdb or clean_kp):
+            p3 = _base_ids()
+            if year and int(year) > 1900 and not is_series:
+                p3["year"] = int(year)
+            param_batches.append(p3)
+
+        if not param_batches:
             return []
 
         endpoint = root if "/api/" in root else f"{root}/api/v1.0/torrents"
         sep = "&" if "?" in endpoint else "?"
-        url = f"{endpoint}{sep}{urlencode(params)}"
-        payload = await self._get_json(url, config=cfg)
-        items = parse_jacred_items(payload, source_id=source_id, source_name=source_name)
-        return items[:limit]
+
+        async def _run_batch(params: dict[str, Any]) -> list[TorrentCandidateDTO]:
+            url = f"{endpoint}{sep}{urlencode(params)}"
+            payload = await self._fetch_jacred_json(url, cfg)
+            return parse_jacred_items(payload, source_id=source_id, source_name=source_name)
+
+        results = await asyncio.gather(*(_run_batch(p) for p in param_batches), return_exceptions=True)
+
+        merged: list[TorrentCandidateDTO] = []
+        first_exc: Exception | None = None
+        for res in results:
+            if isinstance(res, Exception):
+                if first_exc is None:
+                    first_exc = res
+                continue
+            merged.extend(res)
+
+        if not merged and first_exc is not None and not clean_imdb and not clean_kp:
+            raise first_exc
+
+        # If combined text+imdb/year returned nothing for series/movies, try looser search queries
+        if not merged:
+            fallback_batches: list[dict[str, Any]] = []
+            if q_orig:
+                fp_orig: dict[str, Any] = {"search": q_orig}
+                if api_key:
+                    fp_orig["apikey"] = api_key
+                fallback_batches.append(fp_orig)
+            if q_ru:
+                fp_ru: dict[str, Any] = {"search": q_ru}
+                if api_key:
+                    fp_ru["apikey"] = api_key
+                fallback_batches.append(fp_ru)
+            if clean_imdb and (q_ru or q_orig):
+                fp_imdb: dict[str, Any] = {"imdb": clean_imdb}
+                if api_key:
+                    fp_imdb["apikey"] = api_key
+                fallback_batches.append(fp_imdb)
+            if fallback_batches:
+                fb_results = await asyncio.gather(
+                    *(_run_batch(p) for p in fallback_batches), return_exceptions=True
+                )
+                for res in fb_results:
+                    if not isinstance(res, Exception):
+                        merged.extend(res)
+
+        if not merged and first_exc is not None:
+            raise first_exc
+
+        deduped: dict[str, TorrentCandidateDTO] = {}
+        for cand in merged:
+            key = cand.info_hash or cand.normalized_link() or f"{cand.source_id}:{cand.title.casefold()}"
+            existing = deduped.get(key)
+            if existing is None or cand.seeders > existing.seeders:
+                deduped[key] = cand
+
+        final_items = sorted(
+            deduped.values(),
+            key=lambda r: (r.seeders, r.resolution_height, r.size_bytes),
+            reverse=True,
+        )
+        return final_items[:limit]
 
     async def fetch_recent_releases(
         self,
@@ -257,7 +363,7 @@ class JacRedProvider(BaseMediaProvider):
         if cfg.get("api_key"):
             params["apikey"] = str(cfg["api_key"]).strip()
         sep = "&" if "?" in endpoint else "?"
-        payload = await self._get_json(f"{endpoint}{sep}{urlencode(params)}", config=cfg, timeout=7.0)
+        payload = await self._fetch_jacred_json(f"{endpoint}{sep}{urlencode(params)}", cfg, timeout=7.0)
         return parse_jacred_items(payload, source_id=source_id, source_name=source_name)[:limit]
 
     async def test_connection(

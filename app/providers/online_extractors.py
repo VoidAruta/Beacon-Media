@@ -588,20 +588,42 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         if extract_fn is None:
             raise StreamNotFoundError("anime-dl-core не предоставляет совместимый API извлечения")
 
-        try:
-            res = await _call_nonblocking_bounded(
-                extract_fn,
-                title=ctx.title,
-                original_title=ctx.original_title or ctx.romaji_title,
-                season=ctx.season_number,
-                episode=ctx.episode_number,
-                shikimori_id=ctx.external_ids.shikimori_id if ctx.external_ids else None,
-                preferred_voiceovers=ctx.preferred_voiceovers,
-                max_height=ctx.max_height,
-                timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC,
+        if "url" in inspect.signature(extract_fn).parameters:
+            direct_url = (
+                str(ctx.external_episode_id).strip()
+                if ctx.external_episode_id and str(ctx.external_episode_id).startswith(("http://", "https://"))
+                else ""
             )
-        except asyncio.TimeoutError as exc:
-            raise StreamNotFoundError("anime-dl-core превысил таймаут извлечения") from exc
+            if not direct_url:
+                raise StreamNotFoundError("anime-dl-core требует прямую ссылку плеера (Kodik/Sibnet)")
+            raw_res = await _call_nonblocking_bounded(
+                extract_fn, direct_url, timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC
+            )
+            streams = getattr(raw_res, "streams", None) or []
+            if not streams:
+                raise StreamNotFoundError("anime-dl-core не вернул поток по ссылке")
+            best = streams[0]
+            res = {
+                "url": str(getattr(best, "url", "") or ""),
+                "height": int(getattr(best, "quality", None) or 720),
+                "headers": dict(getattr(best, "headers", None) or {}),
+            }
+        else:
+
+            try:
+                res = await _call_nonblocking_bounded(
+                    extract_fn,
+                    title=ctx.title,
+                    original_title=ctx.original_title or ctx.romaji_title,
+                    season=ctx.season_number,
+                    episode=ctx.episode_number,
+                    shikimori_id=ctx.external_ids.shikimori_id if ctx.external_ids else None,
+                    preferred_voiceovers=ctx.preferred_voiceovers,
+                    max_height=ctx.max_height,
+                    timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC,
+                )
+            except asyncio.TimeoutError as exc:
+                raise StreamNotFoundError("anime-dl-core превысил таймаут извлечения") from exc
 
         if not isinstance(res, dict) or not res.get("url"):
             raise StreamNotFoundError("anime-dl-core не вернул поток")
@@ -2241,6 +2263,12 @@ class OnlineExtractorsProvider(BaseMediaProvider):
             for p in (ctx.preferred_voiceovers or [])
         )
 
+        has_direct_adl_url = bool(
+            ctx.external_episode_id and str(ctx.external_episode_id).startswith(("http://", "https://"))
+        )
+        has_direct_adl_url = bool(
+            ctx.external_episode_id and str(ctx.external_episode_id).startswith(("http://", "https://"))
+        )
         last_err: Exception | None = None
         client = self._require_http_client(cfg)
         owns = self._owns_http_client(client)
@@ -2253,7 +2281,7 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                             return await self._resolve_with_hdrezka(client, ctx, rezka_mirrors)
                         except Exception as exc:
                             last_err = exc
-                    if enable_adl and self._get_anime_dl() is not None:
+                    if enable_adl and has_direct_adl_url and self._get_anime_dl() is not None:
                         try:
                             return await self._resolve_with_anime_dl_core(ctx)
                         except Exception as exc:
@@ -2274,7 +2302,7 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                                 raise
                             last_err = exc
 
-                    if enable_adl:
+                    if enable_adl and has_direct_adl_url:
                         try:
                             return await self._resolve_with_anime_dl_core(ctx)
                         except Exception as exc:
@@ -2293,7 +2321,7 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                     except Exception as exc:
                         last_err = exc
 
-                if enable_adl and self._get_anime_dl() is not None:
+                if enable_adl and has_direct_adl_url and self._get_anime_dl() is not None:
                     try:
                         return await self._resolve_with_anime_dl_core(ctx)
                     except Exception as exc:

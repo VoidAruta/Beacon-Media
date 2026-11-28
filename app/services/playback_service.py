@@ -1,4 +1,4 @@
-"""Playback resolution service: direct-link default, mixed-codec proxy fallback, multi-source waterfall & prefetch cache."""
+"""Playback resolution service: direct-link default, mixed-codec proxy fallback, multi-source waterfall & auto torrent fallback."""
 from __future__ import annotations
 
 import asyncio
@@ -8,7 +8,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urlparse
 
 import httpx
@@ -29,6 +29,7 @@ from app.providers.base import (
     PlaybackContextDTO,
     ProviderError,
     ResolvedStreamDTO,
+    has_russian_audio_marker,
     is_tv_incompatible_release,
 )
 from app.providers.metadata_catalog import (
@@ -234,6 +235,235 @@ def _format_playback_urls(
     client_headers = dict(upstream_headers or {})
     client_headers.setdefault("User-Agent", "BeaconMedia/1.0")
     return upstream_url, fallback_upstream_url, client_headers
+
+
+def _score_torrent_item(
+    item: dict[str, Any],
+    *,
+    preferred_voiceovers: list[str],
+    target_height: int,
+    prefer_orig_no_subs: bool,
+) -> tuple[int, int, int, int, int]:
+    seeders = int(item.get("seeders") or 0)
+    alive_flag = 1 if seeders > 0 else 0
+    h = int(item.get("resolution_height") or 720)
+    audio_tags = [str(t) for t in (item.get("audio_tags") or [])]
+    blob = f"{item.get('title') or ''} {' '.join(audio_tags)} {item.get('tracker') or ''}".casefold()
+
+    voice_score = 0
+    for idx, pv in enumerate(preferred_voiceovers):
+        if pv and pv.casefold() in blob:
+            voice_score = 100 + max(0, len(preferred_voiceovers) - idx)
+            break
+    if voice_score == 0:
+        if prefer_orig_no_subs and bool(item.get("is_raw_original")):
+            voice_score = 80
+        elif not prefer_orig_no_subs and has_russian_audio_marker(blob):
+            voice_score = 50
+
+    if target_height <= 720:
+        res_rank = 4 if h == 720 else (3 if h == 480 else (2 if h == 1080 else 1))
+    else:
+        res_rank = 4 if h == 1080 else (3 if h == 720 else (2 if h == 2160 else 1))
+
+    return (alive_flag, voice_score, res_rank, min(seeders, 5000), h)
+
+
+def _build_torrent_quality_variants(
+    scored_items: list[dict[str, Any]],
+    *,
+    active_hash: str | None,
+    season: int | None,
+    episode: int | None,
+) -> list[dict[str, Any]]:
+    by_height: dict[int, dict[str, Any]] = {}
+    for it in scored_items:
+        if int(it.get("seeders") or 0) <= 0:
+            continue
+        h = int(it.get("resolution_height") or 720)
+        if h not in (2160, 1080, 720, 480):
+            h = 2160 if h >= 2160 else (1080 if h >= 1080 else (720 if h >= 720 else 480))
+        if h not in by_height:
+            by_height[h] = it
+        if len(by_height) >= 4:
+            break
+
+    variants: list[dict[str, Any]] = []
+    for h in sorted(by_height.keys(), reverse=True):
+        cand = by_height[h]
+        ih = str(cand.get("info_hash") or "").strip().lower()
+        link = str(cand.get("link") or cand.get("magnet") or cand.get("torrent_url") or "").strip()
+        if not link:
+            continue
+        audio_tags = [str(t) for t in (cand.get("audio_tags") or []) if str(t).strip()]
+        label = "4K (2160p)" if h >= 2160 else f"{h}p"
+        variants.append(
+            {
+                "label": label,
+                "quality": str(cand.get("quality") or label),
+                "resolution_height": h,
+                "height": h,
+                "info_hash": ih or None,
+                "magnet": cand.get("magnet"),
+                "link": link,
+                "file_idx": cand.get("file_idx"),
+                "seeders": int(cand.get("seeders") or 0),
+                "size_label": str(cand.get("size_label") or ""),
+                "audio_label": ", ".join(audio_tags[:2]) or str(cand.get("tracker") or cand.get("source_name") or "Torrent"),
+                "source_name": str(cand.get("source_name") or ""),
+                "title": str(cand.get("title") or ""),
+                "season": season,
+                "episode": episode,
+                "is_active": bool(active_hash and ih and ih == active_hash),
+            }
+        )
+    return variants
+
+
+async def _try_auto_torrent_fallback(
+    db: Database,
+    registry: ProviderRegistry,
+    *,
+    title_row: Mapping[str, Any],
+    ep_row: Mapping[str, Any],
+    ui_mode: str,
+    require_tv_compat: bool,
+    effective_height: int,
+    studios: list[str],
+    prefer_anime_orig: bool,
+) -> dict[str, Any] | None:
+    """When direct HTTP extractors fail, search live torrents and start best match via TorrServer."""
+    from app.services.torrserver import (
+        TorrentResolverService,
+        get_torrserver_config,
+        resolve_torrent_with_torrserver,
+    )
+
+    ts_cfg = await get_torrserver_config(db)
+    ts_url = str(ts_cfg.get("url") or "").strip()
+    if not ts_url:
+        return None
+
+    is_series = str(title_row["type"] or "") != "MOVIE"
+    season_num = int(ep_row["season_number"] or 1) if is_series else None
+    ep_num = int(ep_row["episode_number"] or 1) if is_series else None
+
+    try:
+        search_res = await TorrentResolverService.search_for_title(
+            db,
+            registry,
+            title_row=title_row,
+            season=season_num,
+            episode=ep_num,
+            timeout_sec=10.0,
+            limit=40,
+        )
+    except Exception as exc:
+        logger.warning("Auto-torrent fallback search failed for %s: %s", title_row["title_id"], exc)
+        return None
+
+    raw_items = [it for it in (search_res.get("items") or []) if isinstance(it, dict)]
+    live_items = [it for it in raw_items if int(it.get("seeders") or 0) > 0]
+    if not live_items:
+        return None
+
+    pool = live_items
+    if require_tv_compat:
+        compat_pool = [
+            it
+            for it in live_items
+            if not is_tv_incompatible_release(str(it.get("title") or ""), max_height=effective_height)
+            and int(it.get("resolution_height") or 720) <= effective_height
+        ]
+        if compat_pool:
+            pool = compat_pool
+
+    scored_items = sorted(
+        pool,
+        key=lambda it: _score_torrent_item(
+            it,
+            preferred_voiceovers=studios,
+            target_height=effective_height,
+            prefer_orig_no_subs=prefer_anime_orig,
+        ),
+        reverse=True,
+    )
+
+    resolved_ts: dict[str, Any] | None = None
+    chosen_item: dict[str, Any] | None = None
+    for cand in scored_items[:2]:
+        link = str(cand.get("link") or cand.get("magnet") or cand.get("torrent_url") or "").strip()
+        if not link:
+            continue
+        try:
+            resolved_ts = await resolve_torrent_with_torrserver(
+                db,
+                link=link,
+                title=str(cand.get("title") or title_row["title"]),
+                poster=title_row["poster_url"] if "poster_url" in title_row.keys() else None,
+                season=season_num,
+                episode=ep_num,
+                file_idx=cand.get("file_idx"),
+                probe_duration=True,
+            )
+            chosen_item = cand
+            break
+        except Exception as exc:
+            logger.warning("Auto-torrent TorrServer resolve failed for %s: %s", link[:60], exc)
+            continue
+
+    if resolved_ts is None or chosen_item is None:
+        return None
+
+    active_hash = str(resolved_ts.get("info_hash") or "").strip().lower() or None
+    parsed_host = (urlparse(ts_url).hostname or "").strip().lower()
+    is_local_ts = parsed_host in ("127.0.0.1", "localhost", "::1")
+    is_mkv = bool(resolved_ts.get("is_mkv"))
+    ffmpeg_ok = bool(resolved_ts.get("ffmpeg_available"))
+
+    if is_mkv and ffmpeg_ok and ui_mode == "web_full" and resolved_ts.get("remux_url"):
+        play_url = str(resolved_ts["remux_url"])
+        fallback_play_url = str(resolved_ts["proxy_stream_url"])
+        fmt_out = "MP4"
+    elif is_local_ts and resolved_ts.get("proxy_stream_url"):
+        play_url = str(resolved_ts["proxy_stream_url"])
+        fallback_play_url = str(resolved_ts["remux_url"]) if (is_mkv and ffmpeg_ok and resolved_ts.get("remux_url")) else None
+        fmt_out = "MP4"
+    else:
+        play_url = str(resolved_ts["stream_url"])
+        fallback_play_url = str(resolved_ts["proxy_stream_url"])
+        fmt_out = "MP4"
+
+    tags = [str(t) for t in (chosen_item.get("audio_tags") or []) if str(t).strip()]
+    studio_label = ", ".join(tags[:2]) or str(chosen_item.get("tracker") or chosen_item.get("source_name") or "Torrent")
+    res_height = int(chosen_item.get("resolution_height") or effective_height)
+    quality_variants = _build_torrent_quality_variants(
+        scored_items,
+        active_hash=active_hash,
+        season=season_num,
+        episode=ep_num,
+    )
+
+    dto = ResolvedStreamDTO(
+        upstream_url=play_url,
+        fallback_upstream_url=fallback_play_url,
+        format=fmt_out,  # type: ignore[arg-type]
+        resolution_height=res_height,
+        audio_label=studio_label,
+        studio_name=studio_label,
+        audio_type="ORIGINAL" if bool(chosen_item.get("is_raw_original")) else "DUB",
+        http_headers={},
+        use_proxy=False,
+    )
+    return {
+        "dto": dto,
+        "winning_source_id": str(chosen_item.get("source_id") or "torrserver"),
+        "stream_url": play_url,
+        "fallback_url": fallback_play_url,
+        "duration_sec": int(resolved_ts.get("duration_sec") or 0),
+        "quality_variants": quality_variants,
+        "alternative_streams": quality_variants,
+    }
 
 
 class PlaybackService:
@@ -462,7 +692,7 @@ class PlaybackService:
         playable_sources_tried = 0
         resolved: ResolvedStreamDTO | None = None
         winning_source_id: str | None = None
-        per_source_timeout = float(getattr(settings, "provider_resolve_timeout_sec", 6.5))
+        per_source_timeout = float(getattr(settings, "provider_resolve_timeout_sec", 15.0))
 
         for src in source_rows:
             src_id = str(src["source_id"])
@@ -470,6 +700,12 @@ class PlaybackService:
             provider = registry.get(pkey)
             if provider is None or provider.is_metadata_only:
                 continue
+            if pkey == "stremio_addon":
+                blob = f"{src_id} {src['name'] or ''} {src['base_url'] or ''} {src['config_json'] or ''}".lower()
+                if "torrentio" in blob and not any(
+                    kw in blob for kw in ("realdebrid", "alldebrid", "premiumize", "torbox", "debrid")
+                ):
+                    continue
             playable_sources_tried += 1
 
             src_cfg = _parse_config_json(src["config_json"])
@@ -574,6 +810,29 @@ class PlaybackService:
             winning_source_id = src_id
             break
 
+        # 3. Auto-fallback to best live torrent via TorrServer when direct HTTP extractors fail
+        torrent_duration_sec = 0
+        quality_variants: list[dict[str, Any]] = []
+        alternative_streams: list[dict[str, Any]] = []
+        if resolved is None or winning_source_id is None:
+            torrent_fallback = await _try_auto_torrent_fallback(
+                db,
+                registry,
+                title_row=title_row,
+                ep_row=ep_row,
+                ui_mode=ui_mode,
+                require_tv_compat=require_tv_compat,
+                effective_height=effective_height,
+                studios=studios,
+                prefer_anime_orig=prefer_anime_orig,
+            )
+            if torrent_fallback is not None:
+                resolved = torrent_fallback["dto"]
+                winning_source_id = torrent_fallback["winning_source_id"]
+                torrent_duration_sec = int(torrent_fallback.get("duration_sec") or 0)
+                quality_variants = list(torrent_fallback.get("quality_variants") or [])
+                alternative_streams = list(torrent_fallback.get("alternative_streams") or [])
+
         if resolved is None or winning_source_id is None:
             if playable_sources_tried > 0:
                 try:
@@ -616,6 +875,15 @@ class PlaybackService:
             await upsert_title_external_ids(
                 db, title_id, **resolved.external_id_updates
             )
+
+        if torrent_duration_sec > 15 and int(ep_row["duration_sec"] or 0) <= 15:
+            try:
+                await db.execute(
+                    "UPDATE episodes SET duration_sec = ?, updated_at = ? WHERE title_id = ? AND episode_id = ?",
+                    (torrent_duration_sec, now_str, title_id, episode_id),
+                )
+            except Exception:
+                pass
 
         if (
             resolved.intro_start_sec is not None
@@ -700,6 +968,9 @@ class PlaybackService:
             "expires_str": expires_str,
             "cache_hit": False,
             "prefer_anime_original_no_subs": prefer_anime_orig,
+            "duration_sec": torrent_duration_sec or int(ep_row["duration_sec"] or 0),
+            "quality_variants": quality_variants,
+            "alternative_streams": alternative_streams,
         }
 
     @staticmethod
@@ -782,6 +1053,7 @@ class PlaybackService:
                     is_new_season_transition=is_new_season,
                 )
 
+        eff_dur = int(bundle.get("duration_sec") or 0) or int(ep_row["duration_sec"] or 0)
         return PlaybackResolveResponse(
             stream_id=bundle["stream_id"],
             title_id=req.title_id,
@@ -795,7 +1067,7 @@ class PlaybackService:
             audio_label=resolved.audio_label,
             http_headers=bundle["client_headers"],
             expires_at=bundle["expires_str"],
-            duration_sec=int(ep_row["duration_sec"] or 0),
+            duration_sec=eff_dur,
             resume_position_sec=resume_sec,
             credits_start_sec=(
                 int(ep_row["credits_start_sec"])
@@ -805,6 +1077,8 @@ class PlaybackService:
             is_season_finale=is_season_finale,
             is_series_finale=is_series_finale,
             next_episode=next_episode,
+            quality_variants=list(bundle.get("quality_variants") or []),
+            alternative_streams=list(bundle.get("alternative_streams") or []),
         )
 
 

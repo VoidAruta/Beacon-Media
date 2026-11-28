@@ -44,7 +44,7 @@ class Settings:
     # Streaming proxy, provider waterfall & SSRF guard
     proxy_chunk_size: int = 65536  # 64 KB streaming chunks
     allow_private_upstream: bool = False
-    provider_resolve_timeout_sec: float = 6.5
+    provider_resolve_timeout_sec: float = 15.0
     live_search_timeout_sec: float = 3.8
     federated_search_timeout_sec: float = 3.8
     catalog_sync_batch_limit: int = 25
