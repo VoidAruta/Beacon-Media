@@ -19,6 +19,9 @@ import type {
   ProfileHistoryData,
   ProviderSearchStatus,
   ProviderTypeMeta,
+  ProxyMode,
+  ProxyProfile,
+  ProxyTestResult,
   ResolvedPlayback,
   SourceSyncResult,
   SourceTestResult,
@@ -27,6 +30,7 @@ import type {
   SystemMetrics,
   TitleDetail,
   TitlePlaybackPref,
+  TitleStreamsInfo,
   TvCategoryInfo,
   TvChannelInfo,
   TvPlaylistInfo,
@@ -154,6 +158,19 @@ export const KIND_LABELS: Record<string, string> = {
   DONGHUA: 'Донхуа',
   DORAMA: 'Дорамы',
 };
+
+export function getProxiedPosterUrl(
+  src: string | null | undefined,
+  size: 'w342' | 'w500' | 'w780' | 'original' = 'w342',
+): string | null {
+  if (!src) return null;
+  const trimmed = src.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/api/web/v1/media/poster')) return trimmed;
+  if (!/^https?:\/\//i.test(trimmed)) return trimmed;
+  const sp = new URLSearchParams({ url: trimmed, size });
+  return `/api/web/v1/media/poster?${sp.toString()}`;
+}
 
 export const api = {
   // Auth
@@ -336,6 +353,9 @@ export const api = {
     stream_priority?: number;
     enabled?: boolean;
     config?: Record<string, unknown>;
+    proxy_mode?: ProxyMode;
+    proxy_profile_id?: string | null;
+    proxy_media?: boolean;
   }) =>
     requestJson<MediaSourceInfo>('/api/web/v1/sources', {
       method: 'POST',
@@ -355,10 +375,40 @@ export const api = {
       fallback_urls: string[];
       rezka_fallback_urls: string[];
       config: Record<string, unknown>;
+      proxy_mode: ProxyMode;
+      proxy_profile_id: string | null;
+      proxy_media: boolean;
     }>,
   ) =>
     requestJson<MediaSourceInfo>(`/api/web/v1/sources/${encodeURIComponent(sourceId)}`, {
       method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  // Network & Proxy Profiles (Split-Routing)
+  getProxies: () =>
+    requestJson<{ proxies: ProxyProfile[] }>('/api/web/v1/network/proxies'),
+  createProxy: (body: { name: string; proxy_url: string; is_default?: boolean }) =>
+    requestJson<ProxyProfile>('/api/web/v1/network/proxies', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateProxy: (
+    proxyId: string,
+    body: Partial<{ name: string; proxy_url: string; is_default: boolean }>,
+  ) =>
+    requestJson<ProxyProfile>(`/api/web/v1/network/proxies/${encodeURIComponent(proxyId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteProxy: (proxyId: string) =>
+    requestJson<{ deleted: boolean; id: string }>(
+      `/api/web/v1/network/proxies/${encodeURIComponent(proxyId)}`,
+      { method: 'DELETE' },
+    ),
+  testProxy: (body: { proxy_id?: string; proxy_url?: string }) =>
+    requestJson<ProxyTestResult>('/api/web/v1/network/proxies/test', {
+      method: 'POST',
       body: JSON.stringify(body),
     }),
   deleteSource: (sourceId: string) =>
@@ -532,6 +582,12 @@ export const api = {
     const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
     return requestJson<TitleDetail>(
       `/api/web/v1/cinema/titles/by-ref/${encodeURIComponent(source)}/${encodeURIComponent(externalId)}${qs}`,
+    );
+  },
+  getCinemaTitleStreams: (titleId: string, profileId?: string) => {
+    const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
+    return requestJson<TitleStreamsInfo>(
+      `/api/web/v1/cinema/titles/${encodeURIComponent(titleId)}/streams${qs}`,
     );
   },
   getCinemaCalendar: (profileId?: string) => {

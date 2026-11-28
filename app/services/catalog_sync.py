@@ -20,6 +20,7 @@ from app.core.content_filter import (
     should_ingest_title,
 )
 from app.core.errors import ApiError
+from app.core.proxy_router import resolve_source_proxy_policy
 from app.core.time_utils import now_iso
 from app.db.connection import Database
 from app.media.image_cache import ImageCacheService
@@ -298,7 +299,7 @@ def serialize_federated_card(
     primary_source_id = str(s.get("source_id") or (sources[0]["source_id"] if sources else ""))
     primary_provider_key = str(s.get("provider_key") or (sources[0]["provider_key"] if sources else ""))
     orig_lang = infer_original_language(
-        s.get("original_language") or dto.original_language,
+        original_language=s.get("original_language") or dto.original_language,
         content_kind=dto.content_kind,
         country_label=dto.country_label,
     )
@@ -781,6 +782,7 @@ async def federated_search_titles(
         tasks = []
         for src, provider, cfg, _src_kinds in active:
             base_url = str(src["base_url"]) if src["base_url"] else None
+            proxy_policy = await resolve_source_proxy_policy(db, src)
             tasks.append(
                 asyncio.wait_for(
                     provider.search_catalog(
@@ -788,7 +790,11 @@ async def federated_search_titles(
                         search_kind,
                         limit=cap,
                         base_url=base_url,
-                        config={**cfg, "content_filter": content_filter},
+                        config={
+                            **cfg,
+                            "content_filter": content_filter,
+                            "_proxy_policy": proxy_policy.to_config_dict(),
+                        },
                     ),
                     timeout=timeout_sec,
                 )
@@ -977,6 +983,7 @@ async def federated_fetch_catalog_page(
         tasks = []
         for src, provider, cfg, _sk in active:
             base_url = str(src["base_url"]) if src["base_url"] else None
+            proxy_policy = await resolve_source_proxy_policy(db, src)
             tasks.append(
                 asyncio.wait_for(
                     provider.fetch_catalog(
@@ -984,7 +991,11 @@ async def federated_fetch_catalog_page(
                         per_provider_cap,
                         page=req_page,
                         base_url=base_url,
-                        config={**cfg, "content_filter": content_filter},
+                        config={
+                            **cfg,
+                            "content_filter": content_filter,
+                            "_proxy_policy": proxy_policy.to_config_dict(),
+                        },
                     ),
                     timeout=timeout_sec,
                 )
@@ -1152,6 +1163,7 @@ async def hydrate_title_by_ref(
     *,
     source: str,
     external_id: str,
+    allow_network: bool = True,
 ) -> str | None:
     """Resolve /title/:source/:externalId locally (titles / title_external_ids / transient),
     and if still missing from SQLite, hydrate it automatically from TMDB / Shikimori / AniLiberty."""
@@ -1242,6 +1254,9 @@ async def hydrate_title_by_ref(
                     return mat
 
     # 5. Hydrate directly from external provider (TMDB / Shikimori / AniLiberty) and persist to SQLite
+    if not allow_network:
+        return None
+
     target_provider_key: str | None = None
     default_source_id: str | None = None
     default_source_name: str = src_raw
@@ -1438,6 +1453,8 @@ async def sync_source_catalog(
 
     base_url = str(src_row["base_url"]) if src_row["base_url"] else None
     cfg = _parse_json_dict(src_row["config_json"])
+    proxy_policy = await resolve_source_proxy_policy(db, src_row)
+    cfg = {**cfg, "_proxy_policy": proxy_policy.to_config_dict()}
     kinds = content_kinds or _parse_json_list(src_row["content_kinds_json"])
     batch_limit = clamp_catalog_limit(limit)
 

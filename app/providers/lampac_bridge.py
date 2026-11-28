@@ -250,8 +250,8 @@ class LampacBridgeProvider(BaseMediaProvider):
         params: dict[str, Any] = {"rjson": "true", "page": max(1, page)}
         if cfg.get("token"):
             params["token"] = str(cfg["token"])
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(cfg)
+        owns = self._owns_http_client(client)
         try:
             resp = await client.get(f"{base}{cat_ep}", params=params, timeout=5.0)
             if resp.status_code >= 400:
@@ -297,8 +297,8 @@ class LampacBridgeProvider(BaseMediaProvider):
         if cfg.get("token"):
             params["token"] = str(cfg["token"])
 
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(cfg)
+        owns = self._owns_http_client(client)
         try:
             resp = await client.get(
                 f"{base}{ep}",
@@ -371,8 +371,8 @@ class LampacBridgeProvider(BaseMediaProvider):
             params["token"] = token
 
         headers = {"Accept": "application/json", "User-Agent": "BeaconMedia/1.0"}
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(ctx.source_config)
+        owns = self._owns_http_client(client)
         try:
             resp = await client.get(target_url, params=params, headers=headers)
             if resp.status_code in (401, 403):
@@ -456,8 +456,8 @@ class LampacBridgeProvider(BaseMediaProvider):
         url = (base_url or cfg.get("lampac_url") or "").strip().rstrip("/")
         if not url:
             return {"ok": False, "ping_ms": None, "message": "Не указан URL инстанса Lampac"}
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(cfg)
+        owns = self._owns_http_client(client)
         started = time.perf_counter()
         try:
             resp = await client.get(f"{url}/", timeout=5.0)

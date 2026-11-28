@@ -13,7 +13,7 @@ export type CinemaSection =
 
 export type YearRangePreset = 'all' | '2020_2026' | '2010_2019' | 'before_2010';
 export type CatalogSort = 'new' | 'popular' | 'rating';
-export type SettingsSection = 'devices' | 'profiles' | 'content' | 'cache';
+export type SettingsSection = 'devices' | 'profiles' | 'content' | 'network' | 'cache';
 
 export interface CatalogQueryState {
   tab: CinemaSection;
@@ -74,7 +74,13 @@ const VALID_LIST_TABS = new Set<Exclude<WebListStatus, 'NONE'>>([
 ]);
 
 const VALID_CURATOR_TABS = new Set<CuratorTab>(['remote', 'profile', 'tv', 'sources']);
-const VALID_SETTINGS_SECTIONS = new Set<SettingsSection>(['devices', 'profiles', 'content', 'cache']);
+const VALID_SETTINGS_SECTIONS = new Set<SettingsSection>([
+  'devices',
+  'profiles',
+  'content',
+  'network',
+  'cache',
+]);
 
 export function defaultCatalogQuery(): CatalogQueryState {
   return {

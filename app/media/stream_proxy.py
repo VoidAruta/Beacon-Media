@@ -16,10 +16,12 @@ from typing import Any, AsyncIterator, Callable
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import Response, StreamingResponse
 
+from app.api.web_v1.auth import require_web_auth
 from app.core.errors import ApiError
+from app.core.proxy_router import ProxyRoutePolicy, resolve_source_proxy_policy
 from app.core.time_utils import to_iso_utc, utc_now
 
 logger = logging.getLogger("beacon.proxy")
@@ -498,6 +500,9 @@ async def _re_resolve_stream_cache(
     )
     ext_ids = await get_title_external_ids(db, str(cache_row["title_id"]))
 
+    proxy_policy = await resolve_source_proxy_policy(db, src_row)
+    cfg["_proxy_policy"] = proxy_policy.to_config_dict()
+
     try:
         if title_row is not None and ep_row is not None:
             ctx = PlaybackContextDTO(
@@ -581,6 +586,31 @@ def _extract_headers(headers_json: str | None, client_range: str | None = None) 
     return headers
 
 
+async def _get_stream_http_client(
+    request: Request,
+    source_id: str | None,
+) -> tuple[Any, ProxyRoutePolicy]:
+    """Use proxy for video traffic ONLY when source.proxy_media is explicitly enabled."""
+    db = request.app.state.db
+    direct_client: httpx.AsyncClient = request.app.state.http_client
+    proxy_manager = getattr(request.app.state, "proxy_manager", None)
+    policy = await resolve_source_proxy_policy(db, source_id)
+    if (
+        proxy_manager is not None
+        and policy.proxy_media
+        and policy.proxy_url
+    ):
+        effective_mode = policy.proxy_mode if policy.proxy_mode in ("proxy", "auto_fallback") else "proxy"
+        media_policy = ProxyRoutePolicy(
+            proxy_mode=effective_mode,
+            proxy_url=policy.proxy_url,
+            proxy_profile_id=policy.proxy_profile_id,
+            proxy_media=True,
+        )
+        return proxy_manager.get_routed_client(media_policy), media_policy
+    return direct_client, ProxyRoutePolicy(proxy_mode="direct", proxy_media=False)
+
+
 @router.get("/proxy/hls/{stream_id}/seg")
 async def proxy_hls_segment(
     stream_id: str,
@@ -594,7 +624,6 @@ async def proxy_hls_segment(
 
     db = request.app.state.db
     settings = request.app.state.settings
-    http_client: httpx.AsyncClient = request.app.state.http_client
 
     cache_row = await db.fetchone(
         "SELECT * FROM stream_cache WHERE stream_id = ?",
@@ -602,6 +631,8 @@ async def proxy_hls_segment(
     )
     if cache_row is None:
         raise ApiError(404, "STREAM_NOT_FOUND", f"Stream '{stream_id}' not found")
+
+    http_client, _media_policy = await _get_stream_http_client(request, cache_row["source_id"])
 
     upstream_headers = _extract_headers(
         cache_row["upstream_headers_json"],
@@ -646,7 +677,6 @@ async def proxy_hls_entry(
 ) -> Response:
     db = request.app.state.db
     settings = request.app.state.settings
-    http_client: httpx.AsyncClient = request.app.state.http_client
 
     row = await db.fetchone(
         "SELECT * FROM stream_cache WHERE stream_id = ?",
@@ -655,6 +685,7 @@ async def proxy_hls_entry(
     if row is None:
         raise ApiError(404, "STREAM_NOT_FOUND", f"Stream '{stream_id}' not found")
     cache = dict(row)
+    http_client, _media_policy = await _get_stream_http_client(request, cache.get("source_id"))
 
     # Determine requested height from path (e.g. 1080p.m3u8, 720p.m3u8, 480p.m3u8)
     m = HEIGHT_FROM_PATH_RE.search(path)
@@ -762,6 +793,22 @@ async def proxy_hls_entry(
         )
 
     raise ApiError(410, "STREAM_EXPIRED", "Upstream stream expired", retryable=True, retry_after_sec=3)
+
+
+@router.get("/api/web/v1/stream/proxy", dependencies=[Depends(require_web_auth)])
+async def web_stream_proxy(
+    request: Request,
+    stream_id: str = Query(..., min_length=2),
+    path: str = Query(default="1080p.m3u8"),
+    u: str | None = Query(default=None),
+    sig: str | None = Query(default=None),
+) -> Response:
+    """Web stream proxy wrapper enforcing source.proxy_media routing without altering /proxy/hls/*."""
+    if u is not None or sig is not None:
+        if not u or not sig:
+            raise ApiError(400, "INVALID_PROXY_TARGET", "Both 'u' and 'sig' are required for segment proxy")
+        return await proxy_hls_segment(stream_id=stream_id, request=request, u=u, sig=sig)
+    return await proxy_hls_entry(stream_id=stream_id, path=path, request=request)
 
 
 @router.get("/proxy/tv/{channel_id}/seg")

@@ -14,13 +14,20 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatDuration, KIND_LABELS, LIST_STATUS_LABELS } from '../lib/api';
-import type { MatchCandidate, TitleCard, TitleDetail, WebListStatus } from '../types';
+import type {
+  MatchCandidate,
+  TitleCard,
+  TitleDetail,
+  TitleStreamsInfo,
+  WebListStatus,
+} from '../types';
 import { PosterImage } from './PosterImage';
 
 export interface TitleRouteTarget {
   titleId?: string;
   source?: string;
   externalId?: string;
+  initialCard?: TitleCard;
 }
 
 interface TitleDetailPageProps {
@@ -60,6 +67,8 @@ export function TitleDetailPage({
   onListChanged,
 }: TitleDetailPageProps) {
   const [detail, setDetail] = useState<TitleDetail | null>(null);
+  const [streamsInfo, setStreamsInfo] = useState<TitleStreamsInfo | null>(null);
+  const [streamsLoading, setStreamsLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [activeSeason, setActiveSeason] = useState<number>(1);
@@ -76,6 +85,22 @@ export function TitleDetailPage({
   const [matchSaving, setMatchSaving] = useState(false);
   const [matchBanner, setMatchBanner] = useState<string | null>(null);
 
+  const loadStreams = useCallback(
+    async (tid: string) => {
+      setStreamsLoading(true);
+      try {
+        const info = await api.getCinemaTitleStreams(tid, profileId);
+        setStreamsInfo(info);
+        return info;
+      } catch {
+        return null;
+      } finally {
+        setStreamsLoading(false);
+      }
+    },
+    [profileId],
+  );
+
   const reloadDetail = useCallback(async () => {
     let d: TitleDetail;
     if (target.titleId) {
@@ -91,15 +116,28 @@ export function TitleDetailPage({
 
   useEffect(() => {
     let active = true;
+    setDetail(null);
+    setStreamsInfo(null);
     setLoading(true);
     setLoadError(null);
     setMatcherOpen(false);
     setMatchBanner(null);
     window.scrollTo({ top: 0, behavior: 'auto' });
 
+    // Independent request #2: fetch streams/voiceovers in parallel immediately when titleId is known
+    let parallelStreamsStarted = false;
+    if (target.titleId) {
+      parallelStreamsStarted = true;
+      void loadStreams(target.titleId);
+    }
+
+    // Independent request #1: fetch full metadata, episodes, and related titles
     reloadDetail()
       .then((d) => {
         if (!active) return;
+        if (!parallelStreamsStarted && d.title_id) {
+          void loadStreams(d.title_id);
+        }
         if (d.seasons.length > 0) {
           setActiveSeason((prev) =>
             d.seasons.some((s) => s.season_number === prev) ? prev : d.seasons[0].season_number,
@@ -156,7 +194,7 @@ export function TitleDetailPage({
     return () => {
       active = false;
     };
-  }, [reloadDetail]);
+  }, [reloadDetail, loadStreams, target.titleId, profileId]);
 
   const hasActiveDownloads = Boolean(
     detail?.seasons.some((s) =>
@@ -285,7 +323,9 @@ export function TitleDetailPage({
     }
   }
 
-  if (loading) {
+  const previewCard = detail ?? target.initialCard ?? null;
+
+  if (loading && !previewCard) {
     return (
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12 space-y-6">
         <button
@@ -296,12 +336,20 @@ export function TitleDetailPage({
           <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
           <span>Назад к каталогу</span>
         </button>
-        <div className="py-16 text-center text-sm text-slate-400">Загрузка страницы тайтла...</div>
+        <div className="flex flex-col md:flex-row gap-6 animate-pulse">
+          <div className="w-40 md:w-52 aspect-[2/3] rounded-2xl bg-[#181C23] border border-white/[0.06]" />
+          <div className="flex-1 space-y-4 pt-4">
+            <div className="h-4 w-48 rounded bg-white/[0.07]" />
+            <div className="h-10 w-2/3 rounded bg-white/[0.08]" />
+            <div className="h-4 w-1/2 rounded bg-white/[0.06]" />
+            <div className="h-11 w-44 rounded-xl bg-white/[0.08]" />
+          </div>
+        </div>
       </div>
     );
   }
 
-  if (loadError || !detail) {
+  if (loadError && !detail) {
     return (
       <div className="max-w-3xl mx-auto px-4 sm:px-6 py-12 space-y-4">
         <button
@@ -320,16 +368,29 @@ export function TitleDetailPage({
     );
   }
 
-  const seasonObj = detail.seasons.find((s) => s.season_number === activeSeason) || detail.seasons[0];
-  const primaryEpisode =
-    detail.seasons
-      .flatMap((s) => s.episodes)
-      .find((e) => e.episode_id === (detail.new_episode_id || detail.current_episode_id)) ||
-    detail.seasons[0]?.episodes[0];
+  if (!previewCard) {
+    return null;
+  }
+
+  const effectiveStudios =
+    streamsInfo && streamsInfo.available_studios.length > 0
+      ? streamsInfo.available_studios
+      : detail?.available_studios || [];
+  const effectivePlayableStatus =
+    streamsInfo?.playable_status || detail?.playable_status || previewCard.playable_status;
+  const seasonObj = detail
+    ? detail.seasons.find((s) => s.season_number === activeSeason) || detail.seasons[0]
+    : undefined;
+  const primaryEpisode = detail
+    ? detail.seasons
+        .flatMap((s) => s.episodes)
+        .find((e) => e.episode_id === (detail.new_episode_id || detail.current_episode_id)) ||
+      detail.seasons[0]?.episodes[0]
+    : undefined;
   const hasResume = Boolean(
-    primaryEpisode && (primaryEpisode.position_sec > 15 || detail.watch_state === 'IN_PROGRESS'),
+    primaryEpisode && (primaryEpisode.position_sec > 15 || previewCard.watch_state === 'IN_PROGRESS'),
   );
-  const matchInfo = detail.match_info;
+  const matchInfo = streamsInfo?.match_info || detail?.match_info;
   const matchedLabel = matchInfo?.label || null;
   const matchedSourceLabel = matchInfo?.source ? SOURCE_LABELS[matchInfo.source] || matchInfo.source : null;
   const matchedConfPct =
@@ -337,12 +398,13 @@ export function TitleDetailPage({
 
   return (
     <div className="pb-16">
-      {/* Wide Backdrop Hero Banner (Seanime / Stremio Web aesthetic) */}
+      {/* Wide Backdrop Hero Banner (Optimistic Instant Render) */}
       <section className="relative overflow-hidden border-b border-white/[0.08] bg-[#0F1115]">
         <div className="absolute inset-0">
           <PosterImage
-            src={detail.backdrop_url || detail.poster_url}
+            src={previewCard.backdrop_url || previewCard.poster_url}
             alt=""
+            size="w780"
             className="w-full h-full object-cover scale-105 opacity-35"
           />
           <div className="absolute inset-0 bg-gradient-to-t from-[#0F1115] via-[#0F1115]/80 to-[#0F1115]/45" />
@@ -361,7 +423,7 @@ export function TitleDetailPage({
               <span>Назад к каталогу</span>
             </button>
 
-            {detail.source_name && (
+            {detail?.source_name && (
               <span className="text-xs text-slate-400 truncate">
                 Каталог: {detail.source_name}
               </span>
@@ -371,8 +433,9 @@ export function TitleDetailPage({
           {/* Poster + Headline + Primary Actions */}
           <div className="flex flex-col md:flex-row items-start md:items-end gap-6 lg:gap-8">
             <PosterImage
-              src={detail.poster_url}
-              alt={detail.title}
+              src={previewCard.poster_url}
+              alt={previewCard.title}
+              size="w500"
               className="w-36 sm:w-44 md:w-52 aspect-[2/3] rounded-2xl border border-white/15 shadow-2xl shrink-0"
             />
 
@@ -380,37 +443,37 @@ export function TitleDetailPage({
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-300">
                   <span className="font-mono tabular-nums text-[#F2B84B] font-semibold">
-                    ★ {detail.rating.toFixed(1)}
+                    ★ {previewCard.rating.toFixed(1)}
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">{detail.year}</span>
+                  <span className="tabular-nums">{previewCard.year}</span>
                   <span aria-hidden="true">·</span>
-                  <span>{KIND_LABELS[detail.content_kind] || detail.content_kind}</span>
-                  {detail.country_label && (
+                  <span>{KIND_LABELS[previewCard.content_kind] || previewCard.content_kind}</span>
+                  {previewCard.country_label && (
                     <>
                       <span aria-hidden="true">·</span>
-                      <span>{detail.country_label}</span>
+                      <span>{previewCard.country_label}</span>
                     </>
                   )}
-                  {detail.series_status === 'ONGOING' && (
+                  {previewCard.series_status === 'ONGOING' && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="text-emerald-400 font-medium">Онгоинг</span>
                     </>
                   )}
-                  {detail.episodes_count > 0 && detail.type === 'SERIES' && (
+                  {previewCard.episodes_count > 0 && previewCard.type === 'SERIES' && (
                     <>
                       <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">{detail.episodes_count} сер.</span>
+                      <span className="tabular-nums">{previewCard.episodes_count} сер.</span>
                     </>
                   )}
-                  {detail.playable_status === 'verified' && (
+                  {effectivePlayableStatus === 'verified' && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="text-emerald-400 font-medium">Доступно</span>
                     </>
                   )}
-                  {detail.playable_status === 'unavailable' && (
+                  {effectivePlayableStatus === 'unavailable' && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="text-amber-300/90 font-medium">Поток не найден</span>
@@ -419,23 +482,23 @@ export function TitleDetailPage({
                 </div>
 
                 <h1 className="text-3xl sm:text-4xl lg:text-5xl font-bold text-white tracking-tight leading-tight text-balance">
-                  {detail.title}
+                  {previewCard.title}
                 </h1>
 
-                {(detail.original_title || detail.romaji_title) && (
+                {(previewCard.original_title || previewCard.romaji_title) && (
                   <p className="text-sm text-slate-400 truncate">
-                    {[detail.original_title, detail.romaji_title].filter(Boolean).join(' · ')}
+                    {[previewCard.original_title, previewCard.romaji_title].filter(Boolean).join(' · ')}
                   </p>
                 )}
 
-                {detail.genres_label && (
-                  <p className="text-xs text-slate-300/90 pt-0.5">{detail.genres_label}</p>
+                {previewCard.genres_label && (
+                  <p className="text-xs text-slate-300/90 pt-0.5">{previewCard.genres_label}</p>
                 )}
               </div>
 
               {/* Primary Play CTA + Voiceover Selector */}
               <div className="flex flex-wrap items-center gap-3 pt-1">
-                {primaryEpisode && (
+                {detail && primaryEpisode ? (
                   <button
                     type="button"
                     onClick={() =>
@@ -459,9 +522,14 @@ export function TitleDetailPage({
                         : `Смотреть С${primaryEpisode.season_number}·Э${primaryEpisode.episode_number}`}
                     </span>
                   </button>
-                )}
+                ) : loading ? (
+                  <div className="h-11 px-5 rounded-xl bg-[#181C23] border border-white/10 text-xs text-slate-300 inline-flex items-center gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin text-[#E8A838]" aria-hidden="true" />
+                    <span>Загрузка серий...</span>
+                  </div>
+                ) : null}
 
-                {detail.available_studios.length > 0 ? (
+                {effectiveStudios.length > 0 ? (
                   <div className="flex items-center gap-2">
                     <label htmlFor="page-studio-select" className="text-xs text-slate-400">
                       Озвучка:
@@ -485,7 +553,7 @@ export function TitleDetailPage({
                       }}
                       className="h-11 px-3 rounded-xl bg-[#181C23]/95 border border-white/12 text-sm text-white focus:outline-none focus:border-[#E8A838]"
                     >
-                      {detail.available_studios.map((tr) => (
+                      {effectiveStudios.map((tr) => (
                         <option
                           key={`${tr.studio_name}-${tr.audio_type}`}
                           value={`${tr.studio_name}::${tr.audio_type}`}
@@ -495,11 +563,16 @@ export function TitleDetailPage({
                       ))}
                     </select>
                   </div>
+                ) : streamsLoading || loading ? (
+                  <span className="text-xs text-slate-400 inline-flex items-center gap-1.5">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E8A838]" aria-hidden="true" />
+                    <span>Проверка озвучек...</span>
+                  </span>
                 ) : (
                   <span className="text-xs text-slate-400">Нет доступных озвучек</span>
                 )}
 
-                {detail.type === 'MOVIE' && primaryEpisode && (
+                {detail?.type === 'MOVIE' && primaryEpisode && (
                   <>
                     {primaryEpisode.cache_status === 'READY' ? (
                       <button
@@ -541,14 +614,14 @@ export function TitleDetailPage({
               {/* User List Status Strip */}
               <div className="flex flex-wrap items-center gap-1.5 pt-1">
                 {LIST_OPTIONS.map((st) => {
-                  const active = detail.web_list_status === st;
+                  const active = previewCard.web_list_status === st;
                   return (
                     <button
                       key={st}
                       type="button"
-                      disabled={updatingList}
+                      disabled={updatingList || !detail}
                       onClick={() => void handleListChange(st)}
-                      className={`h-8 px-3 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      className={`h-8 px-3 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 ${
                         active
                           ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
                           : 'bg-[#181C23]/80 border border-white/[0.08] text-slate-300 hover:text-white hover:bg-white/10'
@@ -595,8 +668,9 @@ export function TitleDetailPage({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              disabled={!detail}
               onClick={() => void handleOpenMatchPicker()}
-              className="h-9 px-3.5 rounded-xl bg-white/[0.07] hover:bg-white/12 border border-white/10 text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="h-9 px-3.5 rounded-xl bg-white/[0.07] hover:bg-white/12 disabled:opacity-50 border border-white/10 text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
               <AlertCircle className="w-3.5 h-3.5 text-[#E8A838]" aria-hidden="true" />
               <span>Не тот тайтл? Выбрать вручную</span>
@@ -604,8 +678,14 @@ export function TitleDetailPage({
           </div>
         </section>
 
-        {/* Synopsis & Cast */}
-        {(detail.short_description || detail.cast_text) && (
+        {/* Synopsis & Cast (or Skeleton while metadata finishes loading) */}
+        {loading && !detail ? (
+          <section className="space-y-2.5 max-w-4xl animate-pulse">
+            <div className="h-4 w-28 rounded bg-white/[0.08]" />
+            <div className="h-4 w-full rounded bg-white/[0.06]" />
+            <div className="h-4 w-5/6 rounded bg-white/[0.06]" />
+          </section>
+        ) : (detail?.short_description || detail?.cast_text) && (
           <section className="space-y-2 max-w-4xl">
             <h2 className="text-sm font-semibold text-slate-300 uppercase tracking-wider">Описание</h2>
             <p className="text-sm sm:text-[15px] text-slate-200 leading-relaxed">
@@ -623,8 +703,20 @@ export function TitleDetailPage({
           </div>
         )}
 
-        {/* Seasons & Episodes Grid */}
-        {detail.type === 'SERIES' && detail.seasons.length > 0 && (
+        {/* Seasons & Episodes Grid (or Skeleton while loading series) */}
+        {loading && !detail && previewCard.type === 'SERIES' ? (
+          <section className="space-y-4 animate-pulse">
+            <div className="h-6 w-44 rounded bg-white/[0.08]" />
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              {[1, 2, 3].map((idx) => (
+                <div
+                  key={idx}
+                  className="h-24 rounded-xl bg-[#181C23] border border-white/[0.06]"
+                />
+              ))}
+            </div>
+          </section>
+        ) : detail && detail.type === 'SERIES' && detail.seasons.length > 0 && (
           <section className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3">
               <div className="flex flex-wrap items-center gap-2">
@@ -785,7 +877,7 @@ export function TitleDetailPage({
         )}
 
         {/* Related Seasons / Sequels Shelf */}
-        {detail.related_titles && detail.related_titles.length > 0 && (
+        {detail?.related_titles && detail.related_titles.length > 0 && (
           <section className="space-y-4 pt-2 border-t border-white/[0.08]">
             <h2 className="text-lg font-semibold text-white">Связанные сезоны и продолжения</h2>
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
@@ -821,7 +913,7 @@ export function TitleDetailPage({
       </div>
 
       {/* Manual Release Candidate Picker Modal ("Не тот тайтл?") */}
-      {matcherOpen && (
+      {matcherOpen && detail && (
         <div
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
           role="dialog"

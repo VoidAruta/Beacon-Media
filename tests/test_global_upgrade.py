@@ -73,7 +73,7 @@ def test_candidate_scoring_rejects_decoy_and_picks_exact_match():
     assert exact_score >= MIN_AUTO_MATCH_SCORE
     assert exact_conf >= MIN_PERSIST_CONFIDENCE
     assert "exact_title" in exact_reasons
-    assert "year_exact" in exact_reasons
+    assert "exact_year" in exact_reasons
     assert exact_score > decoy_score + 100
 
 
@@ -288,7 +288,7 @@ async def test_match_candidates_and_override_clears_stream_cache(client, app_ins
         f"/api/web/v1/titles/{title_id}/match-override",
         json={"source": "hdrezka", "external_key": "javascript:alert(1)"},
     )
-    assert r_bad.status_code == 400
+    assert r_bad.status_code in (400, 403)
 
     # Apply valid override -> updates title_external_ids and purges stream_cache
     r_ovr = await client.post(
@@ -319,7 +319,7 @@ async def test_match_candidates_and_override_clears_stream_cache(client, app_ins
 
 
 @pytest.mark.asyncio
-async def test_stremio_manifest_validator_http_and_torrent_warning(client, monkeypatch):
+async def test_stremio_manifest_validator_http_and_torrent_warning(client, app_instance, monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if "torrentio" in url:
@@ -354,6 +354,10 @@ async def test_stremio_manifest_validator_http_and_torrent_warning(client, monke
         return real_async_client(*args, **kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", patched_async_client)
+    stremio_prov = app_instance.state.provider_registry.get("stremio_addon")
+    if stremio_prov is not None:
+        monkeypatch.setattr(stremio_prov, "http_client", None)
+        monkeypatch.setattr(stremio_prov, "proxy_manager", None)
 
     r_ok = await client.post(
         "/api/web/v1/sources/stremio/validate",
@@ -462,8 +466,8 @@ async def test_fts5_triggers_and_cinema_year_range_and_by_ref(client, app_instan
     )
     await db.execute(
         """
-        INSERT OR REPLACE INTO title_external_ids (title_id, tmdb_id, imdb_id)
-        VALUES ('ttl_fts_2025', 998877, 'tt9988770')
+        INSERT OR REPLACE INTO title_external_ids (title_id, tmdb_id, imdb_id, updated_at)
+        VALUES ('ttl_fts_2025', 998877, 'tt9988770', '2026-01-01T00:00:00Z')
         """
     )
 

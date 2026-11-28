@@ -165,13 +165,10 @@ def _serialize_title_card(row: Any) -> dict[str, Any]:
         else 0
     )
     raw_lang = row["original_language"] if "original_language" in keys else None
-    orig_lang = (
-        str(raw_lang).strip().lower()
-        if raw_lang
-        else infer_original_language(
-            content_kind=str(row["content_kind"]),
-            country_label=str(row["country_label"]),
-        )
+    orig_lang = infer_original_language(
+        original_language=str(raw_lang).strip().lower() if raw_lang else None,
+        content_kind=str(row["content_kind"]),
+        country_label=str(row["country_label"]),
     )
     release_date = str(row["release_date"]) if "release_date" in keys and row["release_date"] else None
     playable_status = (
@@ -333,7 +330,16 @@ async def cinema_home(
         c
         for c in raw_cards
         if matches_display_filters(
-            c,
+            original_language=c.get("original_language"),
+            title=str(c.get("title") or ""),
+            description=str(c.get("short_tagline") or ""),
+            original_title=c.get("original_title"),
+            content_kind=c.get("content_kind"),
+            country_label=c.get("country_label"),
+            series_status=c.get("series_status"),
+            release_date=c.get("release_date"),
+            year=int(c.get("year") or 0),
+            playable_status=c.get("playable_status"),
             selected_lang=lang,
             allowed_languages=None if lang else prefs["preferred_languages"],
             excluded_languages=prefs["excluded_languages"],
@@ -1066,6 +1072,123 @@ async def cinema_title_detail(
         }
     )
     return card
+
+
+@router.get("/titles/{title_id}/streams")
+async def cinema_title_streams(
+    title_id: str,
+    request: Request,
+    profile_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Independent fast endpoint for title voiceovers, stream status & release match metadata."""
+    db = request.app.state.db
+    pid = await _resolve_profile_id(request, profile_id)
+    resolved_tid = await _materialize_or_404(request, title_id)
+
+    title_row = await db.fetchone(
+        "SELECT title_id, content_kind, playable_status FROM titles WHERE title_id = ?",
+        (resolved_tid,),
+    )
+    if title_row is None:
+        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
+
+    ep_rows = await db.fetchall(
+        """
+        SELECT episode_id, available_audio_json
+        FROM episodes
+        WHERE title_id = ?
+        ORDER BY season_number ASC, episode_number ASC
+        """,
+        (resolved_tid,),
+    )
+
+    available_studios_map: dict[str, dict[str, str]] = {}
+    episodes_audio: dict[str, list[dict[str, Any]]] = {}
+    for ep in ep_rows:
+        try:
+            tracks = json.loads(str(ep["available_audio_json"] or "[]"))
+            if not isinstance(tracks, list):
+                tracks = []
+        except Exception:
+            tracks = []
+        ep_id = str(ep["episode_id"])
+        episodes_audio[ep_id] = tracks
+        for tr in tracks:
+            if not isinstance(tr, dict):
+                continue
+            st = str(tr.get("studio_name") or tr.get("audio_label") or "").strip()
+            if st and st not in available_studios_map:
+                available_studios_map[st] = {
+                    "studio_name": st,
+                    "audio_type": str(tr.get("audio_type") or "DUB"),
+                    "audio_label": str(tr.get("audio_label") or st),
+                }
+
+    pref_row = await db.fetchone(
+        """
+        SELECT studio_name, audio_type
+        FROM profile_voiceover_prefs
+        WHERE profile_id = ? AND content_kind = ?
+        ORDER BY priority_score DESC, updated_at DESC
+        LIMIT 1
+        """,
+        (pid, str(title_row["content_kind"])),
+    )
+    title_pref_row = await db.fetchone(
+        """
+        SELECT studio_name, audio_type, max_height, updated_at
+        FROM profile_title_prefs
+        WHERE profile_id = ? AND title_id = ?
+        """,
+        (pid, resolved_tid),
+    )
+    ext = ext_to_dict(await get_title_external_ids(db, resolved_tid))
+
+    playable_status = (
+        str(title_row["playable_status"])
+        if "playable_status" in title_row.keys() and title_row["playable_status"]
+        else "unknown"
+    )
+    if playable_status == "unknown":
+        harvester = getattr(request.app.state, "catalog_harvester", None)
+        if harvester is not None:
+            harvester.enqueue_playable_checks([resolved_tid])
+
+    return {
+        "title_id": resolved_tid,
+        "playable_status": playable_status,
+        "available_studios": list(available_studios_map.values()),
+        "preferred_studio": (
+            str(title_pref_row["studio_name"])
+            if (title_pref_row and title_pref_row["studio_name"])
+            else (str(pref_row["studio_name"]) if pref_row else None)
+        ),
+        "title_pref": (
+            {
+                "studio_name": title_pref_row["studio_name"],
+                "audio_type": str(title_pref_row["audio_type"]),
+                "max_height": int(title_pref_row["max_height"]),
+                "updated_at": str(title_pref_row["updated_at"]),
+            }
+            if title_pref_row
+            else None
+        ),
+        "match_info": {
+            "source": ext.get("match_source")
+            or (
+                "aniliberty"
+                if ext.get("aniliberty_alias")
+                else ("hdrezka" if ext.get("rezka_url") else None)
+            ),
+            "label": ext.get("match_label")
+            or ext.get("aniliberty_alias")
+            or ext.get("rezka_url"),
+            "confidence": ext.get("match_confidence"),
+            "aniliberty_alias": ext.get("aniliberty_alias"),
+            "rezka_url": ext.get("rezka_url"),
+        },
+        "episodes_audio": episodes_audio,
+    }
 
 
 @router.patch("/titles/{title_id}/list")

@@ -51,11 +51,13 @@ class ProviderRegistry:
         self,
         http_client: httpx.AsyncClient | None = None,
         *,
+        proxy_manager: Any | None = None,
         tmdb_api_base: str = "https://api.themoviedb.org/3",
         shikimori_api_base: str = "https://shikimori.io/api",
         shikimori_min_interval_sec: float = 0.35,
     ) -> None:
         self._http_client = http_client
+        self._proxy_manager = proxy_manager
         self._providers: dict[str, BaseMediaProvider] = {}
         self.register(SeedDemoProvider())
         self.register(OnlineExtractorsProvider(http_client=http_client))
@@ -73,6 +75,8 @@ class ProviderRegistry:
     def register(self, provider: BaseMediaProvider) -> None:
         if getattr(provider, "http_client", None) is None and self._http_client is not None:
             provider.set_http_client(self._http_client)
+        if getattr(provider, "proxy_manager", None) is None and self._proxy_manager is not None:
+            provider.set_proxy_manager(self._proxy_manager)
         self._providers[provider.provider_key] = provider
 
     def get(self, provider_key: str) -> BaseMediaProvider | None:

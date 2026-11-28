@@ -24,6 +24,7 @@ from app.core.content_filter import (
     save_harvester_content_filter,
 )
 from app.core.errors import ApiError
+from app.core.proxy_router import resolve_source_proxy_policy
 from app.core.security import get_recent_auth_failures
 from app.core.time_utils import now_iso, utc_now
 from app.media.stream_proxy import validate_upstream_url
@@ -105,6 +106,9 @@ class SourceCreateRequest(BaseModel):
     enabled: bool = True
     content_kinds: list[str] | None = None
     config: dict[str, Any] = Field(default_factory=dict)
+    proxy_mode: Literal["direct", "proxy", "auto_fallback"] = "direct"
+    proxy_profile_id: str | None = Field(default=None, max_length=64)
+    proxy_media: bool = False
 
 
 class SourcePatchRequest(BaseModel):
@@ -120,6 +124,9 @@ class SourcePatchRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     content_kinds: list[str] | None = None
     config: dict[str, Any] | None = None
+    proxy_mode: Literal["direct", "proxy", "auto_fallback"] | None = None
+    proxy_profile_id: str | None = Field(default=None, max_length=64)
+    proxy_media: bool | None = None
 
 
 class StremioValidateRequest(BaseModel):
@@ -1576,6 +1583,21 @@ def _serialize_source_row(r: Any, registry: Any) -> dict[str, Any]:
         "titles_count": int(r["titles_count"] or 0) if "titles_count" in keys else 0,
         "is_metadata_only": bool(prov.is_metadata_only) if prov is not None else False,
         "capabilities": extra_caps,
+        "proxy_mode": (
+            str(r["proxy_mode"])
+            if "proxy_mode" in keys and r["proxy_mode"] in ("direct", "proxy", "auto_fallback")
+            else "direct"
+        ),
+        "proxy_profile_id": (
+            str(r["proxy_profile_id"])
+            if "proxy_profile_id" in keys and r["proxy_profile_id"]
+            else None
+        ),
+        "proxy_media": (
+            bool(int(r["proxy_media"]))
+            if "proxy_media" in keys and r["proxy_media"] is not None
+            else False
+        ),
     }
 
 
@@ -1638,14 +1660,25 @@ async def create_source(
     cat_prio = body.catalog_priority if body.catalog_priority is not None else body.priority
     stream_prio = body.stream_priority if body.stream_priority is not None else body.priority
 
+    proxy_profile_id: str | None = None
+    if body.proxy_profile_id and body.proxy_profile_id.strip():
+        pid_clean = body.proxy_profile_id.strip()
+        p_exists = await db.fetchone(
+            "SELECT id FROM proxy_profiles WHERE id = ?", (pid_clean,)
+        )
+        if p_exists is None:
+            raise ApiError(404, "PROXY_NOT_FOUND", f"Профиль прокси '{pid_clean}' не найден")
+        proxy_profile_id = pid_clean
+
     await db.execute(
         """
         INSERT INTO sources (
             source_id, name, provider_key, base_url, content_kinds_json,
             enabled, priority, catalog_priority, stream_priority,
             sync_interval_min, config_json, cookies_status,
+            proxy_mode, proxy_profile_id, proxy_media,
             last_sync_at, last_error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 720, ?, 'OK', NULL, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 720, ?, 'OK', ?, ?, ?, NULL, NULL, ?, ?)
         """,
         (
             source_id,
@@ -1658,6 +1691,9 @@ async def create_source(
             cat_prio,
             stream_prio,
             json.dumps(cfg, ensure_ascii=False),
+            body.proxy_mode,
+            proxy_profile_id,
+            1 if body.proxy_media else 0,
             now,
             now,
         ),
@@ -1739,6 +1775,24 @@ async def patch_source(
         )
         updates.append("config_json = ?")
         params.append(json.dumps(cfg, ensure_ascii=False))
+    if body.proxy_mode is not None:
+        updates.append("proxy_mode = ?")
+        params.append(body.proxy_mode)
+    if body.proxy_profile_id is not None:
+        pid_clean = body.proxy_profile_id.strip()
+        if pid_clean:
+            p_exists = await db.fetchone(
+                "SELECT id FROM proxy_profiles WHERE id = ?", (pid_clean,)
+            )
+            if p_exists is None:
+                raise ApiError(404, "PROXY_NOT_FOUND", f"Профиль прокси '{pid_clean}' не найден")
+            updates.append("proxy_profile_id = ?")
+            params.append(pid_clean)
+        else:
+            updates.append("proxy_profile_id = NULL")
+    if body.proxy_media is not None:
+        updates.append("proxy_media = ?")
+        params.append(1 if body.proxy_media else 0)
 
     if updates:
         updates.append("updated_at = ?")
@@ -1813,6 +1867,9 @@ async def test_source_connection(source_id: str, request: Request) -> dict[str, 
             cfg = {}
     except Exception:
         cfg = {}
+
+    proxy_policy = await resolve_source_proxy_policy(db, row)
+    cfg["_proxy_policy"] = proxy_policy.to_config_dict()
 
     try:
         res = await asyncio.wait_for(
@@ -1931,6 +1988,8 @@ async def test_source_search_endpoint(
             cfg = {}
     except Exception:
         cfg = {}
+    proxy_policy = await resolve_source_proxy_policy(db, row)
+    cfg["_proxy_policy"] = proxy_policy.to_config_dict()
     t0 = time.perf_counter()
     try:
         items = await asyncio.wait_for(
@@ -2032,6 +2091,8 @@ async def get_title_match_candidates(title_id: str, request: Request) -> dict[st
                 src_cfg = parsed
         except Exception:
             src_cfg = {}
+        proxy_policy = await resolve_source_proxy_policy(db, src_row)
+        src_cfg["_proxy_policy"] = proxy_policy.to_config_dict()
 
     ctx = PlaybackContextDTO(
         title_id=tid,

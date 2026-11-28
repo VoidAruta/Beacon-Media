@@ -34,6 +34,8 @@ import type {
   MediaSourceInfo,
   MetadataSyncResult,
   ProfileHistoryData,
+  ProxyMode,
+  ProxyProfile,
   SourceTestResult,
   SourceTestSearchResult,
   StremioValidateResult,
@@ -237,6 +239,10 @@ export function CuratorView({
   const [editSrcRezkaFallbackUrls, setEditSrcRezkaFallbackUrls] = useState('');
   const [editSrcCatalogPriority, setEditSrcCatalogPriority] = useState<number>(30);
   const [editSrcStreamPriority, setEditSrcStreamPriority] = useState<number>(30);
+  const [editSrcProxyMode, setEditSrcProxyMode] = useState<ProxyMode>('direct');
+  const [editSrcProxyProfileId, setEditSrcProxyProfileId] = useState<string>('');
+  const [editSrcProxyMedia, setEditSrcProxyMedia] = useState<boolean>(false);
+  const [proxyProfiles, setProxyProfiles] = useState<ProxyProfile[]>([]);
 
   const [testingSourceId, setTestingSourceId] = useState<string | null>(null);
   const [syncingSourceId, setSyncingSourceId] = useState<string | null>(null);
@@ -377,15 +383,17 @@ export function CuratorView({
       setChannels(chs.channels);
       setTvCategories(chs.categories);
     } else if (tab === 'sources') {
-      const [srcs, diags, cSettings, cStatus, sysMetrics] = await Promise.all([
+      const [srcs, diags, cSettings, cStatus, sysMetrics, proxyRes] = await Promise.all([
         api.getSources(),
         api.getDiagnostics(diagDeviceFilter || undefined),
         api.getCacheSettings().catch(() => null),
         api.getCacheStatus().catch(() => ({ items: [] })),
         api.getSystemMetrics().catch(() => null),
+        api.getProxies().catch(() => ({ proxies: [] })),
       ]);
       setSources(srcs.sources);
       setDiagnostics(diags.items);
+      setProxyProfiles(proxyRes.proxies || []);
       if (sysMetrics) setMetrics(sysMetrics);
       if (cSettings) {
         setCacheSettings(cSettings);
@@ -745,6 +753,9 @@ export function CuratorView({
         rezka_url: src.provider_key === 'online_extractors' ? editSrcRezkaUrl.trim() : undefined,
         fallback_urls: src.provider_key === 'online_extractors' ? fallbackUrls : undefined,
         rezka_fallback_urls: src.provider_key === 'online_extractors' ? rezkaFallbackUrls : undefined,
+        proxy_mode: editSrcProxyMode,
+        proxy_profile_id: editSrcProxyProfileId,
+        proxy_media: editSrcProxyMedia,
         config: nextCfg,
       });
       setEditingSourceId(null);
@@ -2401,6 +2412,12 @@ export function CuratorView({
                                 Метаданные
                               </span>
                             )}
+                            {src.proxy_mode && src.proxy_mode !== 'direct' && (
+                              <span className="px-2 py-0.5 rounded bg-violet-500/15 text-violet-300 text-[10px]">
+                                {src.proxy_mode === 'proxy' ? 'Прокси' : 'Авто-фоллбэк'}
+                                {src.proxy_media ? ' + видео' : ''}
+                              </span>
+                            )}
                             {testRes?.ping_ms != null && (
                               <span
                                 className={`font-mono tabular-nums text-[11px] ${
@@ -2569,6 +2586,9 @@ export function CuratorView({
                                   );
                                   setEditSrcCatalogPriority(catPrio);
                                   setEditSrcStreamPriority(strPrio);
+                                  setEditSrcProxyMode(src.proxy_mode || 'direct');
+                                  setEditSrcProxyProfileId(src.proxy_profile_id || '');
+                                  setEditSrcProxyMedia(Boolean(src.proxy_media));
                                 }
                               }}
                               aria-label={`Настроить ${src.name}`}
@@ -2890,6 +2910,54 @@ export function CuratorView({
                               )}
                             </div>
                           )}
+
+                          {/* Split-routing proxy settings for this source */}
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1 border-t border-white/[0.06]">
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-1">
+                                Маршрутизация (Прокси)
+                              </label>
+                              <select
+                                value={editSrcProxyMode}
+                                onChange={(e) => setEditSrcProxyMode(e.target.value as ProxyMode)}
+                                className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                              >
+                                <option value="direct">Напрямую (Direct)</option>
+                                <option value="proxy">Через прокси</option>
+                                <option value="auto_fallback">Авто-фоллбэк</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-1">
+                                Профиль прокси
+                              </label>
+                              <select
+                                disabled={editSrcProxyMode === 'direct'}
+                                value={editSrcProxyProfileId}
+                                onChange={(e) => setEditSrcProxyProfileId(e.target.value)}
+                                className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white disabled:opacity-45"
+                              >
+                                <option value="">По умолчанию</option>
+                                {proxyProfiles.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="flex items-end pb-1.5">
+                              <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  disabled={editSrcProxyMode === 'direct'}
+                                  checked={editSrcProxyMedia}
+                                  onChange={(e) => setEditSrcProxyMedia(e.target.checked)}
+                                  className="accent-[#E8A838] w-4 h-4 disabled:opacity-40"
+                                />
+                                <span>Проксировать видеопоток</span>
+                              </label>
+                            </div>
+                          </div>
 
                           <div className="flex items-center gap-2">
                             <button

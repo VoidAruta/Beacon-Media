@@ -11,7 +11,9 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Shield,
   Smartphone,
+  Star,
   Trash2,
   Tv,
   Users,
@@ -24,7 +26,11 @@ import type {
   ContentFilterSettings,
   DeviceInfo,
   LanguageOption,
+  MediaSourceInfo,
   PairedDeviceType,
+  ProxyMode,
+  ProxyProfile,
+  ProxyTestResult,
   WebProfileInfo,
 } from '../types';
 
@@ -120,6 +126,19 @@ export function SettingsView({
   const [savingContentFilter, setSavingContentFilter] = useState(false);
   const [savingProfilePrefs, setSavingProfilePrefs] = useState(false);
 
+  // Network & Proxy Profiles (Split-Routing) state
+  const [proxies, setProxies] = useState<ProxyProfile[]>([]);
+  const [networkSources, setNetworkSources] = useState<MediaSourceInfo[]>([]);
+  const [networkLoading, setNetworkLoading] = useState(false);
+  const [newProxyName, setNewProxyName] = useState('');
+  const [newProxyUrl, setNewProxyUrl] = useState('');
+  const [newProxyDefault, setNewProxyDefault] = useState(false);
+  const [savingProxy, setSavingProxy] = useState(false);
+  const [testingProxyId, setTestingProxyId] = useState<string | null>(null);
+  const [proxyTestResults, setProxyTestResults] = useState<Record<string, ProxyTestResult>>({});
+  const [draftTestResult, setDraftTestResult] = useState<ProxyTestResult | null>(null);
+  const [savingSourceRouteId, setSavingSourceRouteId] = useState<string | null>(null);
+
   const notify = useCallback((kind: 'ok' | 'err', text: string) => {
     setBanner({ kind, text });
   }, []);
@@ -189,6 +208,19 @@ export function SettingsView({
     }
   }, [profiles, newDevProfileId]);
 
+  const loadNetwork = useCallback(async () => {
+    setNetworkLoading(true);
+    try {
+      const [proxyRes, srcRes] = await Promise.all([api.getProxies(), api.getSources()]);
+      setProxies(proxyRes.proxies || []);
+      setNetworkSources((srcRes.sources || []).filter((s) => s.provider_key !== 'seed_demo'));
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось загрузить настройки сети и прокси');
+    } finally {
+      setNetworkLoading(false);
+    }
+  }, [notify]);
+
   useEffect(() => {
     if (activeSection === 'devices') {
       void loadDevices();
@@ -196,8 +228,10 @@ export function SettingsView({
       void loadCache();
     } else if (activeSection === 'content') {
       void loadContentFilter();
+    } else if (activeSection === 'network') {
+      void loadNetwork();
     }
-  }, [activeSection, loadDevices, loadCache, loadContentFilter]);
+  }, [activeSection, loadDevices, loadCache, loadContentFilter, loadNetwork]);
 
   async function handleCreateDevice(e: FormEvent) {
     e.preventDefault();
@@ -445,6 +479,110 @@ export function SettingsView({
     }
   }
 
+  async function handleCreateProxy(e: FormEvent) {
+    e.preventDefault();
+    if (!newProxyName.trim() || !newProxyUrl.trim()) return;
+    setSavingProxy(true);
+    setBanner(null);
+    try {
+      const created = await api.createProxy({
+        name: newProxyName.trim(),
+        proxy_url: newProxyUrl.trim(),
+        is_default: newProxyDefault,
+      });
+      setNewProxyName('');
+      setNewProxyUrl('');
+      setNewProxyDefault(false);
+      setDraftTestResult(null);
+      await loadNetwork();
+      notify('ok', `Профиль прокси «${created.name}» добавлен`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось создать профиль прокси');
+    } finally {
+      setSavingProxy(false);
+    }
+  }
+
+  async function handleTestDraftProxy() {
+    if (!newProxyUrl.trim()) return;
+    setTestingProxyId('__draft__');
+    setDraftTestResult(null);
+    try {
+      const res = await api.testProxy({ proxy_url: newProxyUrl.trim() });
+      setDraftTestResult(res);
+      notify(
+        res.ok ? 'ok' : 'err',
+        res.ok
+          ? `Прокси доступен · ${res.latency_ms ?? 0} мс · выходной IP: ${res.exit_ip || '—'}`
+          : res.error || 'Прокси недоступен',
+      );
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Ошибка проверки прокси');
+    } finally {
+      setTestingProxyId(null);
+    }
+  }
+
+  async function handleTestSavedProxy(proxy: ProxyProfile) {
+    setTestingProxyId(proxy.id);
+    try {
+      const res = await api.testProxy({ proxy_id: proxy.id });
+      setProxyTestResults((prev) => ({ ...prev, [proxy.id]: res }));
+      notify(
+        res.ok ? 'ok' : 'err',
+        res.ok
+          ? `«${proxy.name}»: ${res.latency_ms ?? 0} мс · IP ${res.exit_ip || '—'}`
+          : `«${proxy.name}»: ${res.error || 'ошибка соединения'}`,
+      );
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Ошибка проверки прокси');
+    } finally {
+      setTestingProxyId(null);
+    }
+  }
+
+  async function handleSetDefaultProxy(proxy: ProxyProfile) {
+    try {
+      await api.updateProxy(proxy.id, { is_default: true });
+      await loadNetwork();
+      notify('ok', `«${proxy.name}» выбран как прокси по умолчанию`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось обновить профиль прокси');
+    }
+  }
+
+  async function handleDeleteProxy(proxy: ProxyProfile) {
+    try {
+      await api.deleteProxy(proxy.id);
+      await loadNetwork();
+      notify('ok', `Профиль прокси «${proxy.name}» удалён`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось удалить профиль прокси');
+    }
+  }
+
+  async function handleUpdateSourceProxyRoute(
+    src: MediaSourceInfo,
+    patch: { proxy_mode?: ProxyMode; proxy_profile_id?: string | null; proxy_media?: boolean },
+  ) {
+    setSavingSourceRouteId(src.source_id);
+    try {
+      const updated = await api.patchSource(src.source_id, {
+        ...patch,
+        proxy_profile_id:
+          patch.proxy_profile_id === null ? '' : patch.proxy_profile_id,
+      });
+      setNetworkSources((prev) =>
+        prev.map((item) => (item.source_id === src.source_id ? updated : item)),
+      );
+      notify('ok', `Маршрутизация для «${src.name}» обновлена`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Не удалось обновить маршрутизацию источника');
+    } finally {
+      setSavingSourceRouteId(null);
+    }
+  }
+
   function renderDeviceIcon(type?: PairedDeviceType) {
     if (type === 'MOBILE') return <Smartphone className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />;
     if (type === 'WEB_BROWSER') return <Laptop className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />;
@@ -498,6 +636,18 @@ export function SettingsView({
           >
             <Globe className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Языки и контент</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSectionChange('network')}
+            className={`h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+              activeSection === 'network'
+                ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Shield className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Сеть и Прокси</span>
           </button>
           <button
             type="button"
@@ -1138,7 +1288,278 @@ export function SettingsView({
         </div>
       )}
 
-      {/* TAB 4: Офлайн-кэш */}
+      {/* TAB 4: Сеть и Прокси (Split-Routing) */}
+      {activeSection === 'network' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleCreateProxy}
+            className="rounded-2xl bg-[#181C23] border border-white/[0.08] p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Добавить профиль прокси</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Поддерживаются протоколы <span className="font-mono text-slate-300">socks5://</span>,{' '}
+                  <span className="font-mono text-slate-300">socks5h://</span> и{' '}
+                  <span className="font-mono text-slate-300">http(s)://</span>. Выборочная маршрутизация работает без глобального VPN.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadNetwork()}
+                className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/10 text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${networkLoading ? 'animate-spin' : ''}`} />
+                <span>Обновить</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Название профиля</label>
+                <input
+                  type="text"
+                  required
+                  value={newProxyName}
+                  onChange={(e) => setNewProxyName(e.target.value)}
+                  placeholder="Например: Xray Local / VPS NL"
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-slate-400 mb-1">Адрес прокси (URL)</label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    required
+                    value={newProxyUrl}
+                    onChange={(e) => {
+                      setNewProxyUrl(e.target.value);
+                      setDraftTestResult(null);
+                    }}
+                    placeholder="socks5://127.0.0.1:10808 или http://user:pass@host:port"
+                    className="flex-1 h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white font-mono placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+                  />
+                  <button
+                    type="button"
+                    disabled={testingProxyId === '__draft__' || !newProxyUrl.trim()}
+                    onClick={() => void handleTestDraftProxy()}
+                    className="h-10 px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/15 disabled:opacity-45 text-xs text-slate-100 whitespace-nowrap cursor-pointer"
+                  >
+                    {testingProxyId === '__draft__' ? 'Проверка...' : 'Проверить'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {draftTestResult && (
+              <div
+                className={`px-3.5 py-2 rounded-xl border text-xs font-mono ${
+                  draftTestResult.ok
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-red-500/10 border-red-500/30 text-red-300'
+                }`}
+              >
+                {draftTestResult.ok
+                  ? `OK · задержка ${draftTestResult.latency_ms ?? 0} мс · выходной IP: ${draftTestResult.exit_ip || '—'}`
+                  : draftTestResult.error || 'Не удалось подключиться через прокси'}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={newProxyDefault}
+                  onChange={(e) => setNewProxyDefault(e.target.checked)}
+                  className="accent-[#E8A838] w-4 h-4"
+                />
+                <span>Использовать по умолчанию для режимов «Прокси» и «Авто-фоллбэк»</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={savingProxy || !newProxyName.trim() || !newProxyUrl.trim()}
+                className="h-9 px-4 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{savingProxy ? 'Сохранение...' : 'Добавить прокси'}</span>
+              </button>
+            </div>
+          </form>
+
+          {/* Saved Proxy Profiles */}
+          <div className="space-y-2.5">
+            <h2 className="text-sm font-semibold text-slate-300">
+              Сохранённые профили прокси ({proxies.length})
+            </h2>
+            {proxies.length === 0 ? (
+              <div className="py-8 px-6 rounded-2xl bg-[#181C23] border border-white/[0.08] text-center text-sm text-slate-400">
+                Профили прокси не настроены — все источники работают напрямую (Direct).
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {proxies.map((proxy) => {
+                  const res = proxyTestResults[proxy.id];
+                  return (
+                    <div
+                      key={proxy.id}
+                      className={`rounded-2xl bg-[#181C23] border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                        proxy.is_default ? 'border-[#E8A838]/55' : 'border-white/[0.08]'
+                      }`}
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-white">{proxy.name}</span>
+                          {proxy.is_default && (
+                            <span className="px-2 py-0.5 rounded bg-[#E8A838]/15 text-[#F2B84B] text-[10px] font-semibold">
+                              По умолчанию
+                            </span>
+                          )}
+                          {res && (
+                            <span
+                              className={`text-[11px] font-mono tabular-nums ${
+                                res.ok ? 'text-emerald-400' : 'text-red-400'
+                              }`}
+                            >
+                              {res.ok
+                                ? `${res.latency_ms ?? 0} мс · IP ${res.exit_ip || '—'}`
+                                : res.error || 'Ошибка'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs font-mono text-slate-400 truncate">
+                          {proxy.proxy_url}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={testingProxyId === proxy.id}
+                          onClick={() => void handleTestSavedProxy(proxy)}
+                          className="h-9 px-3 rounded-xl bg-white/[0.07] hover:bg-white/12 text-xs text-slate-100 cursor-pointer"
+                        >
+                          {testingProxyId === proxy.id ? 'Проверка...' : 'Проверить'}
+                        </button>
+                        {!proxy.is_default && (
+                          <button
+                            type="button"
+                            onClick={() => void handleSetDefaultProxy(proxy)}
+                            className="h-9 px-3 rounded-xl bg-white/[0.06] hover:bg-[#E8A838]/20 text-xs text-slate-200 hover:text-[#F2B84B] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Star className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>По умолчанию</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteProxy(proxy)}
+                          title="Удалить профиль прокси"
+                          className="h-9 px-2.5 rounded-xl bg-white/[0.06] hover:bg-red-500/20 text-slate-400 hover:text-red-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Per-Source Split-Routing Table */}
+          <div className="rounded-2xl bg-[#181C23] border border-white/[0.08] overflow-hidden">
+            <div className="px-5 py-4 border-b border-white/[0.08]">
+              <h2 className="text-sm font-semibold text-white">
+                Выборочная маршрутизация по источникам (Split-Routing)
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                API и метаданные можно направлять через прокси или авто-фоллбэк, а тяжёлые видеопотоки оставлять напрямую (Direct), чтобы экономить трафик.
+              </p>
+            </div>
+            <div className="divide-y divide-white/[0.06]">
+              {networkSources.map((src) => {
+                const mode: ProxyMode = src.proxy_mode || 'direct';
+                const busy = savingSourceRouteId === src.source_id;
+                return (
+                  <div
+                    key={src.source_id}
+                    className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-white flex items-center gap-2">
+                        <span className="truncate">{src.name}</span>
+                        <span className="px-2 py-0.5 rounded bg-white/[0.06] font-mono text-[10px] text-slate-400">
+                          {src.provider_key}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5 truncate">
+                        {src.base_url || 'Системный провайдер'}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                      <select
+                        aria-label={`Режим прокси для ${src.name}`}
+                        disabled={busy}
+                        value={mode}
+                        onChange={(e) =>
+                          void handleUpdateSourceProxyRoute(src, {
+                            proxy_mode: e.target.value as ProxyMode,
+                          })
+                        }
+                        className="h-9 px-2.5 rounded-xl bg-[#0F1115] border border-white/10 text-xs text-white"
+                      >
+                        <option value="direct">Напрямую (Direct)</option>
+                        <option value="proxy">Через прокси</option>
+                        <option value="auto_fallback">Авто-фоллбэк</option>
+                      </select>
+
+                      <select
+                        aria-label={`Профиль прокси для ${src.name}`}
+                        disabled={busy || mode === 'direct'}
+                        value={src.proxy_profile_id || ''}
+                        onChange={(e) =>
+                          void handleUpdateSourceProxyRoute(src, {
+                            proxy_profile_id: e.target.value || null,
+                          })
+                        }
+                        className="h-9 px-2.5 rounded-xl bg-[#0F1115] border border-white/10 text-xs text-white disabled:opacity-45"
+                      >
+                        <option value="">По умолчанию</option>
+                        {proxies.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          disabled={busy || mode === 'direct'}
+                          checked={Boolean(src.proxy_media)}
+                          onChange={(e) =>
+                            void handleUpdateSourceProxyRoute(src, {
+                              proxy_media: e.target.checked,
+                            })
+                          }
+                          className="accent-[#E8A838] w-4 h-4 disabled:opacity-40"
+                        />
+                        <span>Проксировать видео</span>
+                      </label>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: Офлайн-кэш */}
       {activeSection === 'cache' && (
         <div className="space-y-6">
           <form

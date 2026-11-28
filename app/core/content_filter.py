@@ -125,10 +125,13 @@ async def get_harvester_content_filter(db: Any) -> dict[str, Any]:
 
 
 async def save_harvester_content_filter(
-    db: Any, payload: Mapping[str, Any]
+    db: Any,
+    payload: Mapping[str, Any],
+    *,
+    updated_at: str | None = None,
 ) -> dict[str, Any]:
     clean = sanitize_harvester_content_filter(payload)
-    now = now_iso()
+    now = updated_at or now_iso()
     await db.execute(
         """
         INSERT INTO app_settings (key, value_json, updated_at)
@@ -196,7 +199,7 @@ def is_title_unreleased(
 
 
 def infer_original_language(
-    original_language: str | None,
+    original_language: str | None = None,
     *,
     content_kind: str | None = None,
     country_label: str | None = None,

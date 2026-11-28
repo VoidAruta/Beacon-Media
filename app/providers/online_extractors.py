@@ -88,10 +88,12 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         self,
         http_client: httpx.AsyncClient | None = None,
         *,
+        aniliberty_base: str | None = None,
         anime_dl_module: Any | None = None,
         hdrezka_module: Any | None = None,
     ) -> None:
         super().__init__(http_client=http_client)
+        self.aniliberty_base = aniliberty_base.strip().rstrip("/") if aniliberty_base else None
         self._anime_dl_override = anime_dl_module
         self._hdrezka_override = hdrezka_module
 
@@ -152,6 +154,8 @@ class OnlineExtractorsProvider(BaseMediaProvider):
             if not cleaned.endswith("/api/v1"):
                 return f"{cleaned}/api/v1"
             return cleaned
+        if self.aniliberty_base:
+            return self.aniliberty_base
         return DEFAULT_ANILIBERTY_API
 
     def _get_aniliberty_bases(
@@ -1355,8 +1359,8 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         seen_keys: set[tuple[str, str]] = set()
         target_ext = self._ctx_external_ids_dict(ctx)
 
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(cfg)
+        owns = self._owns_http_client(client)
         try:
             # 1. AniLiberty candidates
             if enable_al:
@@ -2046,8 +2050,8 @@ class OnlineExtractorsProvider(BaseMediaProvider):
 
         results: list[MediaTitleDTO] = []
         if enable_al and kind_up in ("ALL", "ANIME"):
-            client = self._require_http_client()
-            owns = self.http_client is None
+            client = self._require_http_client(cfg)
+            owns = self._owns_http_client(client)
             try:
                 results.extend(
                     await self._fetch_aniliberty_latest(
@@ -2090,8 +2094,8 @@ class OnlineExtractorsProvider(BaseMediaProvider):
 
         results: list[MediaTitleDTO] = []
         if enable_al and kind_up in ("ALL", "ANIME"):
-            client = self._require_http_client()
-            owns = self.http_client is None
+            client = self._require_http_client(cfg)
+            owns = self._owns_http_client(client)
             try:
                 results.extend(
                     await self._search_aniliberty_catalog(client, api_base, query, capped)
@@ -2125,14 +2129,15 @@ class OnlineExtractorsProvider(BaseMediaProvider):
             return None
         alias = ext[3:] if ext.startswith("al:") else ext
         client = self._require_http_client()
-        owns = self.http_client is None
+        owns = self._owns_http_client(client)
+        api_base = self.aniliberty_base or DEFAULT_ANILIBERTY_API
         try:
             rel, _conf, _lbl = await self._fetch_aniliberty_release(
-                client, DEFAULT_ANILIBERTY_API, alias=alias, queries=[]
+                client, api_base, alias=alias, queries=[]
             )
             if rel is None:
                 return None
-            return self._dto_from_al_release(rel, DEFAULT_ANILIBERTY_API)
+            return self._dto_from_aniliberty_release(rel, api_base)
         except Exception:
             return None
         finally:
@@ -2237,8 +2242,8 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         )
 
         last_err: Exception | None = None
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(cfg)
+        owns = self._owns_http_client(client)
         try:
             if is_anime:
                 if wants_original_jp:
@@ -2310,8 +2315,8 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         caps = self.capabilities_status()
         al_bases = self._get_aniliberty_bases(base_url, cfg)
         rezka_mirrors = self._get_rezka_mirrors(base_url, cfg)
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(cfg)
+        owns = self._owns_http_client(client)
         al_ok = False
         al_status = "err"
         al_ping_ms: int | None = None

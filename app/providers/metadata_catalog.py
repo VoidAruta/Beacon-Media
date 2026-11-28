@@ -370,7 +370,7 @@ async def upsert_catalog_titles(
 
         search_text = _build_search_text_local(t)
         orig_lang = infer_original_language(
-            t.original_language,
+            original_language=t.original_language,
             content_kind=t.content_kind,
             country_label=t.country_label,
         )
@@ -561,7 +561,11 @@ class TmdbCatalogProvider(BaseMediaProvider):
         return key.strip() if key and key.strip() else None
 
     async def _request_json(
-        self, path: str, params: dict[str, Any] | None = None
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         api_key = self._get_api_key()
         if not api_key:
@@ -582,8 +586,8 @@ class TmdbCatalogProvider(BaseMediaProvider):
         else:
             req_params["api_key"] = api_key
 
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(config)
+        owns = self._owns_http_client(client)
         try:
             resp = await client.get(url, params=req_params, headers=headers)
             if resp.status_code in (401, 403):
@@ -769,20 +773,26 @@ class TmdbCatalogProvider(BaseMediaProvider):
             popularity=popularity,
         )
 
-    async def fetch_collections(self, limit: int = 12, *, page: int = 1) -> list[MediaTitleDTO]:
+    async def fetch_collections(
+        self,
+        limit: int = 12,
+        *,
+        page: int = 1,
+        config: dict[str, Any] | None = None,
+    ) -> list[MediaTitleDTO]:
         capped = clamp_catalog_limit(limit)
         req_page = max(1, page)
-        movies_raw = await self._request_json("movie/popular", {"page": req_page})
-        tv_raw = await self._request_json("tv/on_the_air", {"page": req_page})
+        movies_raw = await self._request_json("movie/popular", {"page": req_page}, config=config)
+        tv_raw = await self._request_json("tv/on_the_air", {"page": req_page}, config=config)
 
         results: list[MediaTitleDTO] = []
         half = max(1, capped // 2)
         for m in (movies_raw.get("results") or [])[:half]:
-            detail = await self.get_title_details(f"movie:{m['id']}")
+            detail = await self.get_title_details(f"movie:{m['id']}", config=config)
             if detail is not None:
                 results.append(detail)
         for tv in (tv_raw.get("results") or [])[:half]:
-            detail = await self.get_title_details(f"tv:{tv['id']}")
+            detail = await self.get_title_details(f"tv:{tv['id']}", config=config)
             if detail is not None:
                 results.append(detail)
         return results
@@ -804,7 +814,7 @@ class TmdbCatalogProvider(BaseMediaProvider):
         target_year = cfg.get("harvester_year")
         kind_up = (content_kind or "ALL").strip().upper()
         if kind_up == "ALL" and not target_year:
-            return await self.fetch_collections(limit=capped, page=req_page)
+            return await self.fetch_collections(limit=capped, page=req_page, config=cfg)
 
         media_type: Literal["movie", "tv"] = "movie" if kind_up == "MOVIE" else "tv"
         if kind_up == "MOVIE":
@@ -816,9 +826,10 @@ class TmdbCatalogProvider(BaseMediaProvider):
                         "sort_by": "popularity.desc",
                         "page": req_page,
                     },
+                    config=cfg,
                 )
             else:
-                listing = await self._request_json("movie/popular", {"page": req_page})
+                listing = await self._request_json("movie/popular", {"page": req_page}, config=cfg)
         elif kind_up == "SERIES":
             if target_year:
                 listing = await self._request_json(
@@ -828,9 +839,10 @@ class TmdbCatalogProvider(BaseMediaProvider):
                         "sort_by": "popularity.desc",
                         "page": req_page,
                     },
+                    config=cfg,
                 )
             else:
-                listing = await self._request_json("tv/on_the_air", {"page": req_page})
+                listing = await self._request_json("tv/on_the_air", {"page": req_page}, config=cfg)
         elif kind_up == "DORAMA":
             params_d: dict[str, Any] = {
                 "with_origin_country": "KR|JP|CN",
@@ -840,7 +852,7 @@ class TmdbCatalogProvider(BaseMediaProvider):
             }
             if target_year:
                 params_d["first_air_date_year"] = int(target_year)
-            listing = await self._request_json("discover/tv", params_d)
+            listing = await self._request_json("discover/tv", params_d, config=cfg)
         elif kind_up == "ANIME":
             params_a: dict[str, Any] = {
                 "with_origin_country": "JP",
@@ -850,7 +862,7 @@ class TmdbCatalogProvider(BaseMediaProvider):
             }
             if target_year:
                 params_a["first_air_date_year"] = int(target_year)
-            listing = await self._request_json("discover/tv", params_a)
+            listing = await self._request_json("discover/tv", params_a, config=cfg)
         elif kind_up == "DONGHUA":
             params_c: dict[str, Any] = {
                 "with_origin_country": "CN",
@@ -860,7 +872,7 @@ class TmdbCatalogProvider(BaseMediaProvider):
             }
             if target_year:
                 params_c["first_air_date_year"] = int(target_year)
-            listing = await self._request_json("discover/tv", params_c)
+            listing = await self._request_json("discover/tv", params_c, config=cfg)
         elif kind_up == "ALL" and target_year:
             media_type = "movie"
             listing = await self._request_json(
@@ -870,6 +882,7 @@ class TmdbCatalogProvider(BaseMediaProvider):
                     "sort_by": "popularity.desc",
                     "page": req_page,
                 },
+                config=cfg,
             )
         else:
             return []
@@ -898,7 +911,7 @@ class TmdbCatalogProvider(BaseMediaProvider):
                     content_filter=content_filter,
                 ):
                     continue
-            detail = await self.get_title_details(f"{media_type}:{entry['id']}")
+            detail = await self.get_title_details(f"{media_type}:{entry['id']}", config=cfg)
             if detail is None:
                 continue
             if content_filter is not None and not should_ingest_title(
@@ -931,27 +944,41 @@ class TmdbCatalogProvider(BaseMediaProvider):
         if not self._get_api_key() or len(query.strip()) < 2:
             return []
         capped = clamp_catalog_limit(limit)
-        items = await self.search(query)
+        items = await self.search(query, config=config)
         kind_up = (content_kind or "ALL").strip().upper()
         if kind_up != "ALL":
             items = [i for i in items if i.content_kind == kind_up]
         return items[:capped]
 
-    async def search(self, query: str) -> list[MediaTitleDTO]:
+    async def search(
+        self,
+        query: str,
+        *,
+        config: dict[str, Any] | None = None,
+    ) -> list[MediaTitleDTO]:
         if not query.strip():
             return []
-        data = await self._request_json("search/multi", {"query": query.strip(), "page": 1})
+        data = await self._request_json(
+            "search/multi",
+            {"query": query.strip(), "page": 1},
+            config=config,
+        )
         out: list[MediaTitleDTO] = []
         for item in (data.get("results") or [])[:8]:
             mtype = item.get("media_type")
             if mtype not in ("movie", "tv"):
                 continue
-            detail = await self.get_title_details(f"{mtype}:{item['id']}")
+            detail = await self.get_title_details(f"{mtype}:{item['id']}", config=config)
             if detail is not None:
                 out.append(detail)
         return out
 
-    async def get_title_details(self, external_id: str) -> MediaTitleDTO | None:
+    async def get_title_details(
+        self,
+        external_id: str,
+        *,
+        config: dict[str, Any] | None = None,
+    ) -> MediaTitleDTO | None:
         if ":" in external_id:
             raw_type, raw_id = external_id.split(":", 1)
             media_type: Literal["movie", "tv"] = "tv" if raw_type == "tv" else "movie"
@@ -961,6 +988,7 @@ class TmdbCatalogProvider(BaseMediaProvider):
         data = await self._request_json(
             f"{media_type}/{raw_id}",
             {"append_to_response": "external_ids,credits"},
+            config=config,
         )
         return self._dto_from_tmdb_detail(data, media_type)
 
@@ -1010,7 +1038,7 @@ class TmdbCatalogProvider(BaseMediaProvider):
         if not self._get_api_key():
             return {"ok": False, "ping_ms": None, "message": "Не задан секрет TMDB_API_KEY в Beacon"}
         started = time.perf_counter()
-        data = await self._request_json("configuration")
+        data = await self._request_json("configuration", config=config)
         ping_ms = int(round((time.perf_counter() - started) * 1000))
         return {
             "ok": bool(data.get("images")),
@@ -1045,15 +1073,19 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
         self._last_request_mono = 0.0
 
     async def _request_json(
-        self, path: str, params: dict[str, Any] | None = None
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        config: dict[str, Any] | None = None,
     ) -> Any:
         url = f"{self.api_base}/{path.lstrip('/')}"
         headers = {
             "User-Agent": self.user_agent,
             "Accept": "application/json",
         }
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(config)
+        owns = self._owns_http_client(client)
         try:
             for attempt in range(2):
                 async with self._rate_lock:
@@ -1226,8 +1258,13 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
             popularity=round(rating * 10.0, 1),
         )
 
-    async def fetch_calendar(self, limit: int = 12) -> list[MediaTitleDTO]:
-        cal_items = await self._request_json("calendar")
+    async def fetch_calendar(
+        self,
+        limit: int = 12,
+        *,
+        config: dict[str, Any] | None = None,
+    ) -> list[MediaTitleDTO]:
+        cal_items = await self._request_json("calendar", config=config)
         if not isinstance(cal_items, list):
             return []
         out: list[MediaTitleDTO] = []
@@ -1249,16 +1286,22 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
                 break
         return out
 
-    async def fetch_collections(self, limit: int = 12, *, page: int = 1) -> list[MediaTitleDTO]:
+    async def fetch_collections(
+        self,
+        limit: int = 12,
+        *,
+        page: int = 1,
+        config: dict[str, Any] | None = None,
+    ) -> list[MediaTitleDTO]:
         capped = clamp_catalog_limit(limit)
         req_page = max(1, page)
         calendar_items = (
-            await self.fetch_calendar(limit=max(1, capped // 2)) if req_page == 1 else []
+            await self.fetch_calendar(limit=max(1, capped // 2), config=config) if req_page == 1 else []
         )
         seen = {t.external_id for t in calendar_items}
 
         popular = await self._request_json(
-            "animes", {"order": "popularity", "limit": capped, "page": req_page}
+            "animes", {"order": "popularity", "limit": capped, "page": req_page}, config=config
         )
         out = list(calendar_items)
         if isinstance(popular, list):
@@ -1298,6 +1341,7 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
                     "limit": capped,
                     "page": max(1, page),
                 },
+                config=cfg,
             )
             items = [
                 self._dto_from_shikimori(entry)
@@ -1305,7 +1349,7 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
                 if isinstance(entry, dict) and entry.get("id")
             ]
         else:
-            items = await self.fetch_collections(limit=capped, page=max(1, page))
+            items = await self.fetch_collections(limit=capped, page=max(1, page), config=cfg)
         content_filter = cfg.get("content_filter") if isinstance(cfg.get("content_filter"), dict) else None
         if kind_up != "ALL":
             items = [i for i in items if i.content_kind == kind_up]
@@ -1344,16 +1388,21 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
         if kind_up not in ("ALL", "ANIME", "DONGHUA", "MOVIE"):
             return []
         capped = clamp_catalog_limit(limit)
-        items = await self.search(query)
+        items = await self.search(query, config=config)
         if kind_up != "ALL":
             items = [i for i in items if i.content_kind == kind_up]
         return items[:capped]
 
-    async def search(self, query: str) -> list[MediaTitleDTO]:
+    async def search(
+        self,
+        query: str,
+        *,
+        config: dict[str, Any] | None = None,
+    ) -> list[MediaTitleDTO]:
         if not query.strip():
             return []
         data = await self._request_json(
-            "animes", {"search": query.strip(), "limit": 10}
+            "animes", {"search": query.strip(), "limit": 10}, config=config
         )
         if not isinstance(data, list):
             return []
@@ -1363,8 +1412,13 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
             if isinstance(entry, dict) and entry.get("id")
         ]
 
-    async def get_title_details(self, external_id: str) -> MediaTitleDTO | None:
-        data = await self._request_json(f"animes/{external_id}")
+    async def get_title_details(
+        self,
+        external_id: str,
+        *,
+        config: dict[str, Any] | None = None,
+    ) -> MediaTitleDTO | None:
+        data = await self._request_json(f"animes/{external_id}", config=config)
         if not isinstance(data, dict) or not data.get("id"):
             return None
         return self._dto_from_shikimori(data)
@@ -1391,7 +1445,7 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
         config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         started = time.perf_counter()
-        data = await self._request_json("animes", {"limit": 1})
+        data = await self._request_json("animes", {"limit": 1}, config=config)
         ping_ms = int(round((time.perf_counter() - started) * 1000))
         return {
             "ok": isinstance(data, list),

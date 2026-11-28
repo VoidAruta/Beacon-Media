@@ -15,6 +15,7 @@ from app.core.content_filter import (
     get_harvester_content_filter,
     should_ingest_title,
 )
+from app.core.proxy_router import resolve_source_proxy_policy
 from app.core.time_utils import now_iso
 from app.db.connection import Database
 from app.providers.base import PlaybackContextDTO
@@ -317,6 +318,8 @@ class CatalogHarvester:
             if provider is None:
                 continue
             cfg = _parse_cfg(src["config_json"])
+            proxy_policy = await resolve_source_proxy_policy(self.db, src)
+            cfg["_proxy_policy"] = proxy_policy.to_config_dict()
             base_url = str(src["base_url"]) if src["base_url"] else None
             if pkey == "online_extractors" and hasattr(provider, "probe_title_availability"):
                 probed_online = True
@@ -369,7 +372,12 @@ class CatalogHarvester:
             provider = self.registry.get(str(src["provider_key"]))
             if provider is None:
                 continue
-            cfg = {**_parse_cfg(src.get("config_json")), "content_filter": content_filter}
+            proxy_policy = await resolve_source_proxy_policy(self.db, src)
+            cfg = {
+                **_parse_cfg(src.get("config_json")),
+                "content_filter": content_filter,
+                "_proxy_policy": proxy_policy.to_config_dict(),
+            }
             base_url = str(src["base_url"]) if src.get("base_url") else None
             try:
                 batch = await asyncio.wait_for(
@@ -434,10 +442,12 @@ class CatalogHarvester:
             if provider is None:
                 continue
             cfg = _parse_cfg(src.get("config_json"))
+            proxy_policy = await resolve_source_proxy_policy(self.db, src)
             cfg_with_year = {
                 **cfg,
                 "harvester_year": target_year,
                 "content_filter": content_filter,
+                "_proxy_policy": proxy_policy.to_config_dict(),
             }
             base_url = str(src["base_url"]) if src.get("base_url") else None
 
@@ -556,8 +566,122 @@ class CatalogHarvester:
         self.state = "IDLE"
         return {"action": "wave", "wave": wave_name, "year": wave_year, "indexed": cnt}
 
+    async def run_startup_warmup(self) -> int:
+        """Warm up the first 3 pages of fresh titles on cold start when SQLite has < 300 titles."""
+        if self.check_pause_reason() is not None:
+            return 0
+        try:
+            row = await self.db.fetchone("SELECT COUNT(*) AS cnt FROM titles")
+            existing_count = int(row["cnt"]) if row else 0
+        except Exception:
+            return 0
+
+        threshold = int(getattr(self.settings, "startup_warmup_threshold", 300))
+        if existing_count >= threshold:
+            return 0
+
+        pages_to_warm = max(1, int(getattr(self.settings, "startup_warmup_pages", 3)))
+        sources = await self._get_catalog_sources()
+        if not sources:
+            return 0
+
+        content_filter = await get_harvester_content_filter(self.db)
+        indexed = 0
+        self.state = "STARTUP_WARMUP"
+        self.last_run_at = now_iso()
+
+        for page in range(1, pages_to_warm + 1):
+            if self._stop_requested or self.check_pause_reason() is not None:
+                break
+            for src in sources:
+                if self._stop_requested or self.check_pause_reason() is not None:
+                    break
+                pkey = str(src["provider_key"])
+                provider = self.registry.get(pkey)
+                if provider is None:
+                    continue
+                proxy_policy = await resolve_source_proxy_policy(self.db, src)
+                cfg = {
+                    **_parse_cfg(src.get("config_json")),
+                    "content_filter": content_filter,
+                    "_proxy_policy": proxy_policy.to_config_dict(),
+                }
+                base_url = str(src["base_url"]) if src.get("base_url") else None
+                if pkey == "tmdb_catalog":
+                    kinds_to_warm: list[str | None] = ["MOVIE", "SERIES"]
+                elif pkey in ("shikimori_catalog", "online_extractors"):
+                    kinds_to_warm = ["ANIME"]
+                else:
+                    kinds_to_warm = [None]
+
+                for kind_arg in kinds_to_warm:
+                    if self._stop_requested or self.check_pause_reason() is not None:
+                        break
+                    try:
+                        batch = await asyncio.wait_for(
+                            provider.fetch_catalog(
+                                kind_arg,
+                                20,
+                                page=page,
+                                base_url=base_url,
+                                config=cfg,
+                            ),
+                            timeout=8.0,
+                        )
+                        if batch:
+                            filtered = [
+                                t
+                                for t in batch
+                                if should_ingest_title(
+                                    original_language=t.original_language,
+                                    title=t.title,
+                                    description=t.short_description,
+                                    original_title=t.original_title,
+                                    vote_count=t.vote_count,
+                                    popularity=t.popularity,
+                                    content_kind=t.content_kind,
+                                    country_label=t.country_label,
+                                    series_status=t.series_status,
+                                    release_date=t.release_date,
+                                    year=t.year,
+                                    content_filter=content_filter,
+                                    enforce_thresholds=False,
+                                )
+                            ]
+                            if filtered:
+                                cnt = await upsert_catalog_titles(
+                                    self.db,
+                                    None,
+                                    filtered,
+                                    source_id=str(src["source_id"]),
+                                    cache_images=False,
+                                )
+                                indexed += cnt
+                    except Exception as exc:
+                        logger.debug(
+                            "Startup warmup p.%d (%s) on %s failed: %s",
+                            page,
+                            kind_arg or "ALL",
+                            src["source_id"],
+                            exc,
+                        )
+
+        self.indexed_session += indexed
+        self.state = "IDLE"
+        if indexed > 0 and self.ram_cache is not None:
+            self.ram_cache.invalidate_prefix("catalog:")
+        return indexed
+
     async def run_loop(self) -> None:
         await self._load_persisted_cursor()
+        if self.settings.harvester_enabled:
+            try:
+                await self.run_startup_warmup()
+            except asyncio.CancelledError:
+                self.state = "STOPPED"
+                raise
+            except Exception as exc:
+                logger.debug("Startup warmup skipped: %s", exc)
         interval = max(1.5, float(self.settings.harvester_min_interval_sec))
         while not self._stop_requested:
             try:

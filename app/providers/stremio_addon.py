@@ -351,6 +351,7 @@ class StremioAddonProvider(BaseMediaProvider):
         limit: int = MAX_CATALOG_BATCH_LIMIT,
         cat_info: dict[str, Any] | None = None,
         forced_kind: str | None = None,
+        config: dict[str, Any] | None = None,
     ) -> list[MediaTitleDTO]:
         root = normalize_addon_root(manifest_url)
         if not root:
@@ -363,8 +364,8 @@ class StremioAddonProvider(BaseMediaProvider):
             url = f"{root}/catalog/{media_type}/{catalog_id}/skip={skip}.json"
         else:
             url = f"{root}/catalog/{media_type}/{catalog_id}.json"
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(config)
+        owns = self._owns_http_client(client)
         try:
             resp = await client.get(url, timeout=5.0)
             if resp.status_code == 404:
@@ -404,8 +405,8 @@ class StremioAddonProvider(BaseMediaProvider):
             return []
         capped = clamp_catalog_limit(limit)
 
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(cfg)
+        owns = self._owns_http_client(client)
         try:
             manifest = await self._fetch_manifest(client, root)
             selected = self._select_manifest_catalogs(manifest, content_kind, for_search=False)
@@ -426,6 +427,7 @@ class StremioAddonProvider(BaseMediaProvider):
                     page=page,
                     limit=capped - len(results),
                     cat_info=cat,
+                    config=cfg,
                 )
                 for dto in batch:
                     if dto.external_id not in seen_ids:
@@ -458,8 +460,8 @@ class StremioAddonProvider(BaseMediaProvider):
             return []
         capped = clamp_catalog_limit(limit)
 
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(cfg)
+        owns = self._owns_http_client(client)
         try:
             manifest = await self._fetch_manifest(client, root)
             selected = self._select_manifest_catalogs(manifest, content_kind, for_search=True)
@@ -482,6 +484,7 @@ class StremioAddonProvider(BaseMediaProvider):
                     limit=capped - len(results),
                     cat_info=cat,
                     forced_kind=kind_up if kind_up in ("DORAMA", "ANIME", "DONGHUA") else None,
+                    config=cfg,
                 )
                 for dto in batch:
                     if dto.external_id not in seen_ids:
@@ -573,8 +576,8 @@ class StremioAddonProvider(BaseMediaProvider):
         stremio_id = self._build_stremio_id(ctx)
         url = f"{root}/stream/{stremio_type}/{quote(stremio_id)}.json"
 
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(ctx.source_config)
+        owns = self._owns_http_client(client)
         try:
             resp = await client.get(url)
             if resp.status_code in (401, 403):
@@ -727,13 +730,22 @@ class StremioAddonProvider(BaseMediaProvider):
             "resources": resource_names,
             "types": types,
             "catalogs_count": len(catalogs),
+            "has_stream": has_stream,
+            "has_catalog": has_catalog,
+            "is_torrent_only_suspect": looks_torrent_only,
+            "warning": warning_message,
             "has_stream_resource": has_stream,
             "has_catalog_resource": has_catalog,
             "torrent_only_warning": looks_torrent_only,
             "warning_message": warning_message,
         }
 
-    async def validate_manifest(self, manifest_url: str) -> dict[str, Any]:
+    async def validate_manifest(
+        self,
+        manifest_url: str,
+        *,
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         root = normalize_addon_root(manifest_url)
         if not root:
             return {
@@ -742,8 +754,8 @@ class StremioAddonProvider(BaseMediaProvider):
                 "message": "Укажите URL manifest.json",
                 "ping_ms": None,
             }
-        client = self._require_http_client()
-        owns = self.http_client is None
+        client = self._require_http_client(config)
+        owns = self._owns_http_client(client)
         started = time.perf_counter()
         try:
             resp = await client.get(f"{root}/manifest.json", timeout=5.0)
@@ -788,4 +800,4 @@ class StremioAddonProvider(BaseMediaProvider):
     ) -> dict[str, Any]:
         cfg = config or {}
         raw = (base_url or cfg.get("manifest_url") or "").strip()
-        return await self.validate_manifest(raw)
+        return await self.validate_manifest(raw, config=cfg)

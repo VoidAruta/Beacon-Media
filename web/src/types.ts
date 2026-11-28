@@ -133,6 +133,16 @@ export interface TitleDetail extends TitleCard {
   }>;
 }
 
+export interface TitleStreamsInfo {
+  title_id: string;
+  playable_status: 'unknown' | 'verified' | 'unavailable';
+  available_studios: AudioTrack[];
+  preferred_studio?: string | null;
+  title_pref?: TitlePlaybackPref | null;
+  match_info?: TitleMatchInfo;
+  episodes_audio: Record<string, AudioTrack[]>;
+}
+
 export interface MatchCandidate {
   source: 'aniliberty' | 'hdrezka';
   external_key: string;
@@ -390,6 +400,26 @@ export interface MediaSourceInfo {
   titles_count: number;
   is_metadata_only?: boolean;
   capabilities?: Record<string, boolean>;
+  proxy_mode?: ProxyMode;
+  proxy_profile_id?: string | null;
+  proxy_media?: boolean;
+}
+
+export type ProxyMode = 'direct' | 'proxy' | 'auto_fallback';
+
+export interface ProxyProfile {
+  id: string;
+  name: string;
+  proxy_url: string;
+  is_default: boolean;
+  created_at: string;
+}
+
+export interface ProxyTestResult {
+  ok: boolean;
+  latency_ms: number | null;
+  exit_ip: string | null;
+  error?: string | null;
 }
 
 export interface ProviderTypeMeta {

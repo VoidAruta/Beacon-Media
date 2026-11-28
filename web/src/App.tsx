@@ -57,6 +57,7 @@ export default function App() {
   const [needsProfilePick, setNeedsProfilePick] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
+  const [optimisticTitleCard, setOptimisticTitleCard] = useState<TitleCard | null>(null);
 
   // Global VOD player state
   const [vodPlay, setVodPlay] = useState<{
@@ -104,6 +105,7 @@ export default function App() {
         savedCatalogScrollRef.current = window.scrollY;
         savedCatalogUrlRef.current = `${window.location.pathname}${window.location.search}`;
       }
+      setOptimisticTitleCard(card);
       const nextUrl = buildTitleUrl(card);
       pushRoute(
         nextUrl,
@@ -113,7 +115,7 @@ export default function App() {
           source: card.provider_key || card.source_id || 'local',
           externalId: card.external_id || card.title_id,
         },
-        { titleId: card.title_id },
+        { titleId: card.title_id, initialCard: card },
       );
     },
     [pushRoute],
@@ -157,8 +159,14 @@ export default function App() {
       if (parsed.name === 'title') {
         const stateTitleId =
           ev.state && typeof ev.state.titleId === 'string' ? ev.state.titleId : undefined;
+        const stateCard =
+          ev.state && ev.state.initialCard && typeof ev.state.initialCard === 'object'
+            ? (ev.state.initialCard as TitleCard)
+            : null;
+        setOptimisticTitleCard(stateCard);
         setRoute(stateTitleId ? { ...parsed, titleId: stateTitleId } : parsed);
       } else {
+        setOptimisticTitleCard(null);
         setRoute(parsed);
         if (parsed.name === 'catalog') {
           setCatalogQuery(parsed.query);
@@ -329,7 +337,19 @@ export default function App() {
   const harvesterRunning = Boolean(metrics?.harvester?.running && !metrics?.harvester?.paused);
   const titleTarget: TitleRouteTarget | null =
     route.name === 'title'
-      ? { titleId: route.titleId, source: route.source, externalId: route.externalId }
+      ? {
+          titleId: route.titleId,
+          source: route.source,
+          externalId: route.externalId,
+          initialCard:
+            optimisticTitleCard &&
+            ((route.titleId && optimisticTitleCard.title_id === route.titleId) ||
+              (route.externalId &&
+                (optimisticTitleCard.external_id === route.externalId ||
+                  optimisticTitleCard.title_id === route.externalId)))
+              ? optimisticTitleCard
+              : undefined,
+        }
       : null;
 
   return (

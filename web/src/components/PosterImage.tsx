@@ -1,21 +1,33 @@
 import { useEffect, useState } from 'react';
 import { Film } from 'lucide-react';
+import { getProxiedPosterUrl } from '../lib/api';
 
 interface PosterImageProps {
   src?: string | null;
   alt: string;
   className?: string;
   fallbackLabel?: string;
+  size?: 'w342' | 'w500' | 'w780' | 'original';
 }
 
-export function PosterImage({ src, alt, className = '', fallbackLabel }: PosterImageProps) {
-  const [failed, setFailed] = useState(false);
+export function PosterImage({
+  src,
+  alt,
+  className = '',
+  fallbackLabel,
+  size = 'w342',
+}: PosterImageProps) {
+  const proxiedSrc = getProxiedPosterUrl(src, size);
+  const [stage, setStage] = useState<'proxy' | 'direct' | 'failed'>('proxy');
 
   useEffect(() => {
-    setFailed(false);
-  }, [src]);
+    setStage('proxy');
+  }, [src, size]);
 
-  if (!src || failed) {
+  const effectiveSrc =
+    stage === 'proxy' ? proxiedSrc : stage === 'direct' ? src || null : null;
+
+  if (!effectiveSrc || stage === 'failed') {
     return (
       <div
         className={`flex flex-col items-center justify-center bg-gradient-to-br from-[#1C212B] via-[#151922] to-[#0F1115] text-slate-400 select-none ${className}`}
@@ -31,12 +43,18 @@ export function PosterImage({ src, alt, className = '', fallbackLabel }: PosterI
 
   return (
     <img
-      src={src}
+      src={effectiveSrc}
       alt={alt}
       loading="lazy"
       decoding="async"
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={() => {
+        if (stage === 'proxy' && src && proxiedSrc && proxiedSrc !== src) {
+          setStage('direct');
+        } else {
+          setStage('failed');
+        }
+      }}
       className={`object-cover bg-[#181C23] ${className}`}
     />
   );

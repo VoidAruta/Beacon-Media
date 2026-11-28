@@ -69,9 +69,11 @@ test('parses /curator and /settings routes with sub-tabs', () => {
   assert.deepEqual(parseAppRoute('/settings'), { name: 'settings', section: 'devices' });
   assert.deepEqual(parseAppRoute('/settings', '?section=cache'), { name: 'settings', section: 'cache' });
   assert.deepEqual(parseAppRoute('/settings', '?section=content'), { name: 'settings', section: 'content' });
+  assert.deepEqual(parseAppRoute('/settings', '?section=network'), { name: 'settings', section: 'network' });
   assert.equal(buildSettingsUrl('devices'), '/settings');
   assert.equal(buildSettingsUrl('profiles'), '/settings?section=profiles');
   assert.equal(buildSettingsUrl('content'), '/settings?section=content');
+  assert.equal(buildSettingsUrl('network'), '/settings?section=network');
 });
 
 test('round-trips language, playableOnly, and upcomingOnly filters in catalog URL', () => {

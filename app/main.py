@@ -21,6 +21,7 @@ from app.api.ws.manager import DeviceConnectionManager
 from app.core.cache import ActiveStreamTracker, TTLLRUCache
 from app.core.config import Settings
 from app.core.errors import ApiError, register_exception_handlers
+from app.core.proxy_router import ProxyClientManager, create_http_client
 from app.db.connection import Database
 from app.db.migrations import run_migrations
 from app.media.image_cache import ImageCacheService
@@ -104,15 +105,17 @@ def create_app(
         await run_migrations(db)
 
         owns_http = http_client is None
-        client = http_client or httpx.AsyncClient(
+        client = http_client or create_http_client(
             timeout=httpx.Timeout(15.0, connect=3.0),
             limits=httpx.Limits(max_connections=24, max_keepalive_connections=8),
             follow_redirects=True,
             headers={"User-Agent": "BeaconMedia/1.0"},
         )
+        proxy_manager = ProxyClientManager(client)
         image_cache = ImageCacheService(cfg, http_client=client)
         registry = ProviderRegistry(
             http_client=client,
+            proxy_manager=proxy_manager,
             tmdb_api_base=cfg.tmdb_api_base,
             shikimori_api_base=cfg.shikimori_api_base,
             shikimori_min_interval_sec=cfg.shikimori_min_interval_sec,
@@ -149,6 +152,7 @@ def create_app(
         app.state.settings = cfg
         app.state.db = db
         app.state.http_client = client
+        app.state.proxy_manager = proxy_manager
         app.state.has_injected_http_client = http_client is not None
         app.state.image_cache = image_cache
         app.state.provider_registry = registry
@@ -200,6 +204,7 @@ def create_app(
                         asyncio.gather(*bg_tasks, return_exceptions=True),
                         timeout=1.0,
                     )
+            await proxy_manager.invalidate_all()
             if owns_http:
                 await client.aclose()
             await db.close()

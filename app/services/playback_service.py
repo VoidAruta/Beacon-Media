@@ -15,6 +15,7 @@ import httpx
 
 from app.core.config import Settings
 from app.core.errors import ApiError
+from app.core.proxy_router import resolve_source_proxy_policy
 from app.core.time_utils import to_iso_utc, utc_now
 from app.db.connection import Database
 from app.media.stream_proxy import (
@@ -472,6 +473,8 @@ class PlaybackService:
             playable_sources_tried += 1
 
             src_cfg = _parse_config_json(src["config_json"])
+            proxy_policy = await resolve_source_proxy_policy(db, src)
+            src_cfg["_proxy_policy"] = proxy_policy.to_config_dict()
             ctx = PlaybackContextDTO(
                 title_id=title_id,
                 episode_id=episode_id,
@@ -554,8 +557,11 @@ class PlaybackService:
                 continue
 
             try:
+                hls_client = getattr(provider, "http_client", None)
+                if proxy_policy.proxy_media and hasattr(provider, "_require_http_client"):
+                    hls_client = provider._require_http_client(src_cfg)
                 candidate = await _evaluate_hls_codec_need(
-                    getattr(provider, "http_client", None),
+                    hls_client,
                     candidate,
                     require_tv_compat=require_tv_compat,
                     max_height=effective_height,

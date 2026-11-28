@@ -36,6 +36,7 @@ class Settings:
 
     # Storage & media limits (Beacon ARM64 384MB RAM / limited /data partition)
     media_quota_mb: int = 300
+    posters_cache_max_mb: int = 300
     media_touch_interval_sec: int = 24 * 3600  # Avoid flash wear: touch LRU at most once per 24h
     max_image_download_bytes: int = 10 * 1024 * 1024  # 10 MB
     max_image_pixels: int = 25_000_000
@@ -57,6 +58,8 @@ class Settings:
     ram_cache_ttl_sec: int = 600
     harvester_enabled: bool = True
     harvester_min_interval_sec: float = 1.5
+    startup_warmup_threshold: int = 300
+    startup_warmup_pages: int = 3
     web_completion_threshold_percent: int = 85
     media_cache_dir: Path | None = None
     media_cache_min_free_bytes: int = 1610612736  # 1.5 GiB
@@ -114,6 +117,15 @@ class Settings:
         return self.media_dir / "channels"
 
     @property
+    def posters_cache_dir(self) -> Path:
+        assert self.data_dir is not None
+        return self.data_dir / "posters_cache"
+
+    @property
+    def posters_cache_max_bytes(self) -> int:
+        return max(1, int(self.posters_cache_max_mb)) * 1024 * 1024
+
+    @property
     def media_quota_bytes(self) -> int:
         return self.media_quota_mb * 1024 * 1024
 
@@ -121,5 +133,6 @@ class Settings:
         assert self.data_dir is not None
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.posters_dir.mkdir(parents=True, exist_ok=True)
+        self.posters_cache_dir.mkdir(parents=True, exist_ok=True)
         self.backdrops_dir.mkdir(parents=True, exist_ok=True)
         self.channels_dir.mkdir(parents=True, exist_ok=True)

@@ -321,16 +321,70 @@ class BaseMediaProvider(ABC):
     display_name: str
     is_metadata_only: bool = False
 
-    def __init__(self, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        http_client: httpx.AsyncClient | None = None,
+        *,
+        proxy_manager: Any | None = None,
+    ) -> None:
         self.http_client = http_client
+        self.proxy_manager = proxy_manager
 
     def set_http_client(self, http_client: httpx.AsyncClient | None) -> None:
         self.http_client = http_client
 
-    def _require_http_client(self) -> httpx.AsyncClient:
+    def set_proxy_manager(self, proxy_manager: Any | None) -> None:
+        self.proxy_manager = proxy_manager
+
+    def _require_http_client(self, config: dict[str, Any] | None = None) -> Any:
+        from app.core.proxy_router import (
+            ProxyAwareHttpClient,
+            ProxyRoutePolicy,
+            create_http_client,
+        )
+
+        policy_raw = None
+        if isinstance(config, dict):
+            if isinstance(config.get("_proxy_policy"), dict):
+                policy_raw = config["_proxy_policy"]
+            elif config.get("proxy_mode") or config.get("proxy_url"):
+                policy_raw = config
+        policy = ProxyRoutePolicy.from_mapping(policy_raw) if policy_raw else None
+
+        if policy and policy.proxy_mode in ("proxy", "auto_fallback") and policy.proxy_url:
+            if self.proxy_manager is not None:
+                return self.proxy_manager.get_routed_client(policy)
+            direct_cl = self.http_client or create_http_client(
+                timeout=httpx.Timeout(10.0, connect=3.0),
+                follow_redirects=True,
+            )
+            proxy_cl = create_http_client(
+                proxy_url=policy.proxy_url,
+                timeout=httpx.Timeout(10.0, connect=3.0),
+                follow_redirects=True,
+            )
+            return ProxyAwareHttpClient(
+                direct_client=direct_cl,
+                proxy_client=proxy_cl,
+                policy=policy,
+                owns_direct=self.http_client is None,
+                owns_proxy=True,
+            )
+
         if self.http_client is not None:
             return self.http_client
-        return httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0), follow_redirects=True)
+        return create_http_client(
+            timeout=httpx.Timeout(10.0, connect=3.0),
+            follow_redirects=True,
+        )
+
+    def _owns_http_client(self, client: Any) -> bool:
+        """True only when _require_http_client allocated a standalone client that caller must close."""
+        if client is self.http_client:
+            return False
+        if self.proxy_manager is not None and getattr(client, "_direct", None) is self.proxy_manager.direct_client:
+            return False
+        return True
 
     async def fetch_collections(self) -> list[MediaTitleDTO]:
         """Return titles and episodes for initial or periodic catalog sync."""
