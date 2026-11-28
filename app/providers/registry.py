@@ -128,6 +128,7 @@ async def ensure_online_extractors_source(db: Database, registry: ProviderRegist
                 json.dumps(
                     {
                         "aniliberty_url": "https://aniliberty.top/api/v1",
+                        "rezka_url": "",
                         "enable_aniliberty": True,
                         "enable_anime_dl_core": True,
                         "enable_rezka": True,
@@ -137,6 +138,23 @@ async def ensure_online_extractors_source(db: Database, registry: ProviderRegist
                 now,
             ),
         )
+        existing_online = await db.fetchone(
+            "SELECT config_json FROM sources WHERE source_id = 'src_online_extractors'"
+        )
+        if existing_online is not None:
+            try:
+                existing_cfg = json.loads(str(existing_online["config_json"] or "{}"))
+                if not isinstance(existing_cfg, dict):
+                    existing_cfg = {}
+            except Exception:
+                existing_cfg = {}
+            if "rezka_url" not in existing_cfg:
+                existing_cfg["rezka_url"] = str(existing_cfg.get("rezka_mirror") or "").strip()
+                existing_cfg.setdefault("aniliberty_url", "https://aniliberty.top/api/v1")
+                await db.execute(
+                    "UPDATE sources SET config_json = ?, updated_at = ? WHERE source_id = 'src_online_extractors'",
+                    (json.dumps(existing_cfg, ensure_ascii=False), now),
+                )
 
     shiki_prov = registry.get("shikimori_catalog")
     if shiki_prov is not None:

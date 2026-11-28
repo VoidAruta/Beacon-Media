@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import re
+import time
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -25,10 +27,24 @@ from app.providers.base import (
     is_tv_incompatible_release,
     make_safe_title_id,
 )
+from app.providers.matching import (
+    MIN_AUTO_MATCH_SCORE,
+    MIN_PERSIST_CONFIDENCE,
+    MatchCandidate,
+    extract_year_from_text,
+    normalize_match_text,
+    normalize_release_type,
+    score_release_candidate,
+)
 
 logger = logging.getLogger("beacon.provider.online_extractors")
 
 DEFAULT_ANILIBERTY_API = "https://aniliberty.top/api/v1"
+FAILOVER_HTTP_STATUSES = {403, 502, 503, 504, 520, 521, 522, 523, 524}
+
+_IMDB_ID_RE = re.compile(r"\b(tt\d{6,9})\b", re.IGNORECASE)
+_YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+_NON_ALNUM_RE = re.compile(r"[^a-zа-я0-9]+", re.IGNORECASE)
 
 
 def _try_import(module_name: str) -> Any | None:
@@ -79,18 +95,109 @@ class OnlineExtractorsProvider(BaseMediaProvider):
     # AniLiberty v1 (pure httpx + OP/ED intro timestamps)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _parse_mirror_urls(raw: Any) -> list[str]:
+        if not raw:
+            return []
+        items: list[str] = []
+        if isinstance(raw, (list, tuple)):
+            for x in raw:
+                if isinstance(x, str) and x.strip():
+                    items.append(x.strip().rstrip("/"))
+        elif isinstance(raw, str):
+            for part in re.split(r"[\n,;]+", raw):
+                cleaned = part.strip().rstrip("/")
+                if cleaned:
+                    items.append(cleaned)
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for u in items:
+            if u.startswith(("http://", "https://")) and u not in seen:
+                seen.add(u)
+                deduped.append(u)
+        return deduped
+
     def _pick_aniliberty_api_base(
         self, base_url: str | None, config: dict[str, Any]
     ) -> str:
         explicit = str(config.get("aniliberty_url") or "").strip()
         if explicit:
-            return explicit.rstrip("/")
+            cleaned = explicit.rstrip("/")
+            if not cleaned.endswith("/api/v1") and "/api/" not in cleaned:
+                return f"{cleaned}/api/v1"
+            return cleaned
         if base_url and ("aniliberty" in base_url.lower() or "anilibria" in base_url.lower()):
             cleaned = base_url.rstrip("/")
             if not cleaned.endswith("/api/v1"):
                 return f"{cleaned}/api/v1"
             return cleaned
         return DEFAULT_ANILIBERTY_API
+
+    def _get_aniliberty_bases(
+        self, base_url: str | None, config: dict[str, Any]
+    ) -> list[str]:
+        primary = self._pick_aniliberty_api_base(base_url, config)
+        raw_fb = (
+            config.get("aniliberty_fallback_urls")
+            or config.get("fallback_urls")
+            or []
+        )
+        out = [primary]
+        for u in self._parse_mirror_urls(raw_fb):
+            norm = u if (u.endswith("/api/v1") or "/api/" in u) else f"{u}/api/v1"
+            if norm not in out:
+                out.append(norm)
+        return out
+
+    async def _aniliberty_get_with_failover(
+        self,
+        client: httpx.AsyncClient,
+        api_bases: list[str],
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 5.0,
+    ) -> tuple[httpx.Response | None, str, Exception | None]:
+        last_exc: Exception | None = None
+        last_resp: httpx.Response | None = None
+        active_base = api_bases[0] if api_bases else DEFAULT_ANILIBERTY_API
+        rel_path = path if path.startswith("/") else f"/{path}"
+
+        for idx, base in enumerate(api_bases):
+            active_base = base
+            try:
+                resp = await client.get(
+                    f"{base}{rel_path}",
+                    params=params,
+                    headers=headers,
+                    timeout=timeout,
+                )
+                last_resp = resp
+                if resp.status_code in FAILOVER_HTTP_STATUSES and idx + 1 < len(api_bases):
+                    logger.warning(
+                        "AniLiberty mirror %s returned HTTP %s, failing over to next mirror",
+                        base,
+                        resp.status_code,
+                    )
+                    continue
+                return resp, base, None
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if idx + 1 < len(api_bases):
+                    logger.warning(
+                        "AniLiberty mirror %s failed (%s), failing over to next mirror",
+                        base,
+                        exc,
+                    )
+                    continue
+                return None, base, exc
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(api_bases):
+                    continue
+                return None, base, exc
+        return last_resp, active_base, last_exc
 
     @staticmethod
     def _extract_release_payload(raw: Any) -> dict[str, Any] | None:
@@ -105,6 +212,78 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         if isinstance(raw, list) and raw and isinstance(raw[0], dict):
             return raw[0]
         return None
+
+    @staticmethod
+    def _extract_al_candidate_meta(rel: dict[str, Any]) -> dict[str, Any]:
+        alias = str(rel.get("alias") or rel.get("code") or rel.get("id") or "").strip()
+        name_raw = rel.get("name") or rel.get("names")
+        title_ru = ""
+        title_orig = ""
+        alt_names: list[str] = []
+        if isinstance(name_raw, dict):
+            title_ru = str(name_raw.get("main") or name_raw.get("ru") or "").strip()
+            title_orig = str(name_raw.get("english") or name_raw.get("en") or "").strip()
+            alt = str(name_raw.get("alternative") or "").strip()
+            if alt:
+                alt_names.append(alt)
+        elif isinstance(name_raw, str):
+            title_ru = name_raw.strip()
+            title_orig = str(rel.get("name_english") or "").strip()
+        if not title_ru:
+            title_ru = title_orig or alias
+
+        type_raw = rel.get("type")
+        type_str = (
+            str(type_raw.get("value") or type_raw.get("description") or "")
+            if isinstance(type_raw, dict)
+            else str(type_raw or "TV")
+        )
+        norm_type = normalize_release_type(type_str, fallback_content_type="SERIES")
+
+        year_raw = rel.get("year")
+        cand_year = int(year_raw) if str(year_raw or "").isdigit() else extract_year_from_text(title_ru)
+
+        eps_raw = rel.get("episodes")
+        eps_total = rel.get("episodes_total")
+        if isinstance(eps_raw, list) and eps_raw:
+            cand_eps: int | None = len(eps_raw)
+        elif eps_total is not None and str(eps_total).isdigit():
+            cand_eps = int(eps_total)
+        else:
+            cand_eps = None
+
+        ext_ids: dict[str, Any] = {}
+        shiki_raw = rel.get("shikimori") or rel.get("shikimori_id")
+        if isinstance(shiki_raw, dict) and shiki_raw.get("id"):
+            ext_ids["shikimori_id"] = str(shiki_raw["id"])
+        elif shiki_raw is not None and str(shiki_raw).strip().isdigit():
+            ext_ids["shikimori_id"] = str(shiki_raw).strip()
+
+        mal_raw = rel.get("mal_id") or rel.get("myanimelist_id")
+        if mal_raw is not None and str(mal_raw).strip().isdigit():
+            ext_ids["mal_id"] = int(str(mal_raw).strip())
+
+        return {
+            "alias": alias,
+            "title": title_ru,
+            "original_title": title_orig or None,
+            "alt_names": alt_names,
+            "year": cand_year,
+            "content_type": norm_type or "TV",
+            "episodes_count": cand_eps,
+            "external_ids": ext_ids,
+        }
+
+    @staticmethod
+    def _ctx_external_ids_dict(ctx: PlaybackContextDTO | None) -> dict[str, Any]:
+        if ctx is None or ctx.external_ids is None:
+            return {}
+        out: dict[str, Any] = {}
+        for k in ("imdb_id", "tmdb_id", "kp_id", "shikimori_id", "mal_id"):
+            v = getattr(ctx.external_ids, k, None)
+            if v is not None and str(v).strip():
+                out[k] = v
+        return out
 
     @staticmethod
     def _extract_timing_pair(ep: dict[str, Any]) -> tuple[int | None, int | None, int | None]:
@@ -162,36 +341,37 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         fallback_url = max(fallbacks, key=lambda x: x[0])[1] if fallbacks else None
         return chosen[1], fallback_url, chosen[0]
 
-    async def _fetch_aniliberty_release(
+    async def _search_aniliberty_raw_items(
         self,
         client: httpx.AsyncClient,
-        api_base: str,
-        *,
-        alias: str | None,
+        api_bases: list[str],
         queries: list[str],
-    ) -> dict[str, Any] | None:
+    ) -> tuple[list[dict[str, Any]], str]:
         headers = {"Accept": "application/json", "User-Agent": "BeaconMedia/1.0"}
-        if alias:
-            resp = await client.get(f"{api_base}/anime/releases/{alias}", headers=headers)
-            if resp.status_code == 200:
-                rel = self._extract_release_payload(resp.json())
-                if rel is not None:
-                    return rel
+        collected: list[dict[str, Any]] = []
+        seen_aliases: set[str] = set()
+        active_base = api_bases[0] if api_bases else DEFAULT_ANILIBERTY_API
 
         for q in queries:
             if not q or not q.strip():
                 continue
-            resp = await client.get(
-                f"{api_base}/app/search/releases",
+            resp, active_base, _exc = await self._aniliberty_get_with_failover(
+                client,
+                api_bases,
+                "/app/search/releases",
                 params={"query": q.strip()},
                 headers=headers,
             )
-            if resp.status_code == 404:
-                resp = await client.get(
-                    f"{api_base}/anime/catalog/releases",
+            if resp is not None and resp.status_code == 404:
+                resp, active_base, _exc = await self._aniliberty_get_with_failover(
+                    client,
+                    api_bases,
+                    "/anime/catalog/releases",
                     params={"f[search]": q.strip()},
                     headers=headers,
                 )
+            if resp is None:
+                continue
             if resp.status_code in (401, 403):
                 raise ProviderError(
                     f"AniLiberty HTTP {resp.status_code}",
@@ -203,37 +383,124 @@ class OnlineExtractorsProvider(BaseMediaProvider):
 
             raw = resp.json()
             items = raw.get("data") if isinstance(raw, dict) else raw
-            if not isinstance(items, list) or not items:
+            if not isinstance(items, list):
                 continue
-            first = items[0]
-            if isinstance(first, dict):
-                if isinstance(first.get("episodes"), list) and first["episodes"]:
-                    return first
-                found_alias = first.get("alias") or first.get("id")
-                if found_alias:
-                    det_resp = await client.get(
-                        f"{api_base}/anime/releases/{found_alias}", headers=headers
-                    )
-                    if det_resp.status_code == 200:
-                        rel = self._extract_release_payload(det_resp.json())
-                        if rel is not None:
-                            return rel
-                    return first
-        return None
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                key = str(item.get("alias") or item.get("code") or item.get("id") or "").strip()
+                if key and key in seen_aliases:
+                    continue
+                if key:
+                    seen_aliases.add(key)
+                collected.append(item)
+        return collected, active_base
+
+    async def _fetch_aniliberty_release(
+        self,
+        client: httpx.AsyncClient,
+        api_base: str | list[str],
+        *,
+        alias: str | None,
+        queries: list[str],
+        ctx: PlaybackContextDTO | None = None,
+    ) -> tuple[dict[str, Any] | None, float, str | None]:
+        api_bases = api_base if isinstance(api_base, list) else [api_base]
+        headers = {"Accept": "application/json", "User-Agent": "BeaconMedia/1.0"}
+
+        if alias:
+            resp, _used_base, _exc = await self._aniliberty_get_with_failover(
+                client, api_bases, f"/anime/releases/{alias}", headers=headers
+            )
+            if resp is not None and resp.status_code == 200:
+                rel = self._extract_release_payload(resp.json())
+                if rel is not None:
+                    meta = self._extract_al_candidate_meta(rel)
+                    return rel, 1.0, meta["title"]
+
+        raw_items, active_base = await self._search_aniliberty_raw_items(
+            client, api_bases, queries
+        )
+        if not raw_items:
+            return None, 0.0, None
+
+        # Strict candidate scoring — NEVER blindly select results[0]
+        target_ext = self._ctx_external_ids_dict(ctx)
+        scored_items: list[tuple[int, float, dict[str, Any], dict[str, Any]]] = []
+        for item in raw_items:
+            meta = self._extract_al_candidate_meta(item)
+            if ctx is not None:
+                sc, conf, _reasons = score_release_candidate(
+                    target_title=ctx.title,
+                    target_original=ctx.original_title,
+                    target_romaji=ctx.romaji_title,
+                    target_year=ctx.year or None,
+                    target_content_type=ctx.content_type,
+                    target_content_kind=ctx.content_kind,
+                    target_episodes_count=ctx.episodes_count or None,
+                    target_season_number=ctx.season_number or None,
+                    target_external_ids=target_ext,
+                    cand_title=meta["title"],
+                    cand_original=meta["original_title"],
+                    cand_alt_names=meta["alt_names"],
+                    cand_year=meta["year"],
+                    cand_type=meta["content_type"],
+                    cand_episodes_count=meta["episodes_count"],
+                    cand_external_ids=meta["external_ids"],
+                )
+            else:
+                q_main = queries[0] if queries else ""
+                sc, conf, _reasons = score_release_candidate(
+                    target_title=q_main,
+                    cand_title=meta["title"],
+                    cand_original=meta["original_title"],
+                    cand_alt_names=meta["alt_names"],
+                    cand_year=meta["year"],
+                    cand_type=meta["content_type"],
+                    cand_episodes_count=meta["episodes_count"],
+                    cand_external_ids=meta["external_ids"],
+                )
+            scored_items.append((sc, conf, item, meta))
+
+        scored_items.sort(key=lambda x: (-x[0], -x[1]))
+        best_sc, best_conf, best_item, best_meta = scored_items[0]
+        if best_sc < MIN_AUTO_MATCH_SCORE:
+            logger.info(
+                "AniLiberty rejected weak top candidate '%s' (score=%d, conf=%.2f) for '%s'",
+                best_meta["title"],
+                best_sc,
+                best_conf,
+                ctx.title if ctx else (queries[0] if queries else ""),
+            )
+            return None, 0.0, None
+
+        if isinstance(best_item.get("episodes"), list) and best_item["episodes"]:
+            return best_item, best_conf, best_meta["title"]
+
+        found_alias = best_item.get("alias") or best_item.get("id")
+        if found_alias:
+            det_resp, _b, _e = await self._aniliberty_get_with_failover(
+                client, [active_base, *[b for b in api_bases if b != active_base]], f"/anime/releases/{found_alias}", headers=headers
+            )
+            if det_resp is not None and det_resp.status_code == 200:
+                rel = self._extract_release_payload(det_resp.json())
+                if rel is not None:
+                    return rel, best_conf, best_meta["title"]
+        return best_item, best_conf, best_meta["title"]
 
     async def _resolve_aniliberty(
         self,
         client: httpx.AsyncClient,
         ctx: PlaybackContextDTO,
-        api_base: str,
+        api_base: str | list[str],
     ) -> ResolvedStreamDTO:
         alias = ctx.external_ids.aniliberty_alias if ctx.external_ids else None
         queries = [q for q in (ctx.title, ctx.romaji_title, ctx.original_title) if q]
-        release = await self._fetch_aniliberty_release(
-            client, api_base, alias=alias, queries=queries
+        release, match_conf, match_label = await self._fetch_aniliberty_release(
+            client, api_base, alias=alias, queries=queries, ctx=ctx
         )
         if release is None:
-            raise StreamNotFoundError("Релиз не найден на AniLiberty")
+            raise StreamNotFoundError("Точный релиз не найден на AniLiberty")
 
         episodes = release.get("episodes") or []
         if not isinstance(episodes, list) or not episodes:
@@ -257,8 +524,12 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         intro_start, intro_end, credits_start = self._extract_timing_pair(target_ep)
         discovered_alias = release.get("alias") or release.get("id")
         ext_updates: dict[str, Any] = {}
-        if discovered_alias and not alias:
+        # Persist external ID ONLY when confident (or already explicitly bound)
+        if discovered_alias and not alias and match_conf >= MIN_PERSIST_CONFIDENCE:
             ext_updates["aniliberty_alias"] = str(discovered_alias)
+            ext_updates["match_source"] = "aniliberty"
+            ext_updates["match_label"] = match_label or str(discovered_alias)
+            ext_updates["match_confidence"] = round(match_conf, 3)
 
         return ResolvedStreamDTO(
             upstream_url=upstream,
@@ -330,114 +601,831 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         )
 
     # ------------------------------------------------------------------
-    # Optional HdRezkaApi adapter with configurable mirror URL
+    # Optional HdRezkaApi adapter with configurable mirror URL (rezka_url)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _pick_rezka_mirror(
+        base_url: str | None, config: dict[str, Any]
+    ) -> str | None:
+        explicit = str(
+            config.get("rezka_url") or config.get("rezka_mirror") or ""
+        ).strip()
+        if explicit:
+            return explicit.rstrip("/")
+        if base_url and "anilib" not in base_url.lower():
+            cleaned = base_url.strip().rstrip("/")
+            if cleaned:
+                return cleaned
+        return None
+
+    def _get_rezka_mirrors(
+        self, base_url: str | None, config: dict[str, Any]
+    ) -> list[str]:
+        primary = self._pick_rezka_mirror(base_url, config)
+        out: list[str] = [primary] if primary else []
+        for u in self._parse_mirror_urls(config.get("rezka_fallback_urls")):
+            if u not in out:
+                out.append(u)
+        return out
+
+    def _resolve_hdrezka_classes(self, mod: Any) -> tuple[Any | None, Any | None]:
+        rezka_cls = getattr(mod, "HdRezka", None) or getattr(mod, "HdRezkaApi", None)
+        if rezka_cls is None and self._hdrezka_override is None:
+            api_sub = _try_import("HdRezkaApi.api")
+            if api_sub is not None:
+                rezka_cls = getattr(api_sub, "HdRezkaApi", None) or getattr(
+                    api_sub, "HdRezka", None
+                )
+
+        search_cls = getattr(mod, "HdRezkaSearch", None)
+        if search_cls is None and self._hdrezka_override is None:
+            search_sub = _try_import("HdRezkaApi.search")
+            if search_sub is not None:
+                search_cls = getattr(search_sub, "HdRezkaSearch", None)
+        return rezka_cls, search_cls
+
+    @staticmethod
+    def _normalize_match_text(text: str | None) -> str:
+        if not text:
+            return ""
+        cleaned = str(text).casefold().replace("ё", "е")
+        return _NON_ALNUM_RE.sub(" ", cleaned).strip()
+
+    @staticmethod
+    def _extract_year_from_text(text: str | None) -> int | None:
+        if not text:
+            return None
+        m = _YEAR_RE.search(str(text))
+        return int(m.group(1)) if m else None
+
+    @staticmethod
+    def _normalize_rezka_url(
+        raw_url: str | None, mirror_url: str | None
+    ) -> str | None:
+        if not raw_url:
+            return None
+        val = str(raw_url).strip()
+        if not val:
+            return None
+        if val.startswith("/") and mirror_url:
+            val = urljoin(f"{mirror_url.rstrip('/')}/", val)
+        parsed = urlparse(val)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None
+        return val
+
+    @staticmethod
+    def _extract_imdb_id_from_obj(obj: Any) -> str | None:
+        if obj is None:
+            return None
+        candidates: list[str] = []
+        if isinstance(obj, str):
+            candidates.append(obj)
+        elif isinstance(obj, dict):
+            for key in ("imdb_id", "imdb", "imdb_url", "info", "description", "html"):
+                v = obj.get(key)
+                if isinstance(v, str) and v:
+                    candidates.append(v)
+        else:
+            for attr in ("imdb_id", "imdb", "imdb_url", "info"):
+                try:
+                    v = getattr(obj, attr, None)
+                    if isinstance(v, str) and v:
+                        candidates.append(v)
+                except Exception:
+                    continue
+            try:
+                page = getattr(obj, "page", None)
+                if isinstance(page, str):
+                    candidates.append(page)
+                elif page is not None:
+                    page_text = getattr(page, "text", None)
+                    if isinstance(page_text, str):
+                        candidates.append(page_text)
+            except Exception:
+                pass
+            try:
+                soup = getattr(obj, "soup", None)
+                if soup is not None:
+                    candidates.append(str(soup))
+            except Exception:
+                pass
+
+        for text in candidates:
+            m = _IMDB_ID_RE.search(text)
+            if m:
+                return m.group(1).lower()
+        return None
+
+    @staticmethod
+    def _build_rezka_search_queries(ctx: PlaybackContextDTO) -> list[str]:
+        raw_queries: list[str] = []
+        year_str = str(ctx.year) if ctx.year and ctx.year > 1800 else ""
+
+        if ctx.title and ctx.title.strip():
+            raw_queries.append(ctx.title.strip())
+        if ctx.original_title and ctx.original_title.strip():
+            raw_queries.append(ctx.original_title.strip())
+        if ctx.title and ctx.title.strip() and year_str and year_str not in ctx.title:
+            raw_queries.append(f"{ctx.title.strip()} {year_str}")
+        if (
+            ctx.original_title
+            and ctx.original_title.strip()
+            and year_str
+            and year_str not in ctx.original_title
+        ):
+            raw_queries.append(f"{ctx.original_title.strip()} {year_str}")
+        if ctx.romaji_title and ctx.romaji_title.strip():
+            raw_queries.append(ctx.romaji_title.strip())
+        if ctx.external_ids and ctx.external_ids.imdb_id:
+            raw_queries.append(ctx.external_ids.imdb_id.strip())
+
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for q in raw_queries:
+            key = q.casefold()
+            if key not in seen:
+                seen.add(key)
+                deduped.append(q)
+        return deduped
+
+    def _extract_rezka_candidate_fields(
+        self, item: Any, mirror_url: str | None
+    ) -> dict[str, Any] | None:
+        if isinstance(item, str):
+            raw_url = item
+            cand_title = ""
+            cand_orig = ""
+            cand_info = ""
+            cand_year_raw: Any = None
+            cand_type = ""
+            cand_eps: Any = None
+            cand_imdb = self._extract_imdb_id_from_obj(item)
+        elif isinstance(item, dict):
+            raw_url = str(
+                item.get("url")
+                or item.get("link")
+                or item.get("href")
+                or item.get("rezka_url")
+                or ""
+            )
+            cand_title = str(item.get("title") or item.get("name") or "").strip()
+            cand_orig = str(
+                item.get("original_title")
+                or item.get("orig_title")
+                or item.get("origName")
+                or item.get("name_original")
+                or item.get("subtitle")
+                or ""
+            ).strip()
+            cand_info = str(
+                item.get("info")
+                or item.get("description")
+                or item.get("details")
+                or item.get("extra")
+                or ""
+            ).strip()
+            cand_year_raw = item.get("year")
+            cand_type = str(item.get("type") or item.get("category") or "").strip()
+            cand_eps = item.get("episodes_count") or item.get("episodes")
+            cand_imdb = self._extract_imdb_id_from_obj(item)
+        else:
+            raw_url = str(
+                getattr(item, "url", None) or getattr(item, "link", None) or ""
+            )
+            cand_title = str(
+                getattr(item, "title", None) or getattr(item, "name", None) or ""
+            ).strip()
+            cand_orig = str(
+                getattr(item, "original_title", None)
+                or getattr(item, "origName", None)
+                or getattr(item, "subtitle", None)
+                or ""
+            ).strip()
+            cand_info = str(
+                getattr(item, "info", None)
+                or getattr(item, "description", None)
+                or ""
+            ).strip()
+            cand_year_raw = getattr(item, "year", None)
+            cand_type = str(
+                getattr(item, "type", None) or getattr(item, "category", None) or ""
+            ).strip()
+            cand_eps = getattr(item, "episodes_count", None)
+            cand_imdb = self._extract_imdb_id_from_obj(item)
+
+        url = self._normalize_rezka_url(raw_url, mirror_url)
+        if not url:
+            return None
+
+        cand_year: int | None = None
+        if cand_year_raw is not None and str(cand_year_raw).strip().isdigit():
+            cand_year = int(str(cand_year_raw).strip())
+        if cand_year is None:
+            cand_year = (
+                self._extract_year_from_text(cand_info)
+                or self._extract_year_from_text(cand_title)
+                or self._extract_year_from_text(urlparse(url).path)
+            )
+
+        url_path = urlparse(url).path.lower()
+        if not cand_type:
+            if "/films/" in url_path:
+                cand_type = "MOVIE"
+            elif "/series/" in url_path or "/animation/" in url_path or "/cartoons/" in url_path:
+                cand_type = "TV"
+
+        return {
+            "url": url,
+            "title": cand_title or urlparse(url).path.rsplit("/", 1)[-1],
+            "original_title": cand_orig or None,
+            "info": cand_info,
+            "year": cand_year,
+            "type": normalize_release_type(cand_type),
+            "episodes_count": int(cand_eps) if isinstance(cand_eps, int) else None,
+            "imdb_id": cand_imdb,
+        }
+
+    def _score_rezka_candidate(
+        self,
+        item: Any,
+        ctx: PlaybackContextDTO,
+        mirror_url: str | None,
+    ) -> tuple[int, str, bool] | None:
+        fields = self._extract_rezka_candidate_fields(item, mirror_url)
+        if fields is None:
+            return None
+
+        cand_ext = {"imdb_id": fields["imdb_id"]} if fields["imdb_id"] else {}
+        sc, _conf, reasons = score_release_candidate(
+            target_title=ctx.title,
+            target_original=ctx.original_title,
+            target_romaji=ctx.romaji_title,
+            target_year=ctx.year or None,
+            target_content_type=ctx.content_type,
+            target_content_kind=ctx.content_kind,
+            target_episodes_count=ctx.episodes_count or None,
+            target_season_number=ctx.season_number or None,
+            target_external_ids=self._ctx_external_ids_dict(ctx),
+            cand_title=fields["title"],
+            cand_original=fields["original_title"],
+            cand_year=fields["year"],
+            cand_type=fields["type"],
+            cand_episodes_count=fields["episodes_count"],
+            cand_external_ids=cand_ext,
+            cand_info=f"{fields['info']} {urlparse(fields['url']).path}",
+        )
+        imdb_matched = "id:imdb_id" in reasons
+        return sc, fields["url"], imdb_matched
+
+    async def _search_hdrezka_html(
+        self,
+        client: httpx.AsyncClient,
+        mirror_url: str,
+        query: str,
+    ) -> list[dict[str, Any]]:
+        """Lightweight HTML search fallback via selectolax when HdRezkaSearch is unavailable."""
+        html_parser_mod = _try_import("selectolax.parser")
+        if html_parser_mod is None:
+            return []
+        parser_cls = getattr(html_parser_mod, "HTMLParser", None)
+        if parser_cls is None:
+            return []
+
+        try:
+            resp = await client.get(
+                f"{mirror_url.rstrip('/')}/search/",
+                params={"do": "search", "subaction": "search", "q": query},
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BeaconMedia/1.0",
+                    "Referer": f"{mirror_url.rstrip('/')}/",
+                },
+                timeout=5.0,
+            )
+            if resp.status_code >= 400:
+                return []
+            tree = parser_cls(resp.text)
+            items: list[dict[str, Any]] = []
+            for card in tree.css(".b-content__inline_item"):
+                data_url = card.attributes.get("data-url")
+                link_node = card.css_first(".b-content__inline_item-link a")
+                href = data_url or (
+                    link_node.attributes.get("href") if link_node is not None else None
+                )
+                if not href:
+                    continue
+                title_text = link_node.text(strip=True) if link_node is not None else ""
+                info_node = card.css_first(".b-content__inline_item-link div")
+                info_text = info_node.text(strip=True) if info_node is not None else ""
+                items.append(
+                    {
+                        "title": title_text,
+                        "url": href,
+                        "info": info_text,
+                    }
+                )
+            return items
+        except Exception as exc:
+            logger.debug("HDRezka HTML search fallback failed for '%s': %s", query, exc)
+            return []
+
+    def _extract_hdrezka_stream_sync(
+        self,
+        api_obj: Any,
+        target_url: str,
+        ctx: PlaybackContextDTO,
+    ) -> dict[str, Any]:
+        translators = getattr(api_obj, "translators", {}) or {}
+        tr_entries: list[tuple[str, Any]] = []
+        if isinstance(translators, dict):
+            for k, v in translators.items():
+                if isinstance(k, int) or (
+                    isinstance(k, str) and k.isdigit() and not str(v).isdigit()
+                ):
+                    tr_entries.append((str(v), k))
+                else:
+                    tr_entries.append((str(k), k))
+        elif isinstance(translators, (list, tuple)):
+            for item in translators:
+                tr_entries.append((str(item), item))
+
+        chosen_tr_name: str | None = None
+        chosen_tr_arg: Any = None
+        if tr_entries and ctx.preferred_voiceovers:
+            for pref in ctx.preferred_voiceovers:
+                pref_low = pref.casefold()
+                for tr_name, tr_arg in tr_entries:
+                    if pref_low in tr_name.casefold():
+                        chosen_tr_name = tr_name
+                        chosen_tr_arg = tr_arg
+                        break
+                if chosen_tr_name:
+                    break
+        if chosen_tr_name is None and tr_entries:
+            chosen_tr_name, chosen_tr_arg = tr_entries[0]
+
+        if ctx.content_type == "MOVIE":
+            stream = (
+                api_obj.getStream(translation=chosen_tr_arg)
+                if chosen_tr_arg is not None
+                else api_obj.getStream()
+            )
+        else:
+            season = ctx.season_number or 1
+            episode = ctx.episode_number or 1
+            stream = (
+                api_obj.getStream(season, episode, translation=chosen_tr_arg)
+                if chosen_tr_arg is not None
+                else api_obj.getStream(season, episode)
+            )
+
+        videos = getattr(stream, "videos", {}) or {}
+        candidates: list[tuple[int, str]] = []
+        for q_label, q_urls in videos.items():
+            digits = "".join(ch for ch in str(q_label) if ch.isdigit())
+            h = int(digits) if digits else 720
+            raw_list = (
+                list(q_urls)
+                if isinstance(q_urls, (list, tuple))
+                else [q_urls]
+            )
+            valid_urls: list[str] = []
+            for raw_u in raw_list:
+                u_str = str(raw_u or "").strip()
+                if not u_str.startswith(("http://", "https://")):
+                    continue
+                if ctx.require_tv_compatible and is_tv_incompatible_release(
+                    f"{q_label} {u_str}", max_height=ctx.max_height
+                ):
+                    continue
+                valid_urls.append(u_str)
+            if not valid_urls:
+                continue
+            hls_first = [u for u in valid_urls if ".m3u8" in u.lower()]
+            picked = hls_first[0] if hls_first else valid_urls[0]
+            candidates.append((h, picked))
+
+        if not candidates:
+            return {
+                "url": "",
+                "fallback_url": None,
+                "height": 0,
+                "studio": chosen_tr_name or "HDRezka",
+                "target_url": target_url,
+                "subtitles": [],
+            }
+
+        under_cap = [c for c in candidates if c[0] <= ctx.max_height]
+        if under_cap:
+            under_cap.sort(key=lambda x: x[0], reverse=True)
+            best_h, best_url = under_cap[0]
+            lower = [c for c in under_cap[1:] if c[0] < best_h]
+            fallback_url = lower[0][1] if lower else None
+        else:
+            candidates.sort(key=lambda x: x[0])
+            best_h, best_url = candidates[0]
+            fallback_url = None
+
+        subtitles_out: list[dict[str, str]] = []
+        sub_obj = getattr(stream, "subtitles", None)
+        sub_map = getattr(sub_obj, "subtitles", None) if sub_obj is not None else None
+        if isinstance(sub_map, dict):
+            for idx, (s_label, s_url) in enumerate(sub_map.items(), start=1):
+                if isinstance(s_url, str) and s_url.startswith(("http://", "https://")):
+                    sub_fmt = "srt" if s_url.lower().split("?")[0].endswith(".srt") else "vtt"
+                    subtitles_out.append(
+                        {
+                            "id": f"rezka_sub_{idx}",
+                            "label": str(s_label),
+                            "lang": "ru" if "рус" in str(s_label).casefold() else "en",
+                            "url": s_url,
+                            "format": sub_fmt,
+                        }
+                    )
+
+        return {
+            "url": best_url,
+            "fallback_url": fallback_url,
+            "height": best_h,
+            "studio": chosen_tr_name or "HDRezka",
+            "target_url": target_url,
+            "subtitles": subtitles_out,
+        }
+
     async def _resolve_with_hdrezka(
-        self, ctx: PlaybackContextDTO, mirror_url: str | None
+        self,
+        client: httpx.AsyncClient,
+        ctx: PlaybackContextDTO,
+        mirror_urls: str | list[str] | None,
     ) -> ResolvedStreamDTO:
         mod = self._get_hdrezka()
         if mod is None:
             raise StreamNotFoundError("HdRezkaApi не установлен")
 
-        rezka_cls = getattr(mod, "HdRezka", None) or getattr(mod, "HdRezkaApi", None)
+        rezka_cls, search_cls = self._resolve_hdrezka_classes(mod)
         if rezka_cls is None:
             raise StreamNotFoundError("HdRezkaApi класс не найден")
 
-        target_url = ctx.external_ids.rezka_url if ctx.external_ids else None
-        if not target_url:
-            if not mirror_url:
-                raise StreamNotFoundError("Зеркало HDRezka и rezka_url не заданы")
-            search_cls = getattr(mod, "HdRezkaSearch", None)
-            if search_cls is None:
-                raise StreamNotFoundError("HdRezkaSearch не найден в HdRezkaApi")
+        mirrors = (
+            [m for m in mirror_urls if m]
+            if isinstance(mirror_urls, list)
+            else ([mirror_urls] if mirror_urls else [])
+        )
+        primary_mirror = mirrors[0] if mirrors else None
 
-            def _search_sync() -> str | None:
-                searcher = search_cls(mirror_url.rstrip("/"))
-                found = searcher(ctx.title)
-                if isinstance(found, list) and found:
-                    first = found[0]
-                    return str(getattr(first, "url", None) or first.get("url") if isinstance(first, dict) else first)
-                return None
+        saved_url = (
+            self._normalize_rezka_url(ctx.external_ids.rezka_url, primary_mirror)
+            if ctx.external_ids and ctx.external_ids.rezka_url
+            else None
+        )
+        res: dict[str, Any] | None = None
+        last_extract_err: Exception | None = None
+        winning_confidence = 1.0
+        winning_label = ctx.title
+        active_mirror = primary_mirror
 
-            target_url = await asyncio.to_thread(_search_sync)
-            if not target_url:
-                raise StreamNotFoundError("Тайтл не найден на зеркале HDRezka")
+        # 1. Fast path: reuse saved title_external_ids.rezka_url across primary + fallback mirrors
+        if saved_url:
+            candidate_saved_urls = [saved_url]
+            s_parsed = urlparse(saved_url)
+            for m_url in mirrors:
+                m_parsed = urlparse(m_url)
+                if (
+                    m_parsed.scheme in ("http", "https")
+                    and m_parsed.netloc
+                    and m_parsed.netloc != s_parsed.netloc
+                ):
+                    rewritten = f"{m_parsed.scheme}://{m_parsed.netloc}{s_parsed.path}"
+                    if s_parsed.query:
+                        rewritten = f"{rewritten}?{s_parsed.query}"
+                    if rewritten not in candidate_saved_urls:
+                        candidate_saved_urls.append(rewritten)
 
-        def _extract_sync() -> dict[str, Any]:
-            api_obj = rezka_cls(target_url)
-            translators = getattr(api_obj, "translators", {}) or {}
-            chosen_tr = None
-            if translators and ctx.preferred_voiceovers:
-                for pref in ctx.preferred_voiceovers:
-                    for tr_name in translators:
-                        if pref.casefold() in str(tr_name).casefold():
-                            chosen_tr = str(tr_name)
-                            break
-                    if chosen_tr:
+            for direct_url in candidate_saved_urls:
+                try:
+                    def _direct_extract(u: str = direct_url) -> dict[str, Any]:
+                        api_obj = rezka_cls(u)
+                        return self._extract_hdrezka_stream_sync(api_obj, u, ctx)
+
+                    candidate_res = await asyncio.to_thread(_direct_extract)
+                    if candidate_res.get("url"):
+                        res = candidate_res
+                        winning_confidence = 1.0
                         break
-            if chosen_tr is None and translators:
-                chosen_tr = str(next(iter(translators.keys())))
+                except Exception as exc:
+                    last_extract_err = exc
+                    logger.debug("Saved rezka_url %s failed, will retry/search: %s", direct_url, exc)
 
-            if ctx.content_type == "MOVIE":
-                stream = api_obj.getStream(translation=chosen_tr) if chosen_tr else api_obj.getStream()
-            else:
-                stream = (
-                    api_obj.getStream(ctx.season_number or 1, ctx.episode_number or 1, translation=chosen_tr)
-                    if chosen_tr
-                    else api_obj.getStream(ctx.season_number or 1, ctx.episode_number or 1)
+        # 2. Search across configured mirrors with automatic failover
+        if res is None:
+            if not mirrors:
+                if last_extract_err is not None:
+                    raise StreamNotFoundError(
+                        f"Сохранённый rezka_url недоступен и зеркало rezka_url не задано: {last_extract_err}"
+                    )
+                raise StreamNotFoundError("Зеркало HDRezka (rezka_url) не задано")
+
+            queries = self._build_rezka_search_queries(ctx)
+            if not queries:
+                raise StreamNotFoundError("Нет названия или imdb_id для поиска на HDRezka")
+
+            for m_url in mirrors:
+                active_mirror = m_url
+                scored_by_url: dict[str, tuple[int, bool, str]] = {}
+                mirror_failed = False
+
+                for q in queries:
+                    found: list[Any] = []
+                    if search_cls is not None:
+                        def _search_sync(query_str: str = q, mirror: str = m_url) -> list[Any]:
+                            searcher = search_cls(mirror.rstrip("/"))
+                            raw_res = searcher(query_str)
+                            return list(raw_res) if isinstance(raw_res, (list, tuple)) else []
+
+                        try:
+                            found = await asyncio.to_thread(_search_sync)
+                        except Exception as exc:
+                            logger.warning("HdRezkaSearch failed on mirror %s for '%s': %s", m_url, q, exc)
+                            mirror_failed = True
+                            break
+                    else:
+                        found = await self._search_hdrezka_html(client, m_url, q)
+
+                    for item in found:
+                        fields = self._extract_rezka_candidate_fields(item, m_url)
+                        scored = self._score_rezka_candidate(item, ctx, m_url)
+                        if scored is None or fields is None:
+                            continue
+                        sc, c_url, imdb_ok = scored
+                        prev = scored_by_url.get(c_url)
+                        if prev is None or sc > prev[0]:
+                            scored_by_url[c_url] = (sc, imdb_ok, fields["title"])
+
+                    if any(imdb_ok for _sc, imdb_ok, _t in scored_by_url.values()):
+                        break
+                    if scored_by_url and max(sc for sc, _ok, _t in scored_by_url.values()) >= 175:
+                        break
+
+                if mirror_failed or not scored_by_url:
+                    continue
+
+                ranked = sorted(
+                    ((sc, imdb_ok, u, lbl) for u, (sc, imdb_ok, lbl) in scored_by_url.items()),
+                    key=lambda x: (-x[0], x[2]),
+                )
+                ctx_imdb = (
+                    ctx.external_ids.imdb_id.strip().lower()
+                    if ctx.external_ids and ctx.external_ids.imdb_id
+                    else None
+                )
+                norm_orig = self._normalize_match_text(ctx.original_title)
+                inspect_limit = (
+                    min(3, len(ranked))
+                    if (ctx_imdb and not ranked[0][1] and len(ranked) > 1)
+                    else 1
                 )
 
-            videos = getattr(stream, "videos", {}) or {}
-            best_h = 480
-            best_url = ""
-            fallback_url = None
-            for q_label, q_urls in videos.items():
-                digits = "".join(ch for ch in str(q_label) if ch.isdigit())
-                h = int(digits) if digits else 720
-                if h > ctx.max_height:
-                    continue
-                candidate = q_urls[0] if isinstance(q_urls, (list, tuple)) else str(q_urls)
-                if h >= best_h:
-                    if best_url and h > best_h:
-                        fallback_url = best_url
-                    best_h = h
-                    best_url = str(candidate)
-            return {
-                "url": best_url,
-                "fallback_url": fallback_url,
-                "height": best_h,
-                "studio": chosen_tr or "HDRezka",
-                "target_url": target_url,
-            }
+                def _select_and_extract_sync() -> tuple[dict[str, Any], int, str] | None:
+                    best_choice: tuple[int, str, str, Any] | None = None
+                    for base_sc, imdb_ok, cand_url, cand_lbl in ranked[:inspect_limit]:
+                        try:
+                            api_obj = rezka_cls(cand_url)
+                        except Exception as exc:
+                            logger.debug("Failed to open HDRezka candidate %s: %s", cand_url, exc)
+                            continue
 
-        res = await asyncio.to_thread(_extract_sync)
-        if not res.get("url"):
-            raise StreamNotFoundError("HDRezka не вернула совместимый поток")
+                        adj_sc = base_sc
+                        if ctx_imdb and not imdb_ok:
+                            page_imdb = self._extract_imdb_id_from_obj(api_obj)
+                            if page_imdb:
+                                if page_imdb == ctx_imdb:
+                                    adj_sc += 300
+                                    best_choice = (adj_sc, cand_url, cand_lbl, api_obj)
+                                    break
+                                adj_sc -= 200
+
+                        if norm_orig:
+                            page_orig = self._normalize_match_text(
+                                getattr(api_obj, "origName", None)
+                                or getattr(api_obj, "original_title", None)
+                            )
+                            if page_orig and (
+                                page_orig == norm_orig or norm_orig in page_orig
+                            ):
+                                adj_sc += 40
+
+                        if best_choice is None or adj_sc > best_choice[0]:
+                            best_choice = (adj_sc, cand_url, cand_lbl, api_obj)
+
+                    if best_choice is None or best_choice[0] < MIN_AUTO_MATCH_SCORE:
+                        return None
+
+                    final_sc, winning_url, win_lbl, winning_api = best_choice
+                    extracted = self._extract_hdrezka_stream_sync(winning_api, winning_url, ctx)
+                    return extracted, final_sc, win_lbl
+
+                picked = await asyncio.to_thread(_select_and_extract_sync)
+                if picked is not None and picked[0].get("url"):
+                    res, final_sc, winning_label = picked
+                    winning_confidence = min(1.0, max(0.0, final_sc / 200.0))
+                    break
+
+        if not res or not res.get("url"):
+            raise StreamNotFoundError("Точный релиз не найден на зеркале HDRezka")
 
         url = str(res["url"])
-        fmt = "MP4" if ".mp4" in url.lower().split("?")[0] else "HLS"
+        winning_url = str(res["target_url"])
+        fmt: Literal["HLS", "MP4"] = (
+            "MP4"
+            if ".mp4" in url.lower().split("?")[0] and ".m3u8" not in url.lower()
+            else "HLS"
+        )
         studio, audio_label, audio_type = detect_audio_metadata(
             str(res["studio"]),
             voices=[str(res["studio"])],
             preferred=ctx.preferred_voiceovers,
             default_studio="HDRezka",
         )
+
+        ref_base = active_mirror or winning_url
+        ref_parsed = urlparse(ref_base)
+        referer = (
+            f"{ref_parsed.scheme}://{ref_parsed.netloc}/"
+            if ref_parsed.scheme in ("http", "https") and ref_parsed.netloc
+            else "https://hdrezka.ag/"
+        )
+
+        ext_updates: dict[str, Any] = {}
+        if winning_confidence >= MIN_PERSIST_CONFIDENCE:
+            ext_updates = {
+                "rezka_url": winning_url,
+                "match_source": "hdrezka",
+                "match_label": winning_label,
+                "match_confidence": round(winning_confidence, 3),
+            }
+
         return ResolvedStreamDTO(
             upstream_url=url,
             fallback_upstream_url=res.get("fallback_url"),
             format=fmt,
-            resolution_height=int(res["height"]),
+            resolution_height=int(res["height"] or 720),
             audio_label=audio_label,
             studio_name=studio,
             audio_type=audio_type,
             http_headers={
-                "Referer": mirror_url or "https://hdrezka.ag/",
+                "Referer": referer,
                 "User-Agent": "BeaconMedia/1.0",
             },
             use_proxy=False,
-            external_id_updates={"rezka_url": str(res["target_url"])},
+            external_id_updates=ext_updates,
+            subtitles=list(res.get("subtitles") or []),
         )
+
+    async def find_match_candidates(
+        self,
+        ctx: PlaybackContextDTO,
+        *,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Search AniLiberty & HDRezka and return top-N scored release candidates for manual rebinding."""
+        cfg = ctx.source_config or {}
+        enable_al = bool(cfg.get("enable_aniliberty", True))
+        enable_rezka = bool(cfg.get("enable_rezka", True))
+        al_bases = self._get_aniliberty_bases(ctx.source_base_url, cfg)
+        rezka_mirrors = self._get_rezka_mirrors(ctx.source_base_url, cfg)
+
+        candidates: list[MatchCandidate] = []
+        seen_keys: set[tuple[str, str]] = set()
+        target_ext = self._ctx_external_ids_dict(ctx)
+
+        client = self._require_http_client()
+        owns = self.http_client is None
+        try:
+            # 1. AniLiberty candidates
+            if enable_al:
+                al_queries = [q for q in (ctx.title, ctx.romaji_title, ctx.original_title) if q and q.strip()]
+                try:
+                    raw_items, _active_b = await self._search_aniliberty_raw_items(
+                        client, al_bases, al_queries[:3]
+                    )
+                    for item in raw_items:
+                        meta = self._extract_al_candidate_meta(item)
+                        alias = meta["alias"]
+                        if not alias or ("aniliberty", alias) in seen_keys:
+                            continue
+                        seen_keys.add(("aniliberty", alias))
+                        sc, conf, reasons = score_release_candidate(
+                            target_title=ctx.title,
+                            target_original=ctx.original_title,
+                            target_romaji=ctx.romaji_title,
+                            target_year=ctx.year or None,
+                            target_content_type=ctx.content_type,
+                            target_content_kind=ctx.content_kind,
+                            target_episodes_count=ctx.episodes_count or None,
+                            target_season_number=ctx.season_number or None,
+                            target_external_ids=target_ext,
+                            cand_title=meta["title"],
+                            cand_original=meta["original_title"],
+                            cand_alt_names=meta["alt_names"],
+                            cand_year=meta["year"],
+                            cand_type=meta["content_type"],
+                            cand_episodes_count=meta["episodes_count"],
+                            cand_external_ids=meta["external_ids"],
+                        )
+                        candidates.append(
+                            MatchCandidate(
+                                source="aniliberty",
+                                external_key=alias,
+                                title=meta["title"],
+                                original_title=meta["original_title"],
+                                year=meta["year"],
+                                content_type=meta["content_type"],
+                                episodes_count=meta["episodes_count"],
+                                url=f"https://aniliberty.top/anime/releases/release/{alias}",
+                                score=sc,
+                                confidence=conf,
+                                matched_by=reasons,
+                            )
+                        )
+                except Exception as exc:
+                    logger.debug("AniLiberty candidate search failed: %s", exc)
+
+            # 2. HDRezka candidates
+            if enable_rezka and rezka_mirrors:
+                rezka_mod = self._get_hdrezka()
+                _rezka_cls, search_cls = (
+                    self._resolve_hdrezka_classes(rezka_mod)
+                    if rezka_mod is not None
+                    else (None, None)
+                )
+                rezka_queries = self._build_rezka_search_queries(ctx)[:2]
+                for m_url in rezka_mirrors:
+                    found_any = False
+                    for q in rezka_queries:
+                        found: list[Any] = []
+                        if search_cls is not None:
+                            def _run_s(query_str: str = q, mirror: str = m_url) -> list[Any]:
+                                return list(search_cls(mirror.rstrip("/"))(query_str) or [])
+
+                            try:
+                                found = await asyncio.to_thread(_run_s)
+                            except Exception:
+                                found = []
+                        else:
+                            found = await self._search_hdrezka_html(client, m_url, q)
+                        if found:
+                            found_any = True
+                        for item in found:
+                            fields = self._extract_rezka_candidate_fields(item, m_url)
+                            if fields is None:
+                                continue
+                            c_url = fields["url"]
+                            if ("hdrezka", c_url) in seen_keys:
+                                continue
+                            seen_keys.add(("hdrezka", c_url))
+                            cand_ext = {"imdb_id": fields["imdb_id"]} if fields["imdb_id"] else {}
+                            sc, conf, reasons = score_release_candidate(
+                                target_title=ctx.title,
+                                target_original=ctx.original_title,
+                                target_romaji=ctx.romaji_title,
+                                target_year=ctx.year or None,
+                                target_content_type=ctx.content_type,
+                                target_content_kind=ctx.content_kind,
+                                target_episodes_count=ctx.episodes_count or None,
+                                target_season_number=ctx.season_number or None,
+                                target_external_ids=target_ext,
+                                cand_title=fields["title"],
+                                cand_original=fields["original_title"],
+                                cand_year=fields["year"],
+                                cand_type=fields["type"],
+                                cand_episodes_count=fields["episodes_count"],
+                                cand_external_ids=cand_ext,
+                                cand_info=f"{fields['info']} {urlparse(c_url).path}",
+                            )
+                            candidates.append(
+                                MatchCandidate(
+                                    source="hdrezka",
+                                    external_key=c_url,
+                                    title=fields["title"],
+                                    original_title=fields["original_title"],
+                                    year=fields["year"],
+                                    content_type=fields["type"] or ("MOVIE" if ctx.content_type == "MOVIE" else "TV"),
+                                    episodes_count=fields["episodes_count"],
+                                    url=c_url,
+                                    score=sc,
+                                    confidence=conf,
+                                    matched_by=reasons,
+                                )
+                            )
+                    if found_any:
+                        break
+        finally:
+            if owns:
+                await client.aclose()
+
+        candidates.sort(key=lambda c: (-c.score, -c.confidence, c.title))
+        return [c.to_dict() for c in candidates[: max(1, min(limit, 25))]]
 
     # ------------------------------------------------------------------
     # BaseMediaProvider catalog, search & episode helpers
@@ -921,19 +1909,12 @@ class OnlineExtractorsProvider(BaseMediaProvider):
             except Exception as exc:
                 logger.warning("anime_dl_core catalog/search adapter failed: %s", exc)
 
-        rezka_mirror = str(
-            config.get("rezka_mirror")
-            or (
-                base_url
-                if base_url and "anilib" not in base_url.lower()
-                else ""
-            )
-        ).strip() or None
+        rezka_mirror = self._pick_rezka_mirror(base_url, config)
         rezka_mod = self._get_hdrezka() if (enable_rezka and rezka_mirror) else None
         if rezka_mod is not None and rezka_mirror:
             try:
                 if query:
-                    search_cls = getattr(rezka_mod, "HdRezkaSearch", None)
+                    _rezka_cls, search_cls = self._resolve_hdrezka_classes(rezka_mod)
                     if search_cls is not None:
                         def _run_rezka_search() -> list[Any]:
                             return list(search_cls(rezka_mirror.rstrip("/"))(query) or [])
@@ -1071,7 +2052,7 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         client = self._require_http_client()
         owns = self.http_client is None
         try:
-            rel = await self._fetch_aniliberty_release(
+            rel, _conf, _lbl = await self._fetch_aniliberty_release(
                 client, DEFAULT_ANILIBERTY_API, alias=alias, queries=[]
             )
         finally:
@@ -1140,15 +2121,9 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         enable_al = bool(cfg.get("enable_aniliberty", True))
         enable_adl = bool(cfg.get("enable_anime_dl_core", True))
         enable_rezka = bool(cfg.get("enable_rezka", True))
-        api_base = self._pick_aniliberty_api_base(ctx.source_base_url, cfg)
-        rezka_mirror = str(
-            cfg.get("rezka_mirror")
-            or (
-                ctx.source_base_url
-                if ctx.source_base_url and "anilib" not in ctx.source_base_url.lower()
-                else ""
-            )
-        ).strip() or None
+        api_bases = self._get_aniliberty_bases(ctx.source_base_url, cfg)
+        rezka_mirrors = self._get_rezka_mirrors(ctx.source_base_url, cfg)
+        has_saved_rezka = bool(ctx.external_ids and ctx.external_ids.rezka_url)
 
         is_anime = (
             ctx.content_kind in ("ANIME", "DONGHUA")
@@ -1159,25 +2134,39 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         client = self._require_http_client()
         owns = self.http_client is None
         try:
-            if enable_al and is_anime:
-                try:
-                    return await self._resolve_aniliberty(client, ctx, api_base)
-                except ProviderError as exc:
-                    if exc.status_code in (401, 403):
-                        raise
-                    last_err = exc
+            if is_anime:
+                if enable_al:
+                    try:
+                        return await self._resolve_aniliberty(client, ctx, api_bases)
+                    except ProviderError as exc:
+                        if exc.status_code in (401, 403):
+                            raise
+                        last_err = exc
 
-            if enable_adl and (is_anime or self._get_anime_dl() is not None):
-                try:
-                    return await self._resolve_with_anime_dl_core(ctx)
-                except Exception as exc:
-                    last_err = exc
+                if enable_adl:
+                    try:
+                        return await self._resolve_with_anime_dl_core(ctx)
+                    except Exception as exc:
+                        last_err = exc
 
-            if enable_rezka and (rezka_mirror or (ctx.external_ids and ctx.external_ids.rezka_url)):
-                try:
-                    return await self._resolve_with_hdrezka(ctx, rezka_mirror)
-                except Exception as exc:
-                    last_err = exc
+                if enable_rezka and (rezka_mirrors or has_saved_rezka):
+                    try:
+                        return await self._resolve_with_hdrezka(client, ctx, rezka_mirrors)
+                    except Exception as exc:
+                        last_err = exc
+            else:
+                # TMDB / non-anime cards (MOVIE, SERIES, DORAMA): resolve primarily via HDRezka mirror (rezka_url)
+                if enable_rezka and (rezka_mirrors or has_saved_rezka):
+                    try:
+                        return await self._resolve_with_hdrezka(client, ctx, rezka_mirrors)
+                    except Exception as exc:
+                        last_err = exc
+
+                if enable_adl and self._get_anime_dl() is not None:
+                    try:
+                        return await self._resolve_with_anime_dl_core(ctx)
+                    except Exception as exc:
+                        last_err = exc
         finally:
             if owns:
                 await client.aclose()
@@ -1193,31 +2182,89 @@ class OnlineExtractorsProvider(BaseMediaProvider):
     ) -> dict[str, Any]:
         cfg = config or {}
         caps = self.capabilities_status()
-        api_base = self._pick_aniliberty_api_base(base_url, cfg)
+        al_bases = self._get_aniliberty_bases(base_url, cfg)
+        rezka_mirrors = self._get_rezka_mirrors(base_url, cfg)
         client = self._require_http_client()
         owns = self.http_client is None
         al_ok = False
         al_status = "err"
+        al_ping_ms: int | None = None
+        al_used_mirror = al_bases[0]
+        rezka_ok = False
+        rezka_status = "не задано"
+        rezka_ping_ms: int | None = None
+        rezka_used_mirror: str | None = rezka_mirrors[0] if rezka_mirrors else None
         try:
-            resp = await client.get(
-                f"{api_base}/app/search/releases",
+            t0 = time.perf_counter()
+            resp, al_used_mirror, al_exc = await self._aniliberty_get_with_failover(
+                client,
+                al_bases,
+                "/app/search/releases",
                 params={"query": "frieren"},
                 headers={"User-Agent": "BeaconMedia/1.0"},
                 timeout=5.0,
             )
-            al_ok = resp.status_code < 400
-            al_status = f"HTTP {resp.status_code}"
-        except Exception as exc:
-            al_status = str(exc)
+            al_ping_ms = int(round((time.perf_counter() - t0) * 1000))
+            if resp is not None:
+                al_ok = resp.status_code < 400
+                al_status = f"HTTP {resp.status_code}"
+            else:
+                al_status = str(al_exc or "timeout")
+
+            for m_url in rezka_mirrors:
+                rezka_used_mirror = m_url
+                t1 = time.perf_counter()
+                try:
+                    r_resp = await client.get(
+                        m_url,
+                        headers={"User-Agent": "Mozilla/5.0 BeaconMedia/1.0"},
+                        timeout=4.0,
+                    )
+                    rezka_ping_ms = int(round((time.perf_counter() - t1) * 1000))
+                    rezka_status = f"HTTP {r_resp.status_code}"
+                    if r_resp.status_code < 400:
+                        rezka_ok = True
+                        break
+                    if r_resp.status_code not in FAILOVER_HTTP_STATUSES:
+                        break
+                except Exception as exc:
+                    rezka_ping_ms = int(round((time.perf_counter() - t1) * 1000))
+                    rezka_status = str(exc)
         finally:
             if owns:
                 await client.aclose()
 
+        best_ping = min(
+            [p for p in (al_ping_ms if al_ok else None, rezka_ping_ms if rezka_ok else None) if p is not None],
+            default=al_ping_ms or rezka_ping_ms,
+        )
         return {
-            "ok": al_ok,
+            "ok": al_ok or rezka_ok,
+            "ping_ms": best_ping,
             "capabilities": caps,
+            "extractors": {
+                "aniliberty": {
+                    "ok": al_ok,
+                    "ping_ms": al_ping_ms,
+                    "status": al_status,
+                    "mirror": al_used_mirror,
+                },
+                "hdrezka": {
+                    "ok": rezka_ok,
+                    "ping_ms": rezka_ping_ms,
+                    "status": rezka_status,
+                    "mirror": rezka_used_mirror,
+                    "installed": caps["hdrezka_api"],
+                },
+                "anime_dl_core": {
+                    "ok": caps["anime_dl_core"],
+                    "status": "установлен" if caps["anime_dl_core"] else "не уст.",
+                },
+            },
             "message": (
-                f"AniLiberty: {al_status} | anime-dl-core: {'да' if caps['anime_dl_core'] else 'не уст.'} | "
-                f"HdRezkaApi: {'да' if caps['hdrezka_api'] else 'не уст.'}"
+                f"AniLiberty: {al_status} ({al_ping_ms} мс) | HDRezka: {rezka_status}"
+                + (f" ({rezka_ping_ms} мс)" if rezka_ping_ms is not None else "")
+                + f" | anime-dl-core: {'да' if caps['anime_dl_core'] else 'не уст.'}"
+                + f" | HdRezkaApi: {'да' if caps['hdrezka_api'] else 'не уст.'}"
             ),
         }

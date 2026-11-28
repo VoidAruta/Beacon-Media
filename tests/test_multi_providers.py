@@ -552,3 +552,250 @@ async def test_online_extractors_optional_adapters_with_mocks(tmp_path: Path):
         assert res.upstream_url == "https://kodik.test/video_720.m3u8"
         assert res.use_proxy is False
         assert res.http_headers["Referer"] == "https://kodik.info/"
+
+
+async def test_online_extractors_tmdb_movie_and_dorama_resolve_via_rezka_url(tmp_path: Path):
+    """TMDB MOVIE and DORAMA/SERIES resolve via src_online_extractors rezka_url and cache URL in title_external_ids."""
+
+    def tmdb_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.themoviedb.org/3/movie/popular" in url:
+            return httpx.Response(200, json={"results": [{"id": 603}]})
+        if "api.themoviedb.org/3/tv/on_the_air" in url:
+            return httpx.Response(200, json={"results": [{"id": 93405}]})
+        if "api.themoviedb.org/3/movie/603" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": 603,
+                    "title": "Матрица",
+                    "original_title": "The Matrix",
+                    "release_date": "1999-03-30",
+                    "runtime": 136,
+                    "vote_average": 8.7,
+                    "overview": "Классика киберпанка",
+                    "genres": [{"id": 28, "name": "Боевик"}],
+                    "origin_country": ["US"],
+                    "external_ids": {"imdb_id": "tt0133093"},
+                },
+            )
+        if "api.themoviedb.org/3/tv/93405" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": 93405,
+                    "name": "Игра в кальмара",
+                    "original_name": "Squid Game",
+                    "first_air_date": "2021-09-17",
+                    "episode_run_time": [55],
+                    "number_of_seasons": 1,
+                    "last_episode_to_air": {"season_number": 1, "episode_number": 2},
+                    "vote_average": 8.2,
+                    "overview": "Корейская дорама о выживании",
+                    "genres": [{"id": 18, "name": "Драма"}],
+                    "origin_country": ["KR"],
+                    "external_ids": {"imdb_id": "tt10919420"},
+                },
+            )
+        return httpx.Response(404)
+
+    search_calls: list[tuple[str, str]] = []
+    stream_calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+
+    class FakeHdRezkaSearch:
+        def __init__(self, origin: str) -> None:
+            self.origin = origin
+
+        def __call__(self, query: str) -> list[dict[str, object]]:
+            search_calls.append((self.origin, query))
+            q_low = query.casefold()
+            if "матриц" in q_low or "matrix" in q_low or "tt0133093" in q_low:
+                return [
+                    {
+                        "title": "Матрица",
+                        "url": "/films/fiction/9999-matrica-2021.html",
+                        "info": "2021, США, Фантастика",
+                    },
+                    {
+                        "title": "Матрица",
+                        "original_title": "The Matrix",
+                        "url": "/films/fiction/1234-matrica-1999.html",
+                        "info": "1999, США, Фантастика",
+                    },
+                ]
+            if "кальмар" in q_low or "squid game" in q_low or "tt10919420" in q_low:
+                return [
+                    {
+                        "title": "Игра в кальмара",
+                        "original_title": "Squid Game",
+                        "url": "/series/drama/4567-igra-v-kalmara-2021.html",
+                        "info": "2021, Южная Корея, Драмы",
+                        "imdb_id": "tt10919420",
+                    }
+                ]
+            return []
+
+    class FakeHdRezkaApi:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.translators = {"Дубляж": 56, "HDrezka Studio": 111}
+            if "1234-matrica-1999" in url:
+                self.origName = "The Matrix"
+                self.page = SimpleNamespace(
+                    text='<a href="https://www.imdb.com/title/tt0133093/">IMDb</a>'
+                )
+            elif "9999-matrica-2021" in url:
+                self.origName = "The Matrix Resurrections"
+                self.page = SimpleNamespace(
+                    text='<a href="https://www.imdb.com/title/tt10838180/">IMDb</a>'
+                )
+            else:
+                self.origName = "Squid Game"
+                self.page = SimpleNamespace(
+                    text='<a href="https://www.imdb.com/title/tt10919420/">IMDb</a>'
+                )
+
+        def getStream(self, *args: object, **kwargs: object) -> SimpleNamespace:
+            stream_calls.append((self.url, args, kwargs))
+            if "1234-matrica-1999" in self.url:
+                return SimpleNamespace(
+                    videos={
+                        "720p": ["https://cdn.rezka.test/matrix/720p.m3u8"],
+                        "1080p": [
+                            "https://cdn.rezka.test/matrix/1080p.m3u8",
+                            "https://cdn.rezka.test/matrix/1080p.mp4",
+                        ],
+                    }
+                )
+            ep_num = int(args[1]) if len(args) >= 2 else 1
+            return SimpleNamespace(
+                videos={
+                    "720p": [f"https://cdn.rezka.test/squid/s01e0{ep_num}_720p.m3u8"],
+                    "1080p": [f"https://cdn.rezka.test/squid/s01e0{ep_num}_1080p.m3u8"],
+                }
+            )
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(tmdb_handler))
+    cfg = Settings(
+        base_dir=tmp_path,
+        data_dir=tmp_path / "data",
+        tmp_dir=tmp_path / "tmp",
+        seed_demo_on_startup=True,
+    )
+    cfg.tmp_dir.mkdir(parents=True, exist_ok=True)
+    beacon_bridge.set_secret_override("TMDB_API_KEY", "test_tmdb_key")
+
+    try:
+        app = create_app(cfg, http_client=mock_http)
+        async with app.router.lifespan_context(app):
+            db = app.state.db
+            prov = app.state.provider_registry.get("online_extractors")
+            assert prov is not None
+            prov._hdrezka_override = SimpleNamespace(
+                HdRezkaApi=FakeHdRezkaApi,
+                HdRezkaSearch=FakeHdRezkaSearch,
+            )
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                # 1. Configure separate rezka_url mirror while preserving AniLiberty URL
+                patch_res = await client.patch(
+                    "/api/web/v1/sources/src_online_extractors",
+                    json={
+                        "config": {
+                            "aniliberty_url": "https://aniliberty.top/api/v1",
+                            "rezka_url": "https://hdrezka.example",
+                            "enable_aniliberty": True,
+                            "enable_anime_dl_core": True,
+                            "enable_rezka": True,
+                        }
+                    },
+                )
+                assert patch_res.status_code == 200, patch_res.text
+                patched_src = patch_res.json()
+                assert patched_src["config"]["rezka_url"] == "https://hdrezka.example"
+                assert patched_src["config"]["aniliberty_url"] == "https://aniliberty.top/api/v1"
+                assert patched_src["base_url"] == "https://aniliberty.top/api/v1"
+
+                # 2. Sync TMDB MOVIE + DORAMA cards
+                sync_r = await client.post(
+                    "/api/web/v1/sources/metadata/sync",
+                    json={"catalog": "tmdb", "limit": 2},
+                )
+                assert sync_r.status_code == 200, sync_r.text
+                assert sync_r.json()["tmdb_synced"] == 2
+
+                _reg, tv_headers = await register_tv_device(
+                    client, device_id="tv-tmdb-rezka", profile_id="prof_main_web"
+                )
+
+                # 3. Resolve TMDB MOVIE ("Матрица", 1999, tt0133093) -> picks 1999 match via rezka_url
+                movie_res = await client.post(
+                    "/api/v1/playback/resolve",
+                    headers=tv_headers,
+                    json={
+                        "title_id": "ttl_tmdb_movie_603",
+                        "episode_id": "ep_ttl_tmdb_movie_603_movie",
+                        "max_height": 1080,
+                    },
+                )
+                assert movie_res.status_code == 200, movie_res.text
+                m_body = movie_res.json()
+                assert m_body["stream_url"] == "https://cdn.rezka.test/matrix/1080p.m3u8"
+                assert m_body["fallback_url"] == "https://cdn.rezka.test/matrix/720p.m3u8"
+                assert m_body["http_headers"]["Referer"] == "https://hdrezka.example/"
+                assert any(origin == "https://hdrezka.example" for origin, _q in search_calls)
+
+                # Verify found rezka_url is saved in title_external_ids alongside tmdb_id & imdb_id
+                movie_ext = await db.fetchone(
+                    "SELECT tmdb_id, imdb_id, rezka_url FROM title_external_ids WHERE title_id = 'ttl_tmdb_movie_603'"
+                )
+                assert movie_ext is not None
+                assert int(movie_ext["tmdb_id"]) == 603
+                assert movie_ext["imdb_id"] == "tt0133093"
+                assert (
+                    movie_ext["rezka_url"]
+                    == "https://hdrezka.example/films/fiction/1234-matrica-1999.html"
+                )
+
+                # 4. Resolve TMDB DORAMA episode 1 -> searches & caches rezka_url
+                ep1_res = await client.post(
+                    "/api/v1/playback/resolve",
+                    headers=tv_headers,
+                    json={
+                        "title_id": "ttl_tmdb_tv_93405",
+                        "episode_id": "ep_ttl_tmdb_tv_93405_s01_e01",
+                        "max_height": 1080,
+                    },
+                )
+                assert ep1_res.status_code == 200, ep1_res.text
+                assert ep1_res.json()["stream_url"] == "https://cdn.rezka.test/squid/s01e01_1080p.m3u8"
+
+                searches_after_ep1 = len(search_calls)
+
+                # 5. Resolve TMDB DORAMA episode 2 -> reuses cached title_external_ids.rezka_url with ZERO new searches
+                ep2_res = await client.post(
+                    "/api/v1/playback/resolve",
+                    headers=tv_headers,
+                    json={
+                        "title_id": "ttl_tmdb_tv_93405",
+                        "episode_id": "ep_ttl_tmdb_tv_93405_s01_e02",
+                        "max_height": 1080,
+                    },
+                )
+                assert ep2_res.status_code == 200, ep2_res.text
+                assert ep2_res.json()["stream_url"] == "https://cdn.rezka.test/squid/s01e02_1080p.m3u8"
+                assert len(search_calls) == searches_after_ep1
+
+                dorama_ext = await db.fetchone(
+                    "SELECT rezka_url FROM title_external_ids WHERE title_id = 'ttl_tmdb_tv_93405'"
+                )
+                assert (
+                    dorama_ext["rezka_url"]
+                    == "https://hdrezka.example/series/drama/4567-igra-v-kalmara-2021.html"
+                )
+    finally:
+        beacon_bridge.clear_secret_overrides()
+        await mock_http.aclose()
+

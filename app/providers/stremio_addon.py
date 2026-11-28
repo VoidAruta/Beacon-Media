@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -647,6 +648,139 @@ class StremioAddonProvider(BaseMediaProvider):
             subtitles=subtitles,
         )
 
+    @staticmethod
+    def _analyze_manifest_dict(manifest: dict[str, Any], manifest_url: str) -> dict[str, Any]:
+        name = str(manifest.get("name") or manifest.get("id") or "Stremio Addon").strip()
+        addon_id = str(manifest.get("id") or "").strip()
+        version = str(manifest.get("version") or "1.0.0").strip()
+        description = str(manifest.get("description") or "").strip()
+
+        raw_resources = manifest.get("resources") or []
+        resource_names: list[str] = []
+        for r in raw_resources:
+            if isinstance(r, str):
+                resource_names.append(r.strip().lower())
+            elif isinstance(r, dict) and r.get("name"):
+                resource_names.append(str(r["name"]).strip().lower())
+
+        has_stream = "stream" in resource_names
+        has_catalog = "catalog" in resource_names or bool(manifest.get("catalogs"))
+        types = [str(t) for t in (manifest.get("types") or []) if t]
+        catalogs = [c for c in (manifest.get("catalogs") or []) if isinstance(c, dict)]
+
+        blob = f"{addon_id} {name} {description} {manifest_url}".casefold()
+        has_debrid_or_http = any(
+            kw in blob
+            for kw in (
+                "realdebrid",
+                "alldebrid",
+                "premiumize",
+                "torbox",
+                "debrid",
+                "http",
+                "hls",
+                "direct",
+                "online",
+                "rezka",
+                "kodik",
+                "anilib",
+                "filmix",
+                "lampac",
+                "torrserver",
+            )
+        )
+        looks_torrent_only = (
+            any(
+                kw in blob
+                for kw in (
+                    "torrentio",
+                    "thepiratebay",
+                    "tpb+",
+                    "yts",
+                    "1337x",
+                    "rarbg",
+                    "rutracker",
+                    "magnet",
+                    "p2p",
+                    "infohash",
+                    "bittorrent",
+                    "torrent",
+                )
+            )
+            and not has_debrid_or_http
+        )
+
+        warning_message: str | None = None
+        if not has_stream:
+            warning_message = "Аддон не объявляет ресурс «stream» — он сможет давать только метаданные/каталог, но не видеопотоки."
+        elif looks_torrent_only:
+            warning_message = (
+                "Похоже, аддон возвращает только торренты (infoHash/P2P) без прямых HTTP/HLS-ссылок. "
+                "Для воспроизведения в Beacon Media нужен HTTP/HLS-аддон или настроенный Debrid/TorrServer."
+            )
+
+        return {
+            "name": name,
+            "addon_id": addon_id,
+            "version": version,
+            "description": description[:240],
+            "resources": resource_names,
+            "types": types,
+            "catalogs_count": len(catalogs),
+            "has_stream_resource": has_stream,
+            "has_catalog_resource": has_catalog,
+            "torrent_only_warning": looks_torrent_only,
+            "warning_message": warning_message,
+        }
+
+    async def validate_manifest(self, manifest_url: str) -> dict[str, Any]:
+        root = normalize_addon_root(manifest_url)
+        if not root:
+            return {
+                "ok": False,
+                "valid": False,
+                "message": "Укажите URL manifest.json",
+                "ping_ms": None,
+            }
+        client = self._require_http_client()
+        owns = self.http_client is None
+        started = time.perf_counter()
+        try:
+            resp = await client.get(f"{root}/manifest.json", timeout=5.0)
+            ping_ms = int(round((time.perf_counter() - started) * 1000))
+            resp.raise_for_status()
+            manifest = resp.json()
+            if not isinstance(manifest, dict) or not (manifest.get("id") or manifest.get("name")):
+                return {
+                    "ok": False,
+                    "valid": False,
+                    "ping_ms": ping_ms,
+                    "message": "Ответ не похож на валидный Stremio manifest.json",
+                }
+            info = self._analyze_manifest_dict(manifest, root)
+            msg = f"Манифест «{info['name']}» v{info['version']} проверен ({ping_ms} мс)"
+            if info["warning_message"]:
+                msg = f"{msg} · Предупреждение: {info['warning_message']}"
+            return {
+                "ok": True,
+                "valid": True,
+                "ping_ms": ping_ms,
+                "manifest_url": f"{root}/manifest.json",
+                "message": msg,
+                **info,
+            }
+        except Exception as exc:
+            ping_ms = int(round((time.perf_counter() - started) * 1000))
+            return {
+                "ok": False,
+                "valid": False,
+                "ping_ms": ping_ms,
+                "message": f"Ошибка чтения manifest.json: {exc}",
+            }
+        finally:
+            if owns:
+                await client.aclose()
+
     async def test_connection(
         self,
         base_url: str | None = None,
@@ -654,20 +788,4 @@ class StremioAddonProvider(BaseMediaProvider):
     ) -> dict[str, Any]:
         cfg = config or {}
         raw = (base_url or cfg.get("manifest_url") or "").strip()
-        root = normalize_addon_root(raw)
-        if not root:
-            return {"ok": False, "message": "Укажите URL manifest.json"}
-        client = self._require_http_client()
-        owns = self.http_client is None
-        try:
-            resp = await client.get(f"{root}/manifest.json", timeout=5.0)
-            resp.raise_for_status()
-            manifest = resp.json()
-            name = manifest.get("name") or manifest.get("id") or "Stremio Addon"
-            ver = manifest.get("version") or "?"
-            return {"ok": True, "message": f"Манифест «{name}» v{ver} доступен"}
-        except Exception as exc:
-            return {"ok": False, "message": f"Ошибка чтения manifest.json: {exc}"}
-        finally:
-            if owns:
-                await client.aclose()
+        return await self.validate_manifest(raw)

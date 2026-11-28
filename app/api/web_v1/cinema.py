@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 from datetime import timedelta
 from typing import Any, Literal
@@ -12,6 +13,7 @@ from pydantic import BaseModel, Field
 from app.api.web_v1.auth import require_web_auth
 from app.core.errors import ApiError
 from app.core.time_utils import now_iso, to_iso_utc, utc_now
+from app.providers.metadata_catalog import get_title_external_ids
 from app.services.catalog_sync import (
     federated_fetch_catalog_page,
     federated_search_titles,
@@ -113,6 +115,10 @@ def _serialize_title_card(row: Any) -> dict[str, Any]:
     )
     return {
         "title_id": str(row["title_id"]),
+        "source_id": str(row["source_id"]) if "source_id" in keys and row["source_id"] else "",
+        "provider_key": str(row["provider_key"]) if "provider_key" in keys and row["provider_key"] else "",
+        "external_id": str(row["external_id"]) if "external_id" in keys and row["external_id"] else str(row["title_id"]),
+        "source": "local",
         "type": str(row["type"]),
         "content_kind": str(row["content_kind"]),
         "title": str(row["title"]),
@@ -159,7 +165,7 @@ async def cinema_home(
     # New episodes shelf: ONLY titles actively followed/watched by this user that received a new episode
     new_ep_rows = await db.fetchall(
         """
-        SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
+        SELECT t.*, s.provider_key, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
                e.episode_id AS latest_episode_id, e.season_number AS latest_season,
                e.episode_number AS latest_episode, e.title AS latest_episode_title,
                (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
@@ -196,13 +202,14 @@ async def cinema_home(
     # Continue watching for web profile
     cw_rows = await db.fetchall(
         """
-        SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
+        SELECT t.*, s.provider_key, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
                wp.position_sec, wp.duration_sec AS ep_duration_sec,
                e.season_number, e.episode_number, e.title AS episode_title,
                (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
                (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
         FROM profile_title_state pts
         JOIN titles t ON t.title_id = pts.title_id
+        LEFT JOIN sources s ON s.source_id = t.source_id
         LEFT JOIN episodes e ON e.title_id = t.title_id AND e.episode_id = COALESCE(pts.new_episode_id, pts.current_episode_id)
         LEFT JOIN watch_progress wp ON wp.profile_id = pts.profile_id AND wp.title_id = t.title_id AND wp.episode_id = e.episode_id
         WHERE pts.profile_id = ?
@@ -232,13 +239,14 @@ async def cinema_home(
     # Featured spotlight + world rows
     all_rows = await db.fetchall(
         """
-        SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
+        SELECT t.*, s.provider_key, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
                (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
                (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
         FROM titles t
         JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
         LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
-        ORDER BY t.rating DESC, t.year DESC
+        ORDER BY CASE WHEN t.year >= 2010 THEN 0 ELSE 1 END, t.year DESC, t.rating DESC
+        LIMIT 120
         """,
         (pid,),
     )
@@ -321,7 +329,7 @@ async def cinema_federated_search(
     limit: int = Query(default=48, ge=1, le=120),
     profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
 ) -> dict[str, Any]:
-    """Federated parallel search across all active sources without persisting search results."""
+    """Hybrid 3-tier search: instant SQLite FTS5 local results + parallel live fallback with write-through."""
     db = request.app.state.db
     pid = await _resolve_profile_id(request, profile_id)
     kind_up = kind.strip().upper()
@@ -340,11 +348,15 @@ async def cinema_federated_search(
         per_provider_limit=12,
         timeout_sec=getattr(settings, "federated_search_timeout_sec", 3.8),
         allow_network_providers=_allow_network_providers(request),
+        persist_to_db=True,
+        db_path=getattr(settings, "db_path", None),
+        max_db_size_mb=int(getattr(settings, "max_db_size_mb", 5120)),
     )
     return {
         "profile_id": pid,
         "query": q.strip(),
         "total": res["total"],
+        "local_count": res.get("local_count", 0),
         "providers_queried": res["providers_queried"],
         "provider_statuses": res["provider_statuses"],
         "items": res["items"],
@@ -358,10 +370,12 @@ async def cinema_catalog(
     kind: str = Query(default="ALL"),
     status: str | None = Query(default=None),
     year: int | None = Query(default=None),
+    year_from: int | None = Query(default=None),
+    year_to: int | None = Query(default=None),
     tag: str | None = Query(default=None),
     list_status: str | None = Query(default=None),
     q: str | None = Query(default=None),
-    sort: Literal["popular", "new", "rating"] = Query(default="popular"),
+    sort: Literal["new", "popular", "rating"] = Query(default="new"),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=24, ge=1, le=120),
     offset: int | None = Query(default=None, ge=0),
@@ -378,13 +392,16 @@ async def cinema_catalog(
         effective_page = (offset // max(1, limit)) + 1
 
     settings = request.app.state.settings
+    harvester = getattr(request.app.state, "catalog_harvester", None)
+    ram_cache = getattr(request.app.state, "ram_cache", None)
+
     year_rows = await db.fetchall("SELECT DISTINCT year FROM titles ORDER BY year DESC")
     tag_rows = await db.fetchall(
         "SELECT DISTINCT tag_code FROM title_tags WHERE tag_type = 'TOPIC' ORDER BY tag_code ASC"
     )
     db_years = {int(r["year"]) for r in year_rows}
 
-    # Live federated search (lazy: zero SQLite writes)
+    # Hybrid 3-tier search (FTS5 local + live remote fallback + write-through)
     if q and len(q.strip()) >= 2 and not list_status:
         fed = await federated_search_titles(
             db,
@@ -397,6 +414,9 @@ async def cinema_catalog(
             per_provider_limit=12,
             timeout_sec=getattr(settings, "federated_search_timeout_sec", 3.8),
             allow_network_providers=_allow_network_providers(request),
+            persist_to_db=True,
+            db_path=getattr(settings, "db_path", None),
+            max_db_size_mb=int(getattr(settings, "max_db_size_mb", 5120)),
         )
         items = fed["items"]
         if status:
@@ -404,6 +424,10 @@ async def cinema_catalog(
             items = [c for c in items if str(c["series_status"]).upper() == st_up]
         if year is not None:
             items = [c for c in items if int(c["year"]) == year]
+        if year_from is not None:
+            items = [c for c in items if int(c["year"] or 0) >= year_from]
+        if year_to is not None:
+            items = [c for c in items if int(c["year"] or 0) <= year_to]
         start_idx = (effective_page - 1) * limit
         page_items = items[start_idx : start_idx + limit]
         has_more = (start_idx + limit) < len(items)
@@ -433,6 +457,12 @@ async def cinema_catalog(
         if year is not None:
             clauses.append("t.year = ?")
             params.append(year)
+        if year_from is not None:
+            clauses.append("t.year >= ?")
+            params.append(year_from)
+        if year_to is not None:
+            clauses.append("t.year <= ?")
+            params.append(year_to)
         if tag:
             clauses.append(
                 "EXISTS (SELECT 1 FROM title_tags tt WHERE tt.title_id = t.title_id AND tt.tag_code = ?)"
@@ -447,8 +477,8 @@ async def cinema_catalog(
 
         where_sql = f"WHERE {' AND '.join(clauses)}"
         order_sql = {
-            "popular": "t.rating DESC, t.year DESC, t.title ASC",
-            "new": "t.year DESC, t.rating DESC, t.title ASC",
+            "popular": "CASE WHEN t.year >= 2010 THEN 0 ELSE 1 END, t.rating DESC, t.year DESC, t.title ASC",
+            "new": "CASE WHEN t.year >= 2010 THEN 0 ELSE 1 END, t.year DESC, t.rating DESC, t.title ASC",
             "rating": "t.rating DESC, t.title ASC",
         }[sort]
 
@@ -466,7 +496,7 @@ async def cinema_catalog(
         sql_offset = offset if offset is not None else (effective_page - 1) * limit
         rows = await db.fetchall(
             f"""
-            SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
+            SELECT t.*, s.provider_key, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
                    (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
                    (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
             FROM titles t
@@ -489,7 +519,19 @@ async def cinema_catalog(
             "available_tags": [str(r["tag_code"]) for r in tag_rows],
         }
 
-    # Paged live federated catalog (lazy: no SQLite writes on browse)
+    # Tier-1 RAM LRU Cache lookup for hot catalog pages
+    cache_key = (
+        f"catalog:{pid}:{kind_up}:{status or ''}:{year or ''}:"
+        f"{year_from or ''}:{year_to or ''}:{sort}:{effective_page}:{limit}"
+    )
+    if ram_cache is not None and not q:
+        cached_resp = ram_cache.get(cache_key)
+        if cached_resp is not None:
+            if harvester is not None:
+                harvester.enqueue_prefetch(kind_up, effective_page)
+            return cached_resp
+
+    # Paged hybrid catalog (Tier-2 SQLite + Tier-3 live fallback with write-through)
     live_page = await federated_fetch_catalog_page(
         db,
         request.app.state.provider_registry,
@@ -500,15 +542,20 @@ async def cinema_catalog(
         limit=limit,
         status_filter=status,
         year=year,
+        year_from=year_from,
+        year_to=year_to,
         sort=sort,
         timeout_sec=getattr(settings, "federated_search_timeout_sec", 3.8),
         allow_network_providers=_allow_network_providers(request),
+        persist_to_db=True,
+        db_path=getattr(settings, "db_path", None),
+        max_db_size_mb=int(getattr(settings, "max_db_size_mb", 5120)),
     )
     all_years = sorted(
         db_years | {int(c["year"]) for c in live_page["items"] if c.get("year")},
         reverse=True,
     )
-    return {
+    response_payload = {
         "profile_id": pid,
         "page": live_page["page"],
         "limit": live_page["limit"],
@@ -519,6 +566,11 @@ async def cinema_catalog(
         "available_tags": [str(r["tag_code"]) for r in tag_rows],
         "providers_queried": live_page["providers_queried"],
     }
+    if ram_cache is not None and not q and live_page["items"]:
+        ram_cache.set(cache_key, response_payload)
+    if harvester is not None:
+        harvester.enqueue_prefetch(kind_up, effective_page)
+    return response_payload
 
 
 @router.get("/calendar")
@@ -602,6 +654,63 @@ async def cinema_calendar(
     }
 
 
+@router.get("/titles/by-ref/{source}/{external_id:path}")
+async def cinema_title_detail_by_ref(
+    source: str,
+    external_id: str,
+    request: Request,
+    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+) -> dict[str, Any]:
+    """Resolve routed title page URL /title/:source/:externalId directly on reload (F5)."""
+    db = request.app.state.db
+    src_clean = source.strip()
+    ext_clean = external_id.strip()
+
+    row = await db.fetchone(
+        """
+        SELECT t.title_id
+        FROM titles t
+        LEFT JOIN sources s ON s.source_id = t.source_id
+        WHERE (t.source_id = ? OR s.provider_key = ?) AND t.external_id = ?
+        LIMIT 1
+        """,
+        (src_clean, src_clean, ext_clean),
+    )
+    if row is not None:
+        return await cinema_title_detail(str(row["title_id"]), request, profile_id=profile_id)
+
+    # Fallback: allow direct title_id in external_id segment
+    direct = await db.fetchone(
+        "SELECT title_id FROM titles WHERE title_id = ? OR external_id = ? LIMIT 1",
+        (ext_clean, ext_clean),
+    )
+    if direct is not None:
+        return await cinema_title_detail(str(direct["title_id"]), request, profile_id=profile_id)
+
+    # Check transient catalog store before returning 404
+    transient = getattr(request.app.state, "transient_catalog", None)
+    if transient is not None:
+        entry = transient.get(ext_clean)
+        if entry is not None:
+            return await cinema_title_detail(entry.title_id, request, profile_id=profile_id)
+
+    raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{src_clean}/{ext_clean}' не найден")
+
+
+def _extract_franchise_prefix(title_text: str | None) -> str:
+    if not title_text:
+        return ""
+    cleaned = re.sub(
+        r"(?:\bсезон\s*\d+|\bseason\s*\d+|\bчасть\s*\d+|\bpart\s*\d+|\bova\b|\bспешл\b|[:\-–—].*$)",
+        "",
+        str(title_text).casefold(),
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"[^\wа-яё\s]+", " ", cleaned, flags=re.UNICODE)
+    words = [w for w in cleaned.split() if len(w) >= 3]
+    return " ".join(words[:3]).strip()
+
+
 @router.get("/titles/{title_id}")
 async def cinema_title_detail(
     title_id: str,
@@ -612,13 +721,19 @@ async def cinema_title_detail(
     pid = await _resolve_profile_id(request, profile_id)
     title_id = await _materialize_or_404(request, title_id)
 
+    harvester = getattr(request.app.state, "catalog_harvester", None)
+    if harvester is not None:
+        harvester.enqueue_realtime(title_id)
+
     title_row = await db.fetchone(
         """
-        SELECT t.*, pts.watch_state, pts.web_list_status, pts.user_rating,
+        SELECT t.*, s.provider_key, s.name AS source_name,
+               pts.watch_state, pts.web_list_status, pts.user_rating,
                pts.current_episode_id, pts.new_episode_id,
                (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
                (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
         FROM titles t
+        LEFT JOIN sources s ON s.source_id = t.source_id
         LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
         WHERE t.title_id = ?
         """,
@@ -657,6 +772,40 @@ async def cinema_title_detail(
         "SELECT tag_type, tag_code FROM title_tags WHERE title_id = ? ORDER BY tag_type, tag_code",
         (title_id,),
     )
+
+    ext = await get_title_external_ids(db, title_id)
+
+    # Related seasons / sequels shelf (same franchise prefix or matching original title root)
+    related_cards: list[dict[str, Any]] = []
+    prefix_ru = _extract_franchise_prefix(title_row["title"])
+    prefix_orig = _extract_franchise_prefix(title_row["original_title"])
+    rel_clauses: list[str] = []
+    rel_params: list[Any] = [pid, title_id, str(title_row["content_kind"])]
+    if len(prefix_ru) >= 4:
+        rel_clauses.append("t.search_text LIKE ?")
+        rel_params.append(f"%{prefix_ru}%")
+    if len(prefix_orig) >= 4 and prefix_orig != prefix_ru:
+        rel_clauses.append("t.search_text LIKE ?")
+        rel_params.append(f"%{prefix_orig}%")
+    if rel_clauses:
+        rel_rows = await db.fetchall(
+            f"""
+            SELECT t.*, s.provider_key, pts.watch_state, pts.web_list_status,
+                   pts.current_episode_id, pts.new_episode_id,
+                   (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+                   (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
+            FROM titles t
+            JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
+            LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
+            WHERE t.title_id != ?
+              AND t.content_kind = ?
+              AND ({' OR '.join(rel_clauses)})
+            ORDER BY t.year ASC, t.title ASC
+            LIMIT 10
+            """,
+            rel_params,
+        )
+        related_cards = [_serialize_title_card(rr) for rr in rel_rows]
 
     seasons_map: dict[int, list[dict[str, Any]]] = {}
     all_studios: list[dict[str, str]] = []
@@ -709,10 +858,25 @@ async def cinema_title_detail(
     card = _serialize_title_card(title_row)
     card.update(
         {
+            "source_name": title_row["source_name"],
             "short_description": str(title_row["short_description"]),
             "cast_text": str(title_row["cast_text"]),
             "user_rating": title_row["user_rating"],
             "tags": [{"type": str(t["tag_type"]), "code": str(t["tag_code"])} for t in tag_rows],
+            "external_ids": ext,
+            "match_info": {
+                "source": ext.get("match_source")
+                or ("aniliberty" if ext.get("aniliberty_alias") else ("hdrezka" if ext.get("rezka_url") else None)),
+                "label": ext.get("match_label") or ext.get("aniliberty_alias") or ext.get("rezka_url"),
+                "confidence": ext.get("match_confidence"),
+                "aniliberty_alias": ext.get("aniliberty_alias"),
+                "rezka_url": ext.get("rezka_url"),
+                "imdb_id": ext.get("imdb_id"),
+                "tmdb_id": ext.get("tmdb_id"),
+                "shikimori_id": ext.get("shikimori_id"),
+                "mal_id": ext.get("mal_id"),
+            },
+            "related_titles": related_cards,
             "available_studios": all_studios,
             "preferred_studio": (
                 {
@@ -849,6 +1013,10 @@ async def cinema_resolve_playback(
             (pid, content_kind, sname, chosen_audio_type, new_score, now_str),
         )
         preferred_override = [sname]
+
+    stream_tracker = getattr(request.app.state, "stream_tracker", None)
+    if stream_tracker is not None:
+        stream_tracker.mark_active(body.title_id)
 
     bundle = await PlaybackService.resolve_stream_chain(
         db,

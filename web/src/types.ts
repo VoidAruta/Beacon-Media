@@ -16,6 +16,10 @@ export interface AudioTrack {
 
 export interface TitleCard {
   title_id: string;
+  source_id?: string;
+  provider_key?: string;
+  external_id?: string;
+  source?: 'local' | 'remote';
   type: 'MOVIE' | 'SERIES';
   content_kind: ContentKind;
   title: string;
@@ -88,17 +92,62 @@ export interface EpisodeItem {
   cache_error?: string | null;
 }
 
+export interface TitleMatchInfo {
+  source?: string | null;
+  label?: string | null;
+  confidence?: number | null;
+  aniliberty_alias?: string | null;
+  rezka_url?: string | null;
+  imdb_id?: string | null;
+  tmdb_id?: number | null;
+  shikimori_id?: string | null;
+  mal_id?: string | null;
+}
+
 export interface TitleDetail extends TitleCard {
+  source_name?: string | null;
   short_description: string;
   cast_text: string;
   user_rating?: string | null;
   tags: Array<{ type: string; code: string }>;
+  external_ids?: Record<string, unknown>;
+  match_info?: TitleMatchInfo;
+  related_titles?: TitleCard[];
   available_studios: AudioTrack[];
   preferred_studio?: { studio_name: string; audio_type: 'DUB' | 'SUB' | 'ORIGINAL' } | null;
   seasons: Array<{
     season_number: number;
     episodes: EpisodeItem[];
   }>;
+}
+
+export interface MatchCandidate {
+  source: 'aniliberty' | 'hdrezka';
+  external_key: string;
+  title: string;
+  original_title?: string | null;
+  year?: number | null;
+  release_type?: string | null;
+  episodes_count?: number | null;
+  score: number;
+  confidence: number;
+  reasons: string[];
+  poster_url?: string | null;
+}
+
+export interface MatchCandidatesResponse {
+  title_id: string;
+  title: string;
+  year: number;
+  content_kind: string;
+  current_match: TitleMatchInfo;
+  candidates: MatchCandidate[];
+}
+
+export interface MatchOverridePayload {
+  source: 'aniliberty' | 'hdrezka' | 'reset';
+  external_key?: string | null;
+  label?: string | null;
 }
 
 export interface CinemaHomeData {
@@ -296,6 +345,8 @@ export interface MediaSourceInfo {
   config?: Record<string, unknown>;
   enabled: boolean;
   priority: number;
+  catalog_priority?: number;
+  stream_priority?: number;
   cookies_status: 'OK' | 'EXPIRED' | 'MISSING';
   last_sync_at?: string | null;
   last_error?: string | null;
@@ -311,12 +362,89 @@ export interface ProviderTypeMeta {
   requires_base_url: boolean;
 }
 
+export interface ExtractorStatusItem {
+  ok: boolean;
+  ping_ms?: number | null;
+  status: string;
+  mirror?: string | null;
+  installed?: boolean;
+}
+
 export interface SourceTestResult {
   ok: boolean;
   source_id: string;
   provider_key: string;
+  ping_ms?: number | null;
   message: string;
   capabilities?: Record<string, boolean>;
+  extractors?: Record<string, ExtractorStatusItem>;
+}
+
+export interface StremioValidateResult {
+  ok: boolean;
+  manifest_url: string;
+  ping_ms?: number | null;
+  name?: string;
+  version?: string;
+  types?: string[];
+  resources?: string[];
+  has_stream?: boolean;
+  has_catalog?: boolean;
+  warning?: string | null;
+  is_torrent_only_suspect?: boolean;
+  message: string;
+}
+
+export interface SourceTestSearchResult {
+  ok: boolean;
+  source_id: string;
+  provider_key?: string;
+  ping_ms: number;
+  count: number;
+  message?: string;
+  items: Array<{
+    title_id: string;
+    title: string;
+    original_title?: string | null;
+    year: number;
+    content_kind: string;
+    type: string;
+    rating: number;
+    poster_url?: string | null;
+    episodes_count: number;
+  }>;
+}
+
+export interface SystemMetrics {
+  titles_count: number;
+  episodes_count: number;
+  db_size_mb: number;
+  max_db_size_mb: number;
+  db_usage_percent: number;
+  rss_mb: number;
+  peak_rss_mb: number;
+  ram_limit_mb: number;
+  ram_usage_percent: number;
+  ram_cache: {
+    entries: number;
+    max_entries: number;
+    hits?: number;
+    misses?: number;
+  };
+  harvester: {
+    running?: boolean;
+    paused?: boolean;
+    pause_reason?: string | null;
+    state?: string;
+    current_wave?: string | null;
+    current_year?: number | null;
+    total_harvested?: number;
+    realtime_queue_len?: number;
+    prefetch_queue_len?: number;
+  };
+  streaming_active: boolean;
+  offline_cache_active: boolean;
+  ts: string;
 }
 
 export interface MetadataSyncResult {

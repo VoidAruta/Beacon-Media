@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   HardDrive,
@@ -21,7 +21,6 @@ import type {
   WebListStatus,
 } from '../types';
 import { PosterImage } from './PosterImage';
-import { TitleDetailModal } from './TitleDetailModal';
 import { VideoPlayerModal } from './VideoPlayerModal';
 
 type CinemaSection =
@@ -34,6 +33,8 @@ type CinemaSection =
   | 'TV'
   | 'CALENDAR'
   | 'LISTS';
+
+type YearRangePreset = 'all' | '2020_2026' | '2010_2019' | 'before_2010';
 
 const WORLD_TABS: Array<{ id: CinemaSection; label: string }> = [
   { id: 'HOME', label: 'Главная' },
@@ -55,11 +56,23 @@ const USER_LIST_TABS: Array<{ id: Exclude<WebListStatus, 'NONE'>; label: string 
   { id: 'DROPPED', label: 'Брошено' },
 ];
 
-function MediaPosterCard({ item, onSelect }: { item: TitleCard; onSelect: (id: string) => void }) {
+const YEAR_RANGE_PRESETS: Array<{
+  id: YearRangePreset;
+  label: string;
+  from?: number;
+  to?: number;
+}> = [
+  { id: 'all', label: 'Все' },
+  { id: '2020_2026', label: '2020–2026', from: 2020, to: 2026 },
+  { id: '2010_2019', label: '2010–2019', from: 2010, to: 2019 },
+  { id: 'before_2010', label: 'До 2010', to: 2009 },
+];
+
+function MediaPosterCard({ item, onSelect }: { item: TitleCard; onSelect: (card: TitleCard) => void }) {
   return (
     <button
       type="button"
-      onClick={() => onSelect(item.title_id)}
+      onClick={() => onSelect(item)}
       className="group text-left flex flex-col focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E8A838] rounded-xl cursor-pointer"
     >
       <div className="relative aspect-[2/3] w-full rounded-xl overflow-hidden bg-[#181C23] border border-white/[0.06]">
@@ -109,6 +122,136 @@ function MediaPosterCard({ item, onSelect }: { item: TitleCard; onSelect: (id: s
   );
 }
 
+/**
+ * Windowed responsive poster grid: renders only visible rows + 2-row overscan buffer
+ * so DOM stays lightweight even across 10,000+ catalog cards.
+ */
+function VirtualizedPosterGrid({
+  items,
+  onSelect,
+  hasMore,
+  loadingMore,
+  onLoadMore,
+}: {
+  items: TitleCard[];
+  onSelect: (card: TitleCard) => void;
+  hasMore: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const [cols, setCols] = useState<number>(6);
+  const [rowHeight, setRowHeight] = useState<number>(330);
+  const [visibleRange, setVisibleRange] = useState<{ startRow: number; endRow: number }>({
+    startRow: 0,
+    endRow: 8,
+  });
+
+  const gapPx = 16;
+
+  // Measure grid width & derive exact responsive column count + row height
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const computeLayout = () => {
+      const width = el.clientWidth || window.innerWidth;
+      let nextCols = 2;
+      if (width >= 1024) nextCols = 6;
+      else if (width >= 768) nextCols = 4;
+      else if (width >= 640) nextCols = 3;
+      const cardW = (width - gapPx * (nextCols - 1)) / nextCols;
+      const posterH = cardW * 1.5;
+      const nextRowH = Math.max(210, Math.round(posterH + 54 + gapPx));
+      setCols(nextCols);
+      setRowHeight(nextRowH);
+    };
+
+    computeLayout();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', computeLayout);
+      return () => window.removeEventListener('resize', computeLayout);
+    }
+    const ro = new ResizeObserver(computeLayout);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const totalRows = Math.ceil(items.length / cols);
+
+  // Track window scroll to render visible rows + 2-row buffer above/below
+  useEffect(() => {
+    let rafId: number | null = null;
+    const recalc = () => {
+      rafId = null;
+      const el = containerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const viewportH = window.innerHeight || 900;
+      const scrollPastTop = Math.max(0, -rect.top);
+      const firstRow = Math.floor(scrollPastTop / rowHeight);
+      const visibleRowCount = Math.ceil(viewportH / rowHeight) + 1;
+      const startRow = Math.max(0, firstRow - 2);
+      const endRow = Math.min(totalRows, firstRow + visibleRowCount + 2);
+      setVisibleRange((prev) =>
+        prev.startRow === startRow && prev.endRow === endRow ? prev : { startRow, endRow },
+      );
+    };
+    const onScrollOrResize = () => {
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(recalc);
+      }
+    };
+    recalc();
+    window.addEventListener('scroll', onScrollOrResize, { passive: true });
+    window.addEventListener('resize', onScrollOrResize, { passive: true });
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', onScrollOrResize);
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  }, [rowHeight, totalRows]);
+
+  // Infinite scroll sentinel
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (!sentinel || !hasMore || loadingMore || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          onLoadMore();
+        }
+      },
+      { rootMargin: '420px' },
+    );
+    io.observe(sentinel);
+    return () => io.disconnect();
+  }, [hasMore, loadingMore, onLoadMore]);
+
+  const startIdx = visibleRange.startRow * cols;
+  const endIdx = Math.min(items.length, visibleRange.endRow * cols);
+  const visibleItems = items.slice(startIdx, endIdx);
+  const topSpacer = visibleRange.startRow * rowHeight;
+  const bottomSpacer = Math.max(0, (totalRows - visibleRange.endRow) * rowHeight);
+
+  return (
+    <div ref={containerRef} className="w-full">
+      {topSpacer > 0 && <div style={{ height: `${topSpacer}px` }} aria-hidden="true" />}
+      <div
+        className="grid gap-4"
+        style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
+      >
+        {visibleItems.map((item) => (
+          <MediaPosterCard key={item.title_id} item={item} onSelect={onSelect} />
+        ))}
+      </div>
+      {bottomSpacer > 0 && <div style={{ height: `${bottomSpacer}px` }} aria-hidden="true" />}
+      <div ref={sentinelRef} className="h-2" aria-hidden="true" />
+    </div>
+  );
+}
+
 function EmptyCatalogState({ onOpenSources }: { onOpenSources?: () => void }) {
   return (
     <div className="py-12 px-6 bg-[#181C23] border border-white/[0.08] rounded-2xl text-center space-y-4">
@@ -134,13 +277,22 @@ function EmptyCatalogState({ onOpenSources }: { onOpenSources?: () => void }) {
   );
 }
 
-export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {}) {
+export function CinemaView({
+  onOpenSources,
+  onOpenTitle,
+  refreshToken = 0,
+}: {
+  onOpenSources?: () => void;
+  onOpenTitle: (card: TitleCard) => void;
+  refreshToken?: number;
+}) {
   const [section, setSection] = useState<CinemaSection>('HOME');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [yearFilter, setYearFilter] = useState<string>('');
+  const [yearRange, setYearRange] = useState<YearRangePreset>('all');
   const [tagFilter, setTagFilter] = useState<string>('');
-  const [sortOrder, setSortOrder] = useState<'popular' | 'new' | 'rating'>('popular');
+  const [sortOrder, setSortOrder] = useState<'new' | 'popular' | 'rating'>('new');
   const [activeListTab, setActiveListTab] = useState<Exclude<WebListStatus, 'NONE'>>('WATCHING');
 
   const [homeData, setHomeData] = useState<CinemaHomeData | null>(null);
@@ -154,19 +306,23 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
   const [catalogPage, setCatalogPage] = useState(1);
   const [refreshingNewEps, setRefreshingNewEps] = useState(false);
 
-  const [selectedTitleId, setSelectedTitleId] = useState<string | null>(null);
-  const [vodPlay, setVodPlay] = useState<{
-    titleId: string;
-    episodeId: string;
-    studioName?: string;
-    audioType?: 'DUB' | 'SUB' | 'ORIGINAL';
-  } | null>(null);
   const [livePlay, setLivePlay] = useState<TvChannelInfo | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const isSearching = searchQuery.trim().length > 0;
   const effectiveSection: CinemaSection = isSearching && section === 'HOME' ? 'MOVIE' : section;
+  const activePreset = useMemo(
+    () => YEAR_RANGE_PRESETS.find((p) => p.id === yearRange) || YEAR_RANGE_PRESETS[0],
+    [yearRange],
+  );
 
   const loadData = useCallback(async () => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setCatalogPage(1);
     try {
@@ -179,17 +335,32 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
           section === 'DORAMA'
             ? section
             : 'ALL';
-        const res = await api.searchCinema({
-          q: searchQuery.trim(),
-          kind: targetKind,
-          limit: 48,
-        });
+        const res = await api.searchCinema(
+          {
+            q: searchQuery.trim(),
+            kind: targetKind,
+            limit: 48,
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        let filteredItems = res.items;
+        if (yearFilter) {
+          filteredItems = filteredItems.filter((x) => String(x.year) === yearFilter);
+        } else {
+          if (activePreset.from !== undefined) {
+            filteredItems = filteredItems.filter((x) => x.year >= activePreset.from!);
+          }
+          if (activePreset.to !== undefined) {
+            filteredItems = filteredItems.filter((x) => x.year <= activePreset.to!);
+          }
+        }
         setCatalogData({
           profile_id: res.profile_id,
           page: 1,
           has_more: false,
-          total: res.total,
-          items: res.items,
+          total: filteredItems.length,
+          items: filteredItems,
           available_years: Array.from(new Set(res.items.map((x) => x.year))).sort((a, b) => b - a),
           available_tags: [],
           provider_statuses: res.provider_statuses,
@@ -199,40 +370,67 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
 
       if (section === 'HOME') {
         const h = await api.getCinemaHome();
-        setHomeData(h);
+        if (!controller.signal.aborted) setHomeData(h);
       } else if (section === 'CALENDAR') {
         const cal = await api.getCinemaCalendar();
-        setCalendarData(cal);
+        if (!controller.signal.aborted) setCalendarData(cal);
       } else if (section === 'TV') {
         const tv = await api.getTvChannels();
-        setTvChannels(tv.channels.filter((c) => c.enabled));
-        setTvCategories(tv.categories);
+        if (!controller.signal.aborted) {
+          setTvChannels(tv.channels.filter((c) => c.enabled));
+          setTvCategories(tv.categories);
+        }
       } else if (section === 'LISTS') {
         const [h, cat] = await Promise.all([
           api.getCinemaHome(),
-          api.getCinemaCatalog({ list_status: activeListTab, sort: sortOrder, page: 1, limit: 24 }),
+          api.getCinemaCatalog(
+            { list_status: activeListTab, sort: sortOrder, page: 1, limit: 36 },
+            { signal: controller.signal },
+          ),
         ]);
-        setHomeData(h);
-        setCatalogData(cat);
+        if (!controller.signal.aborted) {
+          setHomeData(h);
+          setCatalogData(cat);
+        }
       } else {
-        const cat = await api.getCinemaCatalog({
-          kind: section,
-          status: statusFilter || undefined,
-          year: yearFilter || undefined,
-          tag: tagFilter || undefined,
-          sort: sortOrder,
-          page: 1,
-          limit: 24,
-        });
-        setCatalogData(cat);
+        const cat = await api.getCinemaCatalog(
+          {
+            kind: section,
+            status: statusFilter || undefined,
+            year: yearFilter || undefined,
+            year_from: yearFilter ? undefined : activePreset.from,
+            year_to: yearFilter ? undefined : activePreset.to,
+            tag: tagFilter || undefined,
+            sort: sortOrder,
+            page: 1,
+            limit: 36,
+          },
+          { signal: controller.signal },
+        );
+        if (!controller.signal.aborted) setCatalogData(cat);
       }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        setLoading(false);
+      }
     }
-  }, [section, isSearching, searchQuery, statusFilter, yearFilter, tagFilter, sortOrder, activeListTab]);
+  }, [
+    section,
+    isSearching,
+    searchQuery,
+    statusFilter,
+    yearFilter,
+    activePreset.from,
+    activePreset.to,
+    tagFilter,
+    sortOrder,
+    activeListTab,
+  ]);
 
-  async function handleLoadMore() {
-    if (!catalogData || loadingMore || isSearching) return;
+  const handleLoadMore = useCallback(async () => {
+    if (!catalogData || !catalogData.has_more || loadingMore || isSearching) return;
     const nextPage = catalogPage + 1;
     setLoadingMore(true);
     try {
@@ -241,10 +439,12 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
         list_status: section === 'LISTS' ? activeListTab : undefined,
         status: statusFilter || undefined,
         year: yearFilter || undefined,
+        year_from: yearFilter ? undefined : activePreset.from,
+        year_to: yearFilter ? undefined : activePreset.to,
         tag: tagFilter || undefined,
         sort: sortOrder,
         page: nextPage,
-        limit: 24,
+        limit: 36,
       });
       setCatalogData((prev) => {
         if (!prev) return more;
@@ -259,14 +459,30 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
     } finally {
       setLoadingMore(false);
     }
-  }
+  }, [
+    catalogData,
+    loadingMore,
+    isSearching,
+    catalogPage,
+    section,
+    activeListTab,
+    statusFilter,
+    yearFilter,
+    activePreset.from,
+    activePreset.to,
+    tagFilter,
+    sortOrder,
+  ]);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
       void loadData();
-    }, isSearching ? 150 : 0);
-    return () => window.clearTimeout(t);
-  }, [loadData, isSearching]);
+    }, isSearching ? 160 : 0);
+    return () => {
+      window.clearTimeout(t);
+      if (abortRef.current) abortRef.current.abort();
+    };
+  }, [loadData, isSearching, refreshToken]);
 
   const todayDow = useMemo(() => {
     const js = new Date().getDay();
@@ -364,7 +580,7 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
                 <div className="pt-2">
                   <button
                     type="button"
-                    onClick={() => setSelectedTitleId(homeData.spotlight!.title_id)}
+                    onClick={() => onOpenTitle(homeData.spotlight!)}
                     className="h-11 px-6 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] font-semibold text-sm inline-flex items-center gap-2 transition-colors cursor-pointer"
                   >
                     <Play className="w-4 h-4 fill-current" aria-hidden="true" />
@@ -411,7 +627,7 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
               {homeData.new_episodes && homeData.new_episodes.length > 0 ? (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
                   {homeData.new_episodes.map((item) => (
-                    <MediaPosterCard key={item.title_id} item={item} onSelect={setSelectedTitleId} />
+                    <MediaPosterCard key={item.title_id} item={item} onSelect={onOpenTitle} />
                   ))}
                 </div>
               ) : (
@@ -428,7 +644,7 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
               <h2 className="text-lg font-semibold text-white">Продолжить просмотр</h2>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
                 {homeData.continue_watching.map((item) => (
-                  <MediaPosterCard key={item.title_id} item={item} onSelect={setSelectedTitleId} />
+                  <MediaPosterCard key={item.title_id} item={item} onSelect={onOpenTitle} />
                 ))}
               </div>
             </section>
@@ -449,7 +665,7 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
                 {world.items.map((item) => (
-                  <MediaPosterCard key={item.title_id} item={item} onSelect={setSelectedTitleId} />
+                  <MediaPosterCard key={item.title_id} item={item} onSelect={onOpenTitle} />
                 ))}
               </div>
             </section>
@@ -466,7 +682,6 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
             <EmptyCatalogState onOpenSources={onOpenSources} />
           ) : (
             <>
-              {/* New Episodes Block */}
               <section className="space-y-3.5">
                 <div className="flex items-center gap-2">
                   <Calendar className="w-5 h-5 text-[#E8A838]" aria-hidden="true" />
@@ -480,7 +695,7 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
                       <button
                         key={item.title_id}
                         type="button"
-                        onClick={() => setSelectedTitleId(item.title_id)}
+                        onClick={() => onOpenTitle(item)}
                         className="bg-[#181C23] border border-white/[0.08] hover:border-[#E8A838]/50 rounded-xl p-3 flex items-center gap-3.5 text-left transition-colors cursor-pointer"
                       >
                         <PosterImage
@@ -503,7 +718,6 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
                 )}
               </section>
 
-              {/* 7-Day Ongoing Schedule */}
               <section className="space-y-3.5">
                 <h2 className="text-lg font-semibold text-white">Расписание онгоингов по дням недели</h2>
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
@@ -528,7 +742,7 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
                               <button
                                 key={item.title_id}
                                 type="button"
-                                onClick={() => setSelectedTitleId(item.title_id)}
+                                onClick={() => onOpenTitle(item)}
                                 className="w-full flex items-center gap-2.5 text-left hover:bg-white/[0.04] p-1.5 -mx-1.5 rounded-lg cursor-pointer"
                               >
                                 <PosterImage
@@ -608,6 +822,8 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
                       <img
                         src={ch.logo_url}
                         alt={ch.name}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
@@ -684,7 +900,10 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
                 <select
                   aria-label="Фильтр по году"
                   value={yearFilter}
-                  onChange={(e) => setYearFilter(e.target.value)}
+                  onChange={(e) => {
+                    setYearFilter(e.target.value);
+                    if (e.target.value) setYearRange('all');
+                  }}
                   className="h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-slate-200"
                 >
                   <option value="">Все годы</option>
@@ -712,16 +931,42 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
                 <select
                   aria-label="Сортировка"
                   value={sortOrder}
-                  onChange={(e) => setSortOrder(e.target.value as 'popular' | 'new' | 'rating')}
+                  onChange={(e) => setSortOrder(e.target.value as 'new' | 'popular' | 'rating')}
                   className="h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-slate-200"
                 >
+                  <option value="new">Сначала новые (2026→2010)</option>
                   <option value="popular">Популярные</option>
-                  <option value="new">Сначала новые</option>
                   <option value="rating">По рейтингу</option>
                 </select>
               </div>
             )}
           </div>
+
+          {/* Quick Year Range Segmented Filter */}
+          {section !== 'LISTS' && (
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              {YEAR_RANGE_PRESETS.map((preset) => {
+                const active = !yearFilter && yearRange === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      setYearFilter('');
+                      setYearRange(preset.id);
+                    }}
+                    className={`h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap tabular-nums cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                        : 'bg-[#181C23] border border-white/[0.06] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {section === 'LISTS' && !isSearching && (
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
@@ -761,11 +1006,13 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
             )
           ) : (
             <div className="space-y-6">
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-                {catalogData.items.map((item) => (
-                  <MediaPosterCard key={item.title_id} item={item} onSelect={setSelectedTitleId} />
-                ))}
-              </div>
+              <VirtualizedPosterGrid
+                items={catalogData.items}
+                onSelect={onOpenTitle}
+                hasMore={Boolean(!isSearching && catalogData.has_more)}
+                loadingMore={loadingMore}
+                onLoadMore={() => void handleLoadMore()}
+              />
               {!isSearching && catalogData.has_more && (
                 <div className="flex justify-center pt-2">
                   <button
@@ -781,32 +1028,6 @@ export function CinemaView({ onOpenSources }: { onOpenSources?: () => void } = {
             </div>
           )}
         </section>
-      )}
-
-      {/* Title Detail Modal */}
-      {selectedTitleId && (
-        <TitleDetailModal
-          titleId={selectedTitleId}
-          onClose={() => setSelectedTitleId(null)}
-          onListChanged={() => void loadData()}
-          onPlayEpisode={(opts) => {
-            setSelectedTitleId(null);
-            setVodPlay(opts);
-          }}
-        />
-      )}
-
-      {/* VOD Player Modal */}
-      {vodPlay && (
-        <VideoPlayerModal
-          mode="vod"
-          titleId={vodPlay.titleId}
-          episodeId={vodPlay.episodeId}
-          initialStudio={vodPlay.studioName}
-          initialAudioType={vodPlay.audioType}
-          onClose={() => setVodPlay(null)}
-          onProgressSaved={() => void loadData()}
-        />
       )}
 
       {/* Live TV Player Modal */}

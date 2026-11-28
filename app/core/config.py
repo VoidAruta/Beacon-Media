@@ -52,6 +52,11 @@ class Settings:
     shikimori_api_base: str = "https://shikimori.one/api"
     web_dist_dir: Path | None = None
     ram_limit_mb: int = 1024
+    max_db_size_mb: int = 5120
+    ram_cache_max_entries: int = 100
+    ram_cache_ttl_sec: int = 600
+    harvester_enabled: bool = True
+    harvester_min_interval_sec: float = 1.5
     web_completion_threshold_percent: int = 85
     media_cache_dir: Path | None = None
     media_cache_min_free_bytes: int = 1610612736  # 1.5 GiB

@@ -18,6 +18,7 @@ from app.api.v1.router import v1_router
 from app.api.web_v1.router import web_v1_router
 from app.api.ws.device_ws import router as ws_router
 from app.api.ws.manager import DeviceConnectionManager
+from app.core.cache import ActiveStreamTracker, TTLLRUCache
 from app.core.config import Settings
 from app.core.errors import ApiError, register_exception_handlers
 from app.db.connection import Database
@@ -31,6 +32,7 @@ from app.providers.registry import (
     cleanup_seed_demo_from_db,
     seed_demo_data,
 )
+from app.services.catalog_harvester import CatalogHarvester
 from app.services.catalog_sync import TransientCatalogStore
 from app.services.ui_builder import ensure_web_dist_built, needs_web_dist_build
 from app.services.watcher import maintenance_loop, watcher_loop
@@ -128,7 +130,20 @@ def create_app(
                 )
 
         transient_catalog = TransientCatalogStore(max_items=400)
+        ram_cache = TTLLRUCache(
+            max_size=cfg.ram_cache_max_entries,
+            ttl_sec=float(cfg.ram_cache_ttl_sec),
+        )
+        stream_tracker = ActiveStreamTracker(hold_sec=45.0)
         offline_cache = OfflineCacheService(db, registry, cfg, client)
+        catalog_harvester = CatalogHarvester(
+            db,
+            registry,
+            cfg,
+            ram_cache=ram_cache,
+            stream_tracker=stream_tracker,
+            offline_cache=offline_cache,
+        )
 
         app.state.settings = cfg
         app.state.db = db
@@ -138,7 +153,10 @@ def create_app(
         app.state.provider_registry = registry
         app.state.ws_manager = ws_manager
         app.state.transient_catalog = transient_catalog
+        app.state.ram_cache = ram_cache
+        app.state.stream_tracker = stream_tracker
         app.state.offline_cache = offline_cache
+        app.state.catalog_harvester = catalog_harvester
 
         bg_tasks: list[asyncio.Task] = [
             asyncio.create_task(
@@ -150,6 +168,13 @@ def create_app(
                 name="beacon-maintenance",
             ),
         ]
+        if cfg.harvester_enabled and not cfg.seed_demo_on_startup:
+            bg_tasks.append(
+                asyncio.create_task(
+                    catalog_harvester.run_loop(),
+                    name="beacon-catalog-harvester",
+                )
+            )
         if needs_web_dist_build(cfg):
             bg_tasks.append(
                 asyncio.create_task(
@@ -163,6 +188,7 @@ def create_app(
             yield
         finally:
             # Graceful shutdown well within Beacon's 5-second SIGTERM budget (< 1s)
+            catalog_harvester.stop()
             await offline_cache.stop()
             await ws_manager.close_all()
             for task in bg_tasks:

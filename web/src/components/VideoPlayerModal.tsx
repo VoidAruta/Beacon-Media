@@ -1,4 +1,4 @@
-import { ChangeEvent, MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, MouseEvent, PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
   Check,
@@ -11,6 +11,7 @@ import {
   PictureInPicture2,
   Play,
   Settings,
+  SkipBack,
   SkipForward,
   Subtitles,
   Tv,
@@ -135,12 +136,31 @@ export function VideoPlayerModal({
   const pointerDownAtRef = useRef<number | null>(null);
   const singleClickTimerRef = useRef<number | null>(null);
 
+  const prefStorageKey = titleId ? `beacon_player_pref_${titleId}` : null;
+  const savedPref = useMemo(() => {
+    if (!prefStorageKey) return null;
+    try {
+      const raw = localStorage.getItem(prefStorageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return typeof parsed === 'object' && parsed !== null ? parsed : null;
+    } catch {
+      return null;
+    }
+  }, [prefStorageKey]);
+
   const [currentEpId, setCurrentEpId] = useState<string>(episodeId || '');
-  const [selectedStudio, setSelectedStudio] = useState<string | undefined>(initialStudio);
-  const [selectedAudioType, setSelectedAudioType] = useState<'DUB' | 'SUB' | 'ORIGINAL' | undefined>(
-    initialAudioType,
+  const [selectedStudio, setSelectedStudio] = useState<string | undefined>(
+    initialStudio || savedPref?.studio || undefined,
   );
-  const [quality, setQuality] = useState<number>(1080);
+  const [selectedAudioType, setSelectedAudioType] = useState<'DUB' | 'SUB' | 'ORIGINAL' | undefined>(
+    initialAudioType || savedPref?.audioType || undefined,
+  );
+  const [quality, setQuality] = useState<number>(
+    typeof savedPref?.quality === 'number' && QUALITIES.includes(savedPref.quality)
+      ? savedPref.quality
+      : 1080,
+  );
   const [playback, setPlayback] = useState<ResolvedPlayback | null>(null);
   const [loading, setLoading] = useState<boolean>(mode === 'vod');
   const [streamError, setStreamError] = useState<string | null>(null);
@@ -155,6 +175,7 @@ export function VideoPlayerModal({
   const [hudVisible, setHudVisible] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [tvMenuOpen, setTvMenuOpen] = useState(false);
+  const [isScrubbing, setIsScrubbing] = useState(false);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [sendingTv, setSendingTv] = useState(false);
 
@@ -163,7 +184,7 @@ export function VideoPlayerModal({
   const [toastText, setToastText] = useState<string | null>(null);
   const [holdBadgeActive, setHoldBadgeActive] = useState(false);
 
-  // Progress bar hover timestamp preview
+  // Progress bar hover / drag timestamp preview
   const [hoverSec, setHoverSec] = useState<number | null>(null);
   const [hoverPct, setHoverPct] = useState<number>(0);
 
@@ -178,6 +199,33 @@ export function VideoPlayerModal({
   // Manual offline cache action state
   const [cacheBusy, setCacheBusy] = useState(false);
 
+  // Live refs so the single 2.5s HUD auto-hide timer never depends on currentTime
+  const playingRef = useRef(playing);
+  const settingsOpenRef = useRef(settingsOpen);
+  const tvMenuOpenRef = useRef(tvMenuOpen);
+  const isScrubbingRef = useRef(isScrubbing);
+  playingRef.current = playing;
+  settingsOpenRef.current = settingsOpen;
+  tvMenuOpenRef.current = tvMenuOpen;
+  isScrubbingRef.current = isScrubbing;
+
+  // Persist per-title voiceover and quality preference
+  useEffect(() => {
+    if (!prefStorageKey) return;
+    try {
+      localStorage.setItem(
+        prefStorageKey,
+        JSON.stringify({
+          studio: selectedStudio,
+          audioType: selectedAudioType,
+          quality,
+        }),
+      );
+    } catch {
+      // ignore quota errors
+    }
+  }, [prefStorageKey, selectedStudio, selectedAudioType, quality]);
+
   const showToast = useCallback((msg: string, ms = 2200) => {
     setToastText(msg);
     window.setTimeout(() => {
@@ -185,32 +233,52 @@ export function VideoPlayerModal({
     }, ms);
   }, []);
 
-  const bumpHud = useCallback(() => {
-    setHudVisible(true);
+  const clearHudTimer = useCallback(() => {
     if (hudTimerRef.current !== null) {
       window.clearTimeout(hudTimerRef.current);
       hudTimerRef.current = null;
     }
   }, []);
 
-  useEffect(() => {
-    if (hudTimerRef.current !== null) {
-      window.clearTimeout(hudTimerRef.current);
-      hudTimerRef.current = null;
+  const scheduleHudHide = useCallback(() => {
+    clearHudTimer();
+    if (
+      playingRef.current &&
+      !settingsOpenRef.current &&
+      !tvMenuOpenRef.current &&
+      !isScrubbingRef.current
+    ) {
+      hudTimerRef.current = window.setTimeout(() => {
+        hudTimerRef.current = null;
+        if (
+          playingRef.current &&
+          !settingsOpenRef.current &&
+          !tvMenuOpenRef.current &&
+          !isScrubbingRef.current
+        ) {
+          setHudVisible(false);
+        }
+      }, 2500);
     }
-    if (!playing || settingsOpen || tvMenuOpen || !hudVisible) {
+  }, [clearHudTimer]);
+
+  const bumpHud = useCallback(() => {
+    setHudVisible(true);
+    scheduleHudHide();
+  }, [scheduleHudHide]);
+
+  // Single unified auto-hide effect (never resets on currentTime ticks)
+  useEffect(() => {
+    if (!playing || settingsOpen || tvMenuOpen || isScrubbing) {
+      clearHudTimer();
+      setHudVisible(true);
       return;
     }
-    hudTimerRef.current = window.setTimeout(() => {
-      setHudVisible(false);
-    }, 2500);
+    scheduleHudHide();
     return () => {
-      if (hudTimerRef.current !== null) {
-        window.clearTimeout(hudTimerRef.current);
-        hudTimerRef.current = null;
-      }
+      clearHudTimer();
     };
-  }, [playing, settingsOpen, tvMenuOpen, hudVisible, currentTime]);
+  }, [playing, settingsOpen, tvMenuOpen, isScrubbing, clearHudTimer, scheduleHudHide]);
 
   const persistProgress = useCallback(
     async (forceCompleted = false) => {
@@ -323,7 +391,7 @@ export function VideoPlayerModal({
       hls.loadSource(activeStreamUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, seekResume);
-      hls.on(Hls.Events.ERROR, (_ev, data) => {
+      hls.on(Hls.Events.ERROR, (_ev: unknown, data: { fatal?: boolean; type?: unknown }) => {
         if (data.fatal) {
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR && playback?.fallback_url) {
             hls.loadSource(playback.fallback_url);
@@ -483,8 +551,18 @@ export function VideoPlayerModal({
     void persistProgress(true);
     setCurrentEpId(playback.next_episode.episode_id);
     setCurrentTime(0);
+    bumpHud();
     showToast(`Сезон ${playback.next_episode.season_number} · Серия ${playback.next_episode.episode_number}`);
-  }, [playback?.next_episode, persistProgress, showToast]);
+  }, [playback?.next_episode, persistProgress, bumpHud, showToast]);
+
+  const goToPrevEpisode = useCallback(() => {
+    if (!playback?.prev_episode) return;
+    void persistProgress(false);
+    setCurrentEpId(playback.prev_episode.episode_id);
+    setCurrentTime(0);
+    bumpHud();
+    showToast(`Сезон ${playback.prev_episode.season_number} · Серия ${playback.prev_episode.episode_number}`);
+  }, [playback?.prev_episode, persistProgress, bumpHud, showToast]);
 
   const handleSkipOpeningOrCredits = useCallback(() => {
     const v = videoRef.current;
@@ -606,6 +684,9 @@ export function VideoPlayerModal({
       } else if (e.key.toLowerCase() === 'n') {
         e.preventDefault();
         goToNextEpisode();
+      } else if (e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        goToPrevEpisode();
       } else if (e.key === 'Escape') {
         if (settingsOpen) {
           setSettingsOpen(false);
@@ -649,6 +730,7 @@ export function VideoPlayerModal({
     seekBy,
     toggleFullscreen,
     goToNextEpisode,
+    goToPrevEpisode,
     handleClose,
     settingsOpen,
     tvMenuOpen,
@@ -657,10 +739,13 @@ export function VideoPlayerModal({
   useEffect(() => {
     function onFsChange() {
       setIsFullscreen(Boolean(document.fullscreenElement));
+      setSettingsOpen(false);
+      setTvMenuOpen(false);
+      bumpHud();
     }
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, []);
+  }, [bumpHud]);
 
   // Video pointer gestures: hold LMB (>250ms -> 2x speed), double click left/right half (±10s), tap (play/pause)
   const handleStagePointerDown = () => {
@@ -830,12 +915,61 @@ export function VideoPlayerModal({
       ? Math.max(0, Math.min(100, (playback.credits_start_sec / effDur) * 100))
       : null;
 
+  const updateScrubFromPointer = useCallback(
+    (clientX: number, commitSeek: boolean) => {
+      const bar = progressBarRef.current;
+      if (!bar) return;
+      const rect = bar.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const sec = effDur > 0 ? ratio * effDur : 0;
+      setHoverPct(ratio * 100);
+      setHoverSec(sec);
+      if (commitSeek && effDur > 0) {
+        if (videoRef.current) videoRef.current.currentTime = sec;
+        setCurrentTime(sec);
+      }
+    },
+    [effDur],
+  );
+
+  const handleBarPointerDown = useCallback(
+    (e: PointerEvent<HTMLDivElement>) => {
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      setIsScrubbing(true);
+      bumpHud();
+      updateScrubFromPointer(e.clientX, true);
+    },
+    [bumpHud, updateScrubFromPointer],
+  );
+
+  const handleBarPointerMove = useCallback(
+    (e: PointerEvent<HTMLDivElement>) => {
+      updateScrubFromPointer(e.clientX, isScrubbingRef.current);
+    },
+    [updateScrubFromPointer],
+  );
+
+  const handleBarPointerUp = useCallback(
+    (e: PointerEvent<HTMLDivElement>) => {
+      if (!isScrubbingRef.current) return;
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+      updateScrubFromPointer(e.clientX, true);
+      setIsScrubbing(false);
+    },
+    [updateScrubFromPointer],
+  );
+
   return (
     <div
       ref={containerRef}
-      onMouseMove={bumpHud}
-      className={`fixed inset-0 z-50 bg-black text-white select-none overflow-hidden ${
-        !hudVisible && playing && !settingsOpen && !tvMenuOpen ? 'cursor-none' : ''
+      tabIndex={-1}
+      onPointerMove={bumpHud}
+      onPointerDown={bumpHud}
+      onKeyDown={bumpHud}
+      className={`fixed inset-0 z-50 bg-black text-white select-none overflow-hidden focus:outline-none ${
+        !hudVisible && playing && !settingsOpen && !tvMenuOpen && !isScrubbing ? 'cursor-none' : ''
       }`}
       role="dialog"
       aria-modal="true"
@@ -975,37 +1109,33 @@ export function VideoPlayerModal({
           hudVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
-        {/* Slim Progress Bar with Hover Timestamp Preview + OP/ED ticks */}
+        {/* Slim Progress Bar with Hover Timestamp Preview + Smooth Pointer Drag Scrubbing + OP/ED ticks */}
         {mode === 'vod' && (
           <div
             ref={progressBarRef}
-            className="relative group/bar py-2 cursor-pointer"
-            onMouseMove={(e) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-              setHoverPct(ratio * 100);
-              setHoverSec(effDur > 0 ? ratio * effDur : 0);
-            }}
-            onMouseLeave={() => setHoverSec(null)}
-            onClick={(e) => {
-              if (!effDur) return;
-              const rect = e.currentTarget.getBoundingClientRect();
-              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-              const nextSec = ratio * effDur;
-              if (videoRef.current) videoRef.current.currentTime = nextSec;
-              setCurrentTime(nextSec);
+            className="relative group/bar py-2.5 cursor-pointer touch-none"
+            onPointerDown={handleBarPointerDown}
+            onPointerMove={handleBarPointerMove}
+            onPointerUp={handleBarPointerUp}
+            onPointerCancel={handleBarPointerUp}
+            onPointerLeave={() => {
+              if (!isScrubbingRef.current) setHoverSec(null);
             }}
           >
             {hoverSec !== null && (
               <div
-                className="absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-black/80 backdrop-blur-md border border-white/15 text-[11px] font-mono tabular-nums text-white pointer-events-none"
+                className="absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-black/85 backdrop-blur-md border border-white/15 text-[11px] font-mono tabular-nums text-white pointer-events-none"
                 style={{ left: `${hoverPct}%` }}
               >
                 {formatDuration(Math.floor(hoverSec))}
               </div>
             )}
 
-            <div className="relative h-1.5 group-hover/bar:h-2 transition-all w-full rounded-full bg-white/20 overflow-hidden">
+            <div
+              className={`relative transition-all w-full rounded-full bg-white/20 overflow-hidden ${
+                isScrubbing ? 'h-2.5' : 'h-1.5 group-hover/bar:h-2'
+              }`}
+            >
               {introStartPct != null && introWidthPct != null && introWidthPct > 0 && (
                 <div
                   className="absolute inset-y-0 bg-sky-400/55"
@@ -1028,7 +1158,19 @@ export function VideoPlayerModal({
 
         {/* Compact Controls Row */}
         <div className="flex items-center justify-between gap-3 pt-1">
-          <div className="flex items-center gap-2 sm:gap-3">
+          <div className="flex items-center gap-1.5 sm:gap-2.5">
+            {mode === 'vod' && playback?.prev_episode && (
+              <button
+                type="button"
+                onClick={goToPrevEpisode}
+                aria-label="Предыдущая серия"
+                title={`Серия ${playback.prev_episode.episode_number}`}
+                className="w-8 h-8 rounded-full hover:bg-white/15 flex items-center justify-center text-slate-200 cursor-pointer"
+              >
+                <SkipBack className="w-4 h-4" />
+              </button>
+            )}
+
             <button
               type="button"
               onClick={togglePlay}
@@ -1041,6 +1183,19 @@ export function VideoPlayerModal({
                 <Play className="w-4 h-4 fill-current ml-0.5" />
               )}
             </button>
+
+            {mode === 'vod' && playback?.next_episode && (
+              <button
+                type="button"
+                onClick={goToNextEpisode}
+                aria-label="Следующая серия"
+                title={`Серия ${playback.next_episode.episode_number}`}
+                className="h-8 px-2.5 rounded-full hover:bg-white/15 flex items-center gap-1 text-xs text-slate-200 cursor-pointer"
+              >
+                <SkipForward className="w-4 h-4" />
+                <span className="hidden md:inline">Следующая</span>
+              </button>
+            )}
 
             {/* Hover-expandable volume control */}
             <div className="group/vol flex items-center">
@@ -1080,19 +1235,6 @@ export function VideoPlayerModal({
               <span className="text-xs font-mono tabular-nums text-slate-200/90">
                 {formatDuration(Math.floor(currentTime))} / {formatDuration(Math.floor(effDur))}
               </span>
-            )}
-
-            {mode === 'vod' && playback?.next_episode && (
-              <button
-                type="button"
-                onClick={goToNextEpisode}
-                aria-label="Следующая серия"
-                title="Следующая серия"
-                className="h-8 px-2.5 rounded-full hover:bg-white/15 flex items-center gap-1 text-xs text-slate-200 cursor-pointer"
-              >
-                <SkipForward className="w-4 h-4" />
-                <span className="hidden md:inline">Следующая</span>
-              </button>
             )}
           </div>
 

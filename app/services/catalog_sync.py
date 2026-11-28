@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 import json
 import logging
 import re
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
@@ -18,10 +19,44 @@ from app.media.image_cache import ImageCacheService
 from app.providers.base import MAX_CATALOG_BATCH_LIMIT, EpisodeDTO, MediaTitleDTO, clamp_catalog_limit
 from app.providers.metadata_catalog import upsert_catalog_titles
 from app.providers.registry import ProviderRegistry
+from app.services.catalog_harvester import is_db_over_soft_limit
 
 logger = logging.getLogger("beacon.catalog_sync")
 
 METADATA_ONLY_PROVIDERS = {"tmdb_catalog", "shikimori_catalog"}
+_FTS_TOKEN_RE = re.compile(r"[a-zA-Zа-яА-ЯёЁ0-9]+")
+
+
+def build_fts5_query(raw_query: str) -> str:
+    """Safely convert arbitrary user text into a sanitized FTS5 prefix MATCH expression."""
+    tokens = [t.strip() for t in _FTS_TOKEN_RE.findall(str(raw_query or "")) if len(t.strip()) >= 1]
+    if not tokens:
+        return ""
+    return " ".join(f'"{t}"*' for t in tokens[:8])
+
+
+async def search_local_fts_ids(
+    db: Database, query: str, *, limit: int = 100
+) -> list[str]:
+    """Query SQLite titles_fts using BM25 ranking for < 5ms local search across 10k+ cards."""
+    fts_expr = build_fts5_query(query)
+    if not fts_expr:
+        return []
+    try:
+        rows = await db.fetchall(
+            """
+            SELECT title_id
+            FROM titles_fts
+            WHERE titles_fts MATCH ?
+            ORDER BY bm25(titles_fts) ASC
+            LIMIT ?
+            """,
+            (fts_expr, max(1, min(int(limit), 250))),
+        )
+        return [str(r["title_id"]) for r in rows]
+    except Exception as exc:
+        logger.debug("FTS5 search fallback triggered for '%s': %s", query, exc)
+        return []
 
 
 def _parse_json_dict(raw: Any) -> dict[str, Any]:
@@ -237,8 +272,14 @@ def serialize_federated_card(
 ) -> dict[str, Any]:
     s = sqlite_row or {}
     ep_count = int(s.get("episodes_count") or len(dto.episodes) or (1 if dto.type == "MOVIE" else 0))
+    primary_source_id = str(s.get("source_id") or (sources[0]["source_id"] if sources else ""))
+    primary_provider_key = str(s.get("provider_key") or (sources[0]["provider_key"] if sources else ""))
     return {
         "title_id": dto.title_id,
+        "source_id": primary_source_id,
+        "provider_key": primary_provider_key,
+        "external_id": str(s.get("external_id") or dto.external_id),
+        "source": "local" if is_materialized else "remote",
         "type": dto.type,
         "content_kind": dto.content_kind,
         "title": dto.title,
@@ -562,7 +603,11 @@ def _select_active_sources(
         if pkey == "online_extractors" and content_kinds is not None and "ANIME" not in content_kinds:
             has_rezka = bool(
                 getattr(provider, "_get_hdrezka", lambda: None)() is not None
-                and (cfg.get("rezka_mirror") or (base_url and "anilib" not in base_url.lower()))
+                and (
+                    cfg.get("rezka_url")
+                    or cfg.get("rezka_mirror")
+                    or (base_url and "anilib" not in base_url.lower())
+                )
             )
             has_adl = getattr(provider, "_get_anime_dl", lambda: None)() is not None
             if not (has_rezka or has_adl):
@@ -570,6 +615,35 @@ def _select_active_sources(
 
         selected.append((src, provider, cfg, src_kinds))
     return selected
+
+
+async def _persist_live_batches_to_sqlite(
+    db: Database,
+    provider_batches: list[tuple[dict[str, Any], list[MediaTitleDTO]]],
+    *,
+    db_path: Path | None,
+    max_db_size_mb: int = 5120,
+) -> int:
+    """Write fetched live cards into Tier-2 SQLite index (deduped, no image fetch) if under 90% cap."""
+    if not provider_batches:
+        return 0
+    if db_path is not None and is_db_over_soft_limit(db_path, max_db_size_mb):
+        return 0
+    total = 0
+    for src_meta, items in provider_batches:
+        if not items:
+            continue
+        try:
+            total += await upsert_catalog_titles(
+                db,
+                None,
+                items[:MAX_CATALOG_BATCH_LIMIT],
+                source_id=str(src_meta["source_id"]),
+                cache_images=False,
+            )
+        except Exception as exc:
+            logger.debug("Write-through SQLite persistence skipped for %s: %s", src_meta.get("source_id"), exc)
+    return total
 
 
 async def federated_search_titles(
@@ -584,8 +658,11 @@ async def federated_search_titles(
     per_provider_limit: int = 12,
     timeout_sec: float = 3.8,
     allow_network_providers: bool = True,
+    persist_to_db: bool = True,
+    db_path: Path | None = None,
+    max_db_size_mb: int = 5120,
 ) -> dict[str, Any]:
-    """Parallel federated search across SQLite & all enabled sources with duplicate merging and NO SQLite writes."""
+    """Hybrid 3-tier search: instant SQLite FTS5 local results + parallel live fallback with write-through."""
     cleaned = query.strip()
     if len(cleaned) < 2:
         return {"items": [], "providers_queried": 0, "provider_statuses": [], "total": 0}
@@ -595,23 +672,43 @@ async def federated_search_titles(
         await _load_sqlite_overlays(db, profile_id)
     )
 
+    # Tier 2: Instant FTS5 full-text search (< 5ms on 10k+ cards) with substring fallback
+    fts_ids = await search_local_fts_ids(db, cleaned, limit=max(limit * 2, 80))
     norm_q = cleaned.casefold()
     sqlite_matches: list[dict[str, Any]] = []
-    for sr in sqlite_by_tid.values():
+    seen_local: set[str] = set()
+
+    for tid in fts_ids:
+        sr = sqlite_by_tid.get(tid)
+        if sr is None:
+            continue
         if wanted_set is not None and str(sr["content_kind"]) not in wanted_set:
             continue
-        if str(sr["title_id"]) in hidden_ids:
+        if tid in hidden_ids:
+            continue
+        if profile_stops and (sr.get("_stop_flags", set()) & profile_stops):
+            continue
+        seen_local.add(tid)
+        sqlite_matches.append(sr)
+
+    for tid, sr in sqlite_by_tid.items():
+        if tid in seen_local:
+            continue
+        if wanted_set is not None and str(sr["content_kind"]) not in wanted_set:
+            continue
+        if tid in hidden_ids:
             continue
         if profile_stops and (sr.get("_stop_flags", set()) & profile_stops):
             continue
         if norm_q in str(sr.get("search_text") or "").casefold():
+            seen_local.add(tid)
             sqlite_matches.append(sr)
 
     src_rows = await db.fetchall(
         """
         SELECT * FROM sources
         WHERE enabled = 1 AND provider_key != 'seed_demo'
-        ORDER BY priority ASC, source_id ASC
+        ORDER BY COALESCE(catalog_priority, priority) ASC, priority ASC, source_id ASC
         """
     )
     active = _select_active_sources(
@@ -674,6 +771,11 @@ async def federated_search_titles(
                 }
             )
 
+    if persist_to_db and provider_batches:
+        await _persist_live_batches_to_sqlite(
+            db, provider_batches, db_path=db_path, max_db_size_mb=max_db_size_mb
+        )
+
     merged = _merge_provider_batches(
         provider_batches,
         sqlite_by_tid,
@@ -721,6 +823,7 @@ async def federated_search_titles(
     return {
         "items": sliced,
         "total": len(visible),
+        "local_count": len(sqlite_matches),
         "providers_queried": len(active),
         "provider_statuses": provider_statuses,
     }
@@ -737,11 +840,16 @@ async def federated_fetch_catalog_page(
     limit: int = 24,
     status_filter: str | None = None,
     year: int | None = None,
-    sort: str = "popular",
+    year_from: int | None = None,
+    year_to: int | None = None,
+    sort: str = "new",
     timeout_sec: float = 3.8,
     allow_network_providers: bool = True,
+    persist_to_db: bool = True,
+    db_path: Path | None = None,
+    max_db_size_mb: int = 5120,
 ) -> dict[str, Any]:
-    """Fetch one live page across all active sources cleanly with NO SQLite writes."""
+    """Fetch one page across Tier-2 SQLite + live sources ordered by catalog_priority with fresh-year priority."""
     req_page = max(1, page)
     kind_up = kind.strip().upper()
     wanted_set = None if kind_up == "ALL" else {kind_up}
@@ -754,7 +862,7 @@ async def federated_fetch_catalog_page(
         """
         SELECT * FROM sources
         WHERE enabled = 1 AND provider_key != 'seed_demo'
-        ORDER BY priority ASC, source_id ASC
+        ORDER BY COALESCE(catalog_priority, priority) ASC, priority ASC, source_id ASC
         """
     )
     active = _select_active_sources(
@@ -797,9 +905,14 @@ async def federated_fetch_catalog_page(
             if filtered:
                 provider_batches.append((src, filtered))
 
-    # On page 1 include local SQLite rows too (covers demo tests, bookmarked or manual cached items)
+    if persist_to_db and provider_batches:
+        await _persist_live_batches_to_sqlite(
+            db, provider_batches, db_path=db_path, max_db_size_mb=max_db_size_mb
+        )
+
+    # Always include Tier-2 SQLite cards matching filters on page 1 or when local library is populated
     sqlite_seed: list[dict[str, Any]] | None = None
-    if req_page == 1 or not active:
+    if req_page == 1 or not active or len(sqlite_by_tid) >= limit:
         sqlite_seed = [
             sr
             for sr in sqlite_by_tid.values()
@@ -825,17 +938,31 @@ async def federated_fetch_catalog_page(
             continue
         if status_filter and str(card["series_status"]).upper() != status_filter.strip().upper():
             continue
-        if year is not None and int(card["year"]) != year:
+        card_year = int(card["year"] or 0)
+        if year is not None and card_year != year:
+            continue
+        if year_from is not None and card_year < year_from:
+            continue
+        if year_to is not None and card_year > year_to:
             continue
         visible.append(card)
 
     if sort == "new":
-        visible.sort(key=lambda x: (-int(x["year"]), -float(x["rating"]), str(x["title"])))
+        # Fresh-wave priority: 2010+ descending first, then archive (<2010) descending
+        visible.sort(
+            key=lambda x: (
+                0 if int(x["year"] or 0) >= 2010 else 1,
+                -int(x["year"] or 0),
+                -float(x["rating"] or 0.0),
+                str(x["title"]),
+            )
+        )
     elif sort == "rating":
-        visible.sort(key=lambda x: (-float(x["rating"]), str(x["title"])))
+        visible.sort(key=lambda x: (-float(x["rating"]), -int(x["year"]), str(x["title"])))
     else:
         visible.sort(
             key=lambda x: (
+                0 if int(x["year"] or 0) >= 2010 else 1,
                 0 if x.get("_is_playable") else 1,
                 -float(x["rating"]),
                 -int(x["year"]),
@@ -848,14 +975,18 @@ async def federated_fetch_catalog_page(
         c.pop("_stop_flags", None)
 
     has_remote_more = any(cnt >= min(per_provider_cap, 8) for cnt in raw_batch_counts)
-    if req_page > 1 or active:
+    offset = (req_page - 1) * limit
+    if len(visible) > offset:
+        page_items = visible[offset : offset + limit]
+        has_more = (offset + limit) < len(visible) or has_remote_more
+        total_est = max(len(visible), offset + len(page_items) + (limit if has_more else 0))
+    elif req_page > 1 and active:
         page_items = visible[:limit]
         has_more = len(visible) > limit or has_remote_more
-        total_est = (req_page - 1) * limit + len(page_items) + (limit if has_more else 0)
+        total_est = offset + len(page_items) + (limit if has_more else 0)
     else:
-        offset = (req_page - 1) * limit
-        page_items = visible[offset : offset + limit]
-        has_more = (offset + limit) < len(visible)
+        page_items = []
+        has_more = False
         total_est = len(visible)
 
     return {
@@ -983,7 +1114,11 @@ async def sync_source_catalog(
             (getattr(provider, "_get_anime_dl", lambda: None)() is not None)
             or (
                 getattr(provider, "_get_hdrezka", lambda: None)() is not None
-                and (cfg.get("rezka_mirror") or (base_url and "anilib" not in base_url.lower()))
+                and (
+                    cfg.get("rezka_url")
+                    or cfg.get("rezka_mirror")
+                    or (base_url and "anilib" not in base_url.lower())
+                )
             )
         )
         if has_adapters and kinds:

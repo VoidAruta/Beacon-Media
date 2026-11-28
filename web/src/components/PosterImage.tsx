@@ -30,6 +30,7 @@ export function PosterImage({ src, alt, className = '', fallbackLabel }: PosterI
       src={src}
       alt={alt}
       loading="lazy"
+      decoding="async"
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={`object-cover bg-[#181C23] ${className}`}

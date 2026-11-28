@@ -429,13 +429,18 @@ class PlaybackService:
                     "cache_hit": True,
                 }
 
-        # 2. Multi-source priority waterfall (sources.priority ASC)
+        # 2. Multi-source priority waterfall (stream_priority ASC)
         ext_ids = await get_title_external_ids(db, title_id)
+        ep_count_row = await db.fetchone(
+            "SELECT COUNT(*) AS cnt FROM episodes WHERE title_id = ?",
+            (title_id,),
+        )
+        total_eps_count = int(ep_count_row["cnt"]) if ep_count_row else 0
         source_rows = await db.fetchall(
             """
             SELECT * FROM sources
             WHERE enabled = 1
-            ORDER BY priority ASC, source_id ASC
+            ORDER BY COALESCE(stream_priority, priority) ASC, priority ASC, source_id ASC
             """
         )
 
@@ -463,6 +468,7 @@ class PlaybackService:
                 content_kind=str(title_row["content_kind"]),
                 season_number=int(ep_row["season_number"] or 0),
                 episode_number=int(ep_row["episode_number"] or 0),
+                episodes_count=total_eps_count,
                 title_source_id=str(title_row["source_id"]),
                 external_id=str(title_row["external_id"]),
                 external_episode_id=str(ep_row["external_episode_id"]),

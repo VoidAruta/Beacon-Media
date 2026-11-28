@@ -218,8 +218,12 @@ class TitleExternalIdsDTO:
     imdb_id: str | None = None
     kp_id: int | None = None
     shikimori_id: str | None = None
+    mal_id: int | None = None
     aniliberty_alias: str | None = None
     rezka_url: str | None = None
+    match_source: str | None = None
+    match_label: str | None = None
+    match_confidence: float | None = None
 
 
 @dataclass
@@ -234,6 +238,7 @@ class PlaybackContextDTO:
     content_kind: str = "MOVIE"
     season_number: int = 0
     episode_number: int = 0
+    episodes_count: int = 0
     title_source_id: str = ""
     external_id: str = ""
     external_episode_id: str = ""

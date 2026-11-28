@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import resource
 import secrets
+import time
 from typing import Any, AsyncIterator, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -17,9 +19,20 @@ from app.core.errors import ApiError
 from app.core.security import get_recent_auth_failures
 from app.core.time_utils import now_iso, utc_now
 from app.media.stream_proxy import validate_upstream_url
-from app.providers.metadata_catalog import sync_metadata_catalog
+from app.providers.base import PlaybackContextDTO, TitleExternalIdsDTO
+from app.providers.metadata_catalog import (
+    get_title_external_ids,
+    sync_metadata_catalog,
+    upsert_title_external_ids,
+)
 from app.providers.registry import PROVIDER_CATALOG_META
-from app.services.catalog_sync import schedule_source_sync, sync_source_catalog
+from app.providers.stremio_addon import StremioAddonProvider
+from app.services.catalog_harvester import get_sqlite_db_size_bytes
+from app.services.catalog_sync import (
+    materialize_title_if_needed,
+    schedule_source_sync,
+    sync_source_catalog,
+)
 from app.services.recommender import apply_title_event_delta
 from app.tv.epg_parser import sync_xmltv_from_url, update_epg_from_bytes
 from app.tv.m3u_parser import (
@@ -70,10 +83,17 @@ class SourceCreateRequest(BaseModel):
         "online_extractors",
         "stremio_addon",
         "lampac_bridge",
+        "tmdb_catalog",
+        "shikimori_catalog",
     ]
     name: str = Field(min_length=1, max_length=120)
     base_url: str | None = None
+    rezka_url: str | None = None
+    fallback_urls: list[str] | None = None
+    rezka_fallback_urls: list[str] | None = None
     priority: int = Field(default=50, ge=1, le=999)
+    catalog_priority: int | None = Field(default=None, ge=1, le=999)
+    stream_priority: int | None = Field(default=None, ge=1, le=999)
     enabled: bool = True
     content_kinds: list[str] | None = None
     config: dict[str, Any] = Field(default_factory=dict)
@@ -82,11 +102,31 @@ class SourceCreateRequest(BaseModel):
 class SourcePatchRequest(BaseModel):
     enabled: bool | None = None
     priority: int | None = Field(default=None, ge=1, le=999)
+    catalog_priority: int | None = Field(default=None, ge=1, le=999)
+    stream_priority: int | None = Field(default=None, ge=1, le=999)
     cookies_status: Literal["OK", "EXPIRED", "MISSING"] | None = None
     base_url: str | None = None
+    rezka_url: str | None = None
+    fallback_urls: list[str] | None = None
+    rezka_fallback_urls: list[str] | None = None
     name: str | None = Field(default=None, min_length=1, max_length=120)
     content_kinds: list[str] | None = None
     config: dict[str, Any] | None = None
+
+
+class StremioValidateRequest(BaseModel):
+    manifest_url: str = Field(min_length=4, max_length=600)
+
+
+class SourceTestSearchRequest(BaseModel):
+    query: str = Field(min_length=2, max_length=120)
+    kind: str | None = None
+
+
+class MatchOverrideRequest(BaseModel):
+    source: Literal["aniliberty", "hdrezka", "reset"]
+    external_key: str | None = Field(default=None, max_length=600)
+    label: str | None = Field(default=None, max_length=240)
 
 
 class MetadataSyncRequest(BaseModel):
@@ -872,14 +912,80 @@ def _validate_source_url(url: str, provider_key: str, *, allow_private_global: b
     return cleaned
 
 
+def _normalize_url_list(
+    raw_urls: Any,
+    provider_key: str,
+    *,
+    allow_private_global: bool,
+) -> list[str]:
+    if raw_urls is None:
+        return []
+    if isinstance(raw_urls, str):
+        items = [u.strip() for u in re.split(r"[\n,;]+", raw_urls) if u.strip()]
+    elif isinstance(raw_urls, list):
+        items = [str(u).strip() for u in raw_urls if str(u).strip()]
+    else:
+        return []
+    cleaned_list: list[str] = []
+    seen: set[str] = set()
+    for u in items[:10]:
+        valid = _validate_source_url(u, provider_key, allow_private_global=allow_private_global)
+        if valid and valid not in seen:
+            seen.add(valid)
+            cleaned_list.append(valid)
+    return cleaned_list
+
+
+def _normalize_source_config(
+    raw_cfg: dict[str, Any],
+    provider_key: str,
+    *,
+    rezka_url: str | None = None,
+    fallback_urls: list[str] | None = None,
+    rezka_fallback_urls: list[str] | None = None,
+    allow_private_global: bool,
+) -> dict[str, Any]:
+    cfg = dict(raw_cfg)
+    if rezka_url is not None:
+        cfg["rezka_url"] = rezka_url.strip()
+    if fallback_urls is not None:
+        cfg["fallback_urls"] = fallback_urls
+    if rezka_fallback_urls is not None:
+        cfg["rezka_fallback_urls"] = rezka_fallback_urls
+    for url_key in ("lampac_url", "aniliberty_url", "rezka_url", "rezka_mirror", "manifest_url"):
+        val = cfg.get(url_key)
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned:
+                cfg[url_key] = _validate_source_url(
+                    cleaned, provider_key, allow_private_global=allow_private_global
+                )
+            elif url_key == "rezka_url":
+                cfg[url_key] = ""
+    for list_key in ("fallback_urls", "aniliberty_fallback_urls", "rezka_fallback_urls"):
+        if list_key in cfg and cfg[list_key] is not None:
+            cfg[list_key] = _normalize_url_list(
+                cfg[list_key], provider_key, allow_private_global=allow_private_global
+            )
+    if "rezka_url" in cfg:
+        cfg.pop("rezka_mirror", None)
+    return cfg
+
+
 def _serialize_source_row(r: Any, registry: Any) -> dict[str, Any]:
     pkey = str(r["provider_key"])
+    keys = r.keys()
     try:
         cfg = json.loads(str(r["config_json"] or "{}"))
         if not isinstance(cfg, dict):
             cfg = {}
     except Exception:
         cfg = {}
+    if pkey == "online_extractors":
+        cfg.setdefault("aniliberty_url", "https://aniliberty.top/api/v1")
+        cfg.setdefault("rezka_url", str(cfg.get("rezka_mirror") or "").strip())
+        cfg.setdefault("fallback_urls", cfg.get("aniliberty_fallback_urls") or [])
+        cfg.setdefault("rezka_fallback_urls", [])
     try:
         kinds = json.loads(str(r["content_kinds_json"] or "[]"))
     except Exception:
@@ -891,6 +997,17 @@ def _serialize_source_row(r: Any, registry: Any) -> dict[str, Any]:
             extra_caps = dict(prov.capabilities_status())
         except Exception:
             extra_caps = {}
+    prio = int(r["priority"])
+    cat_prio = (
+        int(r["catalog_priority"])
+        if "catalog_priority" in keys and r["catalog_priority"] is not None
+        else prio
+    )
+    stream_prio = (
+        int(r["stream_priority"])
+        if "stream_priority" in keys and r["stream_priority"] is not None
+        else prio
+    )
     return {
         "source_id": str(r["source_id"]),
         "name": str(r["name"]),
@@ -899,14 +1016,25 @@ def _serialize_source_row(r: Any, registry: Any) -> dict[str, Any]:
         "content_kinds": kinds,
         "config": cfg,
         "enabled": bool(r["enabled"]),
-        "priority": int(r["priority"]),
+        "priority": prio,
+        "catalog_priority": cat_prio,
+        "stream_priority": stream_prio,
         "cookies_status": str(r["cookies_status"]),
         "last_sync_at": r["last_sync_at"],
         "last_error": r["last_error"],
-        "titles_count": int(r["titles_count"] or 0) if "titles_count" in r.keys() else 0,
+        "titles_count": int(r["titles_count"] or 0) if "titles_count" in keys else 0,
         "is_metadata_only": bool(prov.is_metadata_only) if prov is not None else False,
         "capabilities": extra_caps,
     }
+
+
+def _invalidate_ram_cache(request: Request) -> None:
+    cache = getattr(request.app.state, "ram_cache", None)
+    if cache is not None:
+        try:
+            cache.clear()
+        except Exception:
+            pass
 
 
 @router.get("/sources")
@@ -918,7 +1046,7 @@ async def list_sources(request: Request) -> dict[str, Any]:
         SELECT s.*,
                (SELECT COUNT(*) FROM titles t WHERE t.source_id = s.source_id) AS titles_count
         FROM sources s
-        ORDER BY s.priority ASC, s.name ASC
+        ORDER BY COALESCE(s.catalog_priority, s.priority) ASC, s.priority ASC, s.name ASC
         """
     )
     return {
@@ -943,25 +1071,30 @@ async def create_source(
     cleaned_url = _validate_source_url(
         body.base_url or "", body.provider_key, allow_private_global=allow_priv
     )
-    cfg = dict(body.config or {})
-    for url_key in ("lampac_url", "aniliberty_url", "rezka_mirror", "manifest_url"):
-        if isinstance(cfg.get(url_key), str) and cfg[url_key].strip():
-            cfg[url_key] = _validate_source_url(
-                cfg[url_key], body.provider_key, allow_private_global=allow_priv
-            )
+    cfg = _normalize_source_config(
+        body.config or {},
+        body.provider_key,
+        rezka_url=body.rezka_url,
+        fallback_urls=body.fallback_urls,
+        rezka_fallback_urls=body.rezka_fallback_urls,
+        allow_private_global=allow_priv,
+    )
 
     meta = PROVIDER_CATALOG_META.get(body.provider_key, {})
     kinds = body.content_kinds or meta.get("default_kinds") or ["MOVIE", "SERIES"]
     source_id = f"src_{body.provider_key}_{secrets.token_hex(3)}"
     now = now_iso()
+    cat_prio = body.catalog_priority if body.catalog_priority is not None else body.priority
+    stream_prio = body.stream_priority if body.stream_priority is not None else body.priority
 
     await db.execute(
         """
         INSERT INTO sources (
             source_id, name, provider_key, base_url, content_kinds_json,
-            enabled, priority, sync_interval_min, config_json, cookies_status,
+            enabled, priority, catalog_priority, stream_priority,
+            sync_interval_min, config_json, cookies_status,
             last_sync_at, last_error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 720, ?, 'OK', NULL, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 720, ?, 'OK', NULL, NULL, ?, ?)
         """,
         (
             source_id,
@@ -971,12 +1104,15 @@ async def create_source(
             json.dumps(kinds),
             1 if body.enabled else 0,
             body.priority,
+            cat_prio,
+            stream_prio,
             json.dumps(cfg, ensure_ascii=False),
             now,
             now,
         ),
     )
     await db.execute("DELETE FROM stream_cache")
+    _invalidate_ram_cache(request)
     row = await db.fetchone("SELECT * FROM sources WHERE source_id = ?", (source_id,))
     assert row is not None
     return _serialize_source_row(row, registry)
@@ -1009,6 +1145,12 @@ async def patch_source(
     if body.priority is not None:
         updates.append("priority = ?")
         params.append(body.priority)
+    if body.catalog_priority is not None:
+        updates.append("catalog_priority = ?")
+        params.append(body.catalog_priority)
+    if body.stream_priority is not None:
+        updates.append("stream_priority = ?")
+        params.append(body.stream_priority)
     if body.cookies_status is not None:
         updates.append("cookies_status = ?")
         params.append(body.cookies_status)
@@ -1021,13 +1163,29 @@ async def patch_source(
     if body.content_kinds is not None:
         updates.append("content_kinds_json = ?")
         params.append(json.dumps(body.content_kinds))
-    if body.config is not None:
-        cfg = dict(body.config)
-        for url_key in ("lampac_url", "aniliberty_url", "rezka_mirror", "manifest_url"):
-            if isinstance(cfg.get(url_key), str) and cfg[url_key].strip():
-                cfg[url_key] = _validate_source_url(
-                    cfg[url_key], pkey, allow_private_global=allow_priv
-                )
+    if (
+        body.config is not None
+        or body.rezka_url is not None
+        or body.fallback_urls is not None
+        or body.rezka_fallback_urls is not None
+    ):
+        if body.config is not None:
+            raw_cfg = dict(body.config)
+        else:
+            try:
+                raw_cfg = json.loads(str(existing["config_json"] or "{}"))
+                if not isinstance(raw_cfg, dict):
+                    raw_cfg = {}
+            except Exception:
+                raw_cfg = {}
+        cfg = _normalize_source_config(
+            raw_cfg,
+            pkey,
+            rezka_url=body.rezka_url,
+            fallback_urls=body.fallback_urls,
+            rezka_fallback_urls=body.rezka_fallback_urls,
+            allow_private_global=allow_priv,
+        )
         updates.append("config_json = ?")
         params.append(json.dumps(cfg, ensure_ascii=False))
 
@@ -1040,6 +1198,7 @@ async def patch_source(
             params,
         )
         await db.execute("DELETE FROM stream_cache WHERE source_id = ?", (source_id,))
+        _invalidate_ram_cache(request)
 
     row = await db.fetchone(
         """
@@ -1055,6 +1214,9 @@ async def patch_source(
             body.enabled is True
             or body.base_url is not None
             or body.config is not None
+            or body.rezka_url is not None
+            or body.fallback_urls is not None
+            or body.rezka_fallback_urls is not None
             or body.content_kinds is not None
         ):
             schedule_source_sync(request.app, source_id)
@@ -1152,7 +1314,7 @@ async def sync_source_catalog_endpoint(
     image_cache = request.app.state.image_cache
     limit = body.limit if body is not None else 25
     kinds = body.content_kinds if body is not None else None
-    return await sync_source_catalog(
+    res = await sync_source_catalog(
         db,
         registry,
         image_cache,
@@ -1160,6 +1322,385 @@ async def sync_source_catalog_endpoint(
         limit=limit,
         content_kinds=kinds,
     )
+    _invalidate_ram_cache(request)
+    return res
+
+
+@router.post("/sources/stremio/validate")
+async def validate_stremio_manifest_endpoint(
+    body: StremioValidateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Validate a Stremio addon manifest.json, auto-detect name, stream support, and torrent warnings."""
+    allow_priv = request.app.state.settings.allow_private_upstream
+    cleaned_url = _validate_source_url(
+        body.manifest_url, "stremio_addon", allow_private_global=allow_priv
+    )
+    if not cleaned_url:
+        raise ApiError(400, "INVALID_URL", "Укажите URL манифеста manifest.json")
+    registry = request.app.state.provider_registry
+    prov = registry.get("stremio_addon")
+    if not isinstance(prov, StremioAddonProvider):
+        prov = StremioAddonProvider()
+    try:
+        return await asyncio.wait_for(prov.validate_manifest(cleaned_url), timeout=7.0)
+    except asyncio.TimeoutError:
+        return {
+            "ok": False,
+            "manifest_url": cleaned_url,
+            "message": "Таймаут загрузки manifest.json",
+        }
+
+
+@router.post("/sources/{source_id}/test-search")
+async def test_source_search_endpoint(
+    source_id: str,
+    body: SourceTestSearchRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Run a quick inline test search against a single configured source."""
+    db = request.app.state.db
+    registry = request.app.state.provider_registry
+    row = await db.fetchone("SELECT * FROM sources WHERE source_id = ?", (source_id,))
+    if row is None:
+        raise ApiError(404, "SOURCE_NOT_FOUND", f"Источник '{source_id}' не найден")
+    provider = registry.get(str(row["provider_key"]))
+    if provider is None:
+        return {
+            "ok": False,
+            "source_id": source_id,
+            "ping_ms": 0,
+            "count": 0,
+            "items": [],
+            "message": "Провайдер не зарегистрирован",
+        }
+    try:
+        cfg = json.loads(str(row["config_json"] or "{}"))
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except Exception:
+        cfg = {}
+    t0 = time.perf_counter()
+    try:
+        items = await asyncio.wait_for(
+            provider.search_catalog(
+                body.query.strip(),
+                body.kind,
+                limit=8,
+                base_url=row["base_url"],
+                config=cfg,
+            ),
+            timeout=8.0,
+        )
+        ping_ms = int(round((time.perf_counter() - t0) * 1000))
+        return {
+            "ok": True,
+            "source_id": source_id,
+            "provider_key": str(row["provider_key"]),
+            "ping_ms": ping_ms,
+            "count": len(items),
+            "items": [
+                {
+                    "title_id": it.title_id,
+                    "title": it.title,
+                    "original_title": it.original_title,
+                    "year": int(it.year),
+                    "content_kind": it.content_kind,
+                    "type": it.type,
+                    "rating": float(it.rating),
+                    "poster_url": it.poster_source_url,
+                    "episodes_count": len(it.episodes),
+                }
+                for it in items[:8]
+            ],
+        }
+    except Exception as exc:
+        ping_ms = int(round((time.perf_counter() - t0) * 1000))
+        return {
+            "ok": False,
+            "source_id": source_id,
+            "provider_key": str(row["provider_key"]),
+            "ping_ms": ping_ms,
+            "count": 0,
+            "items": [],
+            "message": str(exc),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Manual Title Release Match Candidates & Override ("Не тот тайтл?")
+# ---------------------------------------------------------------------------
+
+
+@router.get("/titles/{title_id}/match-candidates")
+async def get_title_match_candidates(title_id: str, request: Request) -> dict[str, Any]:
+    """Return top-10 scored release candidates across AniLiberty & HDRezka for manual rebinding."""
+    db = request.app.state.db
+    registry = request.app.state.provider_registry
+    resolved_tid = await materialize_title_if_needed(
+        db,
+        registry,
+        request.app.state.image_cache,
+        getattr(request.app.state, "transient_catalog", None),
+        title_id,
+    )
+    tid = resolved_tid or title_id
+
+    title_row = await db.fetchone(
+        """
+        SELECT t.*,
+               (SELECT COUNT(*) FROM episodes e WHERE e.title_id = t.title_id) AS episodes_count
+        FROM titles t
+        WHERE t.title_id = ?
+        """,
+        (tid,),
+    )
+    if title_row is None:
+        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
+
+    ext = await get_title_external_ids(db, tid)
+    src_row = await db.fetchone(
+        """
+        SELECT * FROM sources
+        WHERE provider_key = 'online_extractors' AND enabled = 1
+        ORDER BY COALESCE(stream_priority, priority) ASC, priority ASC
+        LIMIT 1
+        """
+    )
+    if src_row is None:
+        src_row = await db.fetchone(
+            "SELECT * FROM sources WHERE provider_key = 'online_extractors' LIMIT 1"
+        )
+    src_cfg: dict[str, Any] = {}
+    src_base: str | None = None
+    if src_row is not None:
+        src_base = str(src_row["base_url"]) if src_row["base_url"] else None
+        try:
+            parsed = json.loads(str(src_row["config_json"] or "{}"))
+            if isinstance(parsed, dict):
+                src_cfg = parsed
+        except Exception:
+            src_cfg = {}
+
+    ctx = PlaybackContextDTO(
+        title_id=tid,
+        episode_id="",
+        title=str(title_row["title"]),
+        original_title=title_row["original_title"],
+        romaji_title=title_row["romaji_title"],
+        year=int(title_row["year"] or 0) or None,
+        content_type=str(title_row["type"]),  # type: ignore[arg-type]
+        content_kind=str(title_row["content_kind"]),  # type: ignore[arg-type]
+        season_number=1,
+        episode_number=1,
+        episodes_count=int(title_row["episodes_count"] or 0) or None,
+        external_ids=TitleExternalIdsDTO(
+            tmdb_id=ext.get("tmdb_id"),
+            tmdb_media_type=ext.get("tmdb_media_type"),
+            imdb_id=ext.get("imdb_id"),
+            kp_id=ext.get("kp_id"),
+            shikimori_id=ext.get("shikimori_id"),
+            mal_id=ext.get("mal_id"),
+            aniliberty_alias=ext.get("aniliberty_alias"),
+            rezka_url=ext.get("rezka_url"),
+            match_source=ext.get("match_source"),
+            match_label=ext.get("match_label"),
+            match_confidence=ext.get("match_confidence"),
+        ),
+        source_base_url=src_base,
+        source_config=src_cfg,
+    )
+
+    provider = registry.get("online_extractors")
+    candidates: list[dict[str, Any]] = []
+    if provider is not None and hasattr(provider, "find_match_candidates"):
+        try:
+            candidates = await asyncio.wait_for(
+                provider.find_match_candidates(ctx, limit=10),
+                timeout=10.0,
+            )
+        except Exception:
+            candidates = []
+
+    return {
+        "title_id": tid,
+        "title": str(title_row["title"]),
+        "year": int(title_row["year"] or 0),
+        "content_kind": str(title_row["content_kind"]),
+        "current_match": {
+            "source": ext.get("match_source")
+            or ("aniliberty" if ext.get("aniliberty_alias") else ("hdrezka" if ext.get("rezka_url") else None)),
+            "label": ext.get("match_label") or ext.get("aniliberty_alias") or ext.get("rezka_url"),
+            "confidence": ext.get("match_confidence"),
+            "aniliberty_alias": ext.get("aniliberty_alias"),
+            "rezka_url": ext.get("rezka_url"),
+        },
+        "candidates": candidates,
+    }
+
+
+@router.post("/titles/{title_id}/match-override")
+async def override_title_match(
+    title_id: str,
+    body: MatchOverrideRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Overwrite a title's matched release binding in title_external_ids and clear its stream_cache."""
+    db = request.app.state.db
+    registry = request.app.state.provider_registry
+    allow_priv = request.app.state.settings.allow_private_upstream
+    resolved_tid = await materialize_title_if_needed(
+        db,
+        registry,
+        request.app.state.image_cache,
+        getattr(request.app.state, "transient_catalog", None),
+        title_id,
+    )
+    tid = resolved_tid or title_id
+    exists = await db.fetchone("SELECT title_id FROM titles WHERE title_id = ?", (tid,))
+    if exists is None:
+        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
+
+    ext_payload: dict[str, Any]
+    if body.source == "reset":
+        ext_payload = {
+            "aniliberty_alias": None,
+            "rezka_url": None,
+            "match_source": None,
+            "match_label": None,
+            "match_confidence": None,
+        }
+    elif body.source == "aniliberty":
+        alias = str(body.external_key or "").strip()
+        if not alias:
+            raise ApiError(400, "INVALID_EXTERNAL_KEY", "Укажите alias релиза AniLiberty")
+        ext_payload = {
+            "aniliberty_alias": alias,
+            "rezka_url": None,
+            "match_source": "aniliberty",
+            "match_label": (body.label or alias).strip()[:240],
+            "match_confidence": 1.0,
+        }
+    else:
+        rezka_raw = str(body.external_key or "").strip()
+        if not rezka_raw:
+            raise ApiError(400, "INVALID_EXTERNAL_KEY", "Укажите URL страницы HDRezka")
+        valid_rezka = _validate_source_url(
+            rezka_raw, "online_extractors", allow_private_global=allow_priv
+        )
+        ext_payload = {
+            "rezka_url": valid_rezka,
+            "aniliberty_alias": None,
+            "match_source": "hdrezka",
+            "match_label": (body.label or valid_rezka).strip()[:240],
+            "match_confidence": 1.0,
+        }
+
+    await upsert_title_external_ids(
+        db,
+        tid,
+        ext_payload,
+        force_overwrite_match=True,
+    )
+    await db.execute("DELETE FROM stream_cache WHERE title_id = ?", (tid,))
+    _invalidate_ram_cache(request)
+    updated_ext = await get_title_external_ids(db, tid)
+    return {
+        "ok": True,
+        "title_id": tid,
+        "external_ids": updated_ext,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Live System Telemetry (ARM64 1024 MB RAM & 5 GB SQLite Budget)
+# ---------------------------------------------------------------------------
+
+
+def _read_process_memory_mb() -> tuple[float, float]:
+    """Read current RSS and peak RSS (HWM) in MB without external dependencies."""
+    rss_kb = 0.0
+    hwm_kb = 0.0
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        rss_kb = float(parts[1])
+                elif line.startswith("VmHWM:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        hwm_kb = float(parts[1])
+    except Exception:
+        pass
+    if hwm_kb <= 0:
+        try:
+            hwm_kb = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        except Exception:
+            hwm_kb = 0.0
+    if rss_kb <= 0:
+        rss_kb = hwm_kb
+    return round(rss_kb / 1024.0, 1), round(hwm_kb / 1024.0, 1)
+
+
+@router.get("/system/metrics")
+async def get_system_metrics(request: Request) -> dict[str, Any]:
+    """Live telemetry for SQLite library size, ARM64 RAM budget, RAM cache, and CatalogHarvester."""
+    db = request.app.state.db
+    settings = request.app.state.settings
+
+    titles_row = await db.fetchone("SELECT COUNT(*) AS cnt FROM titles")
+    episodes_row = await db.fetchone("SELECT COUNT(*) AS cnt FROM episodes")
+    titles_count = int(titles_row["cnt"]) if titles_row else 0
+    episodes_count = int(episodes_row["cnt"]) if episodes_row else 0
+
+    offline_active = False
+    try:
+        off_row = await db.fetchone(
+            "SELECT COUNT(*) AS cnt FROM cached_episodes WHERE status IN ('QUEUED', 'DOWNLOADING')"
+        )
+        offline_active = bool(off_row and int(off_row["cnt"]) > 0)
+    except Exception:
+        offline_active = False
+
+    db_bytes = get_sqlite_db_size_bytes(settings.db_path)
+    db_mb = round(db_bytes / (1024.0 * 1024.0), 2)
+    max_db_mb = int(getattr(settings, "max_db_size_mb", 5120))
+    db_pct = round((db_mb / max(1, max_db_mb)) * 100.0, 2)
+
+    rss_mb, peak_rss_mb = _read_process_memory_mb()
+    ram_limit_mb = int(getattr(settings, "ram_limit_mb", 1024))
+
+    ram_cache = getattr(request.app.state, "ram_cache", None)
+    ram_cache_stats = ram_cache.stats() if ram_cache is not None else {"entries": 0, "max_entries": 100}
+
+    harvester = getattr(request.app.state, "catalog_harvester", None)
+    harvester_status = (
+        harvester.get_status()
+        if harvester is not None
+        else {"running": False, "paused": False, "state": "disabled"}
+    )
+
+    stream_tracker = getattr(request.app.state, "stream_tracker", None)
+    streaming_active = bool(stream_tracker.is_active()) if stream_tracker is not None else False
+
+    return {
+        "titles_count": titles_count,
+        "episodes_count": episodes_count,
+        "db_size_mb": db_mb,
+        "max_db_size_mb": max_db_mb,
+        "db_usage_percent": db_pct,
+        "rss_mb": rss_mb,
+        "peak_rss_mb": peak_rss_mb,
+        "ram_limit_mb": ram_limit_mb,
+        "ram_usage_percent": round((rss_mb / max(1, ram_limit_mb)) * 100.0, 1),
+        "ram_cache": ram_cache_stats,
+        "harvester": harvester_status,
+        "streaming_active": streaming_active,
+        "offline_cache_active": offline_active,
+        "ts": now_iso(),
+    }
 
 
 @router.get("/tv/playlists")

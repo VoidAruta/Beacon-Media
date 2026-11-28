@@ -10,6 +10,8 @@ import type {
   CinemaHomeData,
   DeviceInfo,
   DiagnosticRecord,
+  MatchCandidatesResponse,
+  MatchOverridePayload,
   MediaSourceInfo,
   MetadataSyncResult,
   ProfileHistoryData,
@@ -18,6 +20,9 @@ import type {
   ResolvedPlayback,
   SourceSyncResult,
   SourceTestResult,
+  SourceTestSearchResult,
+  StremioValidateResult,
+  SystemMetrics,
   TitleDetail,
   TvCategoryInfo,
   TvChannelInfo,
@@ -181,15 +186,21 @@ export const api = {
     const qs = deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : '';
     return requestJson<{ items: DiagnosticRecord[] }>(`/api/web/v1/diagnostics${qs}`);
   },
+  getSystemMetrics: () => requestJson<SystemMetrics>('/api/web/v1/system/metrics'),
   getSources: () =>
     requestJson<{ sources: MediaSourceInfo[]; provider_types?: Record<string, ProviderTypeMeta> }>(
       '/api/web/v1/sources',
     ),
   createSource: (body: {
-    provider_key: 'online_extractors' | 'stremio_addon' | 'lampac_bridge';
+    provider_key: 'online_extractors' | 'stremio_addon' | 'lampac_bridge' | 'tmdb_catalog' | 'shikimori_catalog';
     name: string;
     base_url?: string | null;
+    rezka_url?: string | null;
+    fallback_urls?: string[];
+    rezka_fallback_urls?: string[];
     priority?: number;
+    catalog_priority?: number;
+    stream_priority?: number;
     enabled?: boolean;
     config?: Record<string, unknown>;
   }) =>
@@ -203,8 +214,13 @@ export const api = {
       name: string;
       enabled: boolean;
       priority: number;
+      catalog_priority: number;
+      stream_priority: number;
       cookies_status: 'OK' | 'EXPIRED' | 'MISSING';
       base_url: string;
+      rezka_url: string;
+      fallback_urls: string[];
+      rezka_fallback_urls: string[];
       config: Record<string, unknown>;
     }>,
   ) =>
@@ -222,6 +238,19 @@ export const api = {
       `/api/web/v1/sources/${encodeURIComponent(sourceId)}/test`,
       { method: 'POST' },
     ),
+  validateStremioManifest: (manifestUrl: string) =>
+    requestJson<StremioValidateResult>('/api/web/v1/sources/stremio/validate', {
+      method: 'POST',
+      body: JSON.stringify({ manifest_url: manifestUrl }),
+    }),
+  testSourceSearch: (sourceId: string, query: string, kind?: string) =>
+    requestJson<SourceTestSearchResult>(
+      `/api/web/v1/sources/${encodeURIComponent(sourceId)}/test-search`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ query, kind: kind || undefined }),
+      },
+    ),
   syncSourceCatalog: (sourceId: string) =>
     requestJson<SourceSyncResult>(
       `/api/web/v1/sources/${encodeURIComponent(sourceId)}/sync`,
@@ -237,6 +266,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+
+  // Manual title release matching ("Не тот тайтл?")
+  getTitleMatchCandidates: (titleId: string) =>
+    requestJson<MatchCandidatesResponse>(
+      `/api/web/v1/titles/${encodeURIComponent(titleId)}/match-candidates`,
+    ),
+  overrideTitleMatch: (titleId: string, payload: MatchOverridePayload) =>
+    requestJson<{ ok: boolean; title_id: string; external_ids: Record<string, unknown> }>(
+      `/api/web/v1/titles/${encodeURIComponent(titleId)}/match-override`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
 
   getTvPlaylists: () => requestJson<{ playlists: TvPlaylistInfo[] }>('/api/web/v1/tv/playlists'),
   createTvPlaylistJson: (body: { name: string; source_url?: string; m3u_text?: string; epg_url?: string }) =>
@@ -277,12 +320,15 @@ export const api = {
       '/api/web/v1/cinema/new-episodes/refresh',
       { method: 'POST' },
     ),
-  searchCinema: (params: {
-    q: string;
-    kind?: string;
-    limit?: number;
-    profile_id?: string;
-  }) => {
+  searchCinema: (
+    params: {
+      q: string;
+      kind?: string;
+      limit?: number;
+      profile_id?: string;
+    },
+    opts?: { signal?: AbortSignal },
+  ) => {
     const sp = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== null && String(v).trim() !== '') {
@@ -293,34 +339,46 @@ export const api = {
       profile_id: string;
       query: string;
       total: number;
+      local_count?: number;
       providers_queried: number;
       provider_statuses: ProviderSearchStatus[];
       items: CinemaCatalogData['items'];
-    }>(`/api/web/v1/cinema/search?${sp.toString()}`);
+    }>(`/api/web/v1/cinema/search?${sp.toString()}`, { signal: opts?.signal });
   },
-  getCinemaCatalog: (params: {
-    profile_id?: string;
-    kind?: string;
-    status?: string;
-    year?: string | number;
-    tag?: string;
-    list_status?: string;
-    q?: string;
-    sort?: string;
-    page?: number;
-    limit?: number;
-  }) => {
+  getCinemaCatalog: (
+    params: {
+      profile_id?: string;
+      kind?: string;
+      status?: string;
+      year?: string | number;
+      year_from?: number;
+      year_to?: number;
+      tag?: string;
+      list_status?: string;
+      q?: string;
+      sort?: string;
+      page?: number;
+      limit?: number;
+    },
+    opts?: { signal?: AbortSignal },
+  ) => {
     const sp = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== null && String(v).trim() !== '') {
         sp.set(k, String(v));
       }
     });
-    return requestJson<CinemaCatalogData>(`/api/web/v1/cinema/catalog?${sp.toString()}`);
+    return requestJson<CinemaCatalogData>(`/api/web/v1/cinema/catalog?${sp.toString()}`, {
+      signal: opts?.signal,
+    });
   },
   getCinemaTitle: (titleId: string, profileId = 'prof_main_web') =>
     requestJson<TitleDetail>(
       `/api/web/v1/cinema/titles/${encodeURIComponent(titleId)}?profile_id=${encodeURIComponent(profileId)}`,
+    ),
+  getCinemaTitleByRef: (source: string, externalId: string, profileId = 'prof_main_web') =>
+    requestJson<TitleDetail>(
+      `/api/web/v1/cinema/titles/by-ref/${encodeURIComponent(source)}/${encodeURIComponent(externalId)}?profile_id=${encodeURIComponent(profileId)}`,
     ),
   getCinemaCalendar: (profileId = 'prof_main_web') =>
     requestJson<CinemaCalendarData>(`/api/web/v1/cinema/calendar?profile_id=${encodeURIComponent(profileId)}`),

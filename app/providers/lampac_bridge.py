@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Literal
 
 import httpx
@@ -454,18 +455,26 @@ class LampacBridgeProvider(BaseMediaProvider):
         cfg = config or {}
         url = (base_url or cfg.get("lampac_url") or "").strip().rstrip("/")
         if not url:
-            return {"ok": False, "message": "Не указан URL инстанса Lampac"}
+            return {"ok": False, "ping_ms": None, "message": "Не указан URL инстанса Lampac"}
         client = self._require_http_client()
         owns = self.http_client is None
+        started = time.perf_counter()
         try:
             resp = await client.get(f"{url}/", timeout=5.0)
+            ping_ms = int(round((time.perf_counter() - started) * 1000))
             ok = resp.status_code < 500
             return {
                 "ok": ok,
-                "message": f"Lampac HTTP {resp.status_code}" if ok else f"Lampac недоступен (HTTP {resp.status_code})",
+                "ping_ms": ping_ms,
+                "message": (
+                    f"Lampac HTTP {resp.status_code} ({ping_ms} мс)"
+                    if ok
+                    else f"Lampac недоступен (HTTP {resp.status_code})"
+                ),
             }
         except Exception as exc:
-            return {"ok": False, "message": f"Ошибка подключения к Lampac: {exc}"}
+            ping_ms = int(round((time.perf_counter() - started) * 1000))
+            return {"ok": False, "ping_ms": ping_ms, "message": f"Ошибка подключения к Lampac: {exc}"}
         finally:
             if owns:
                 await client.aclose()

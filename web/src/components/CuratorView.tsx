@@ -1,7 +1,10 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
+  Cpu,
+  Database,
   FolderSearch,
   HardDrive,
   History,
@@ -14,6 +17,7 @@ import {
   Search,
   Server,
   Settings,
+  Sparkles,
   Trash2,
   Tv,
   Upload,
@@ -31,6 +35,9 @@ import type {
   MetadataSyncResult,
   ProfileHistoryData,
   SourceTestResult,
+  SourceTestSearchResult,
+  StremioValidateResult,
+  SystemMetrics,
   TitleCard,
   TvCategoryInfo,
   TvChannelInfo,
@@ -39,6 +46,107 @@ import type {
 } from '../types';
 import { MarkWatchedModal } from './MarkWatchedModal';
 import { PosterImage } from './PosterImage';
+
+type SourceProviderKey =
+  | 'online_extractors'
+  | 'stremio_addon'
+  | 'lampac_bridge'
+  | 'tmdb_catalog'
+  | 'shikimori_catalog';
+
+interface SourcePreset {
+  id: string;
+  label: string;
+  hint: string;
+  provider_key: SourceProviderKey;
+  name: string;
+  base_url: string;
+  aniliberty_url?: string;
+  rezka_url?: string;
+  endpoint?: string;
+  catalog_priority: number;
+  stream_priority: number;
+}
+
+const SOURCE_PRESETS: SourcePreset[] = [
+  {
+    id: 'tmdb',
+    label: 'TMDB',
+    hint: 'Каталог фильмов, сериалов и дорам',
+    provider_key: 'tmdb_catalog',
+    name: 'TMDB Каталог',
+    base_url: 'https://api.themoviedb.org/3',
+    catalog_priority: 10,
+    stream_priority: 999,
+  },
+  {
+    id: 'shikimori',
+    label: 'Shikimori',
+    hint: 'Каталог аниме и календарь онгоингов',
+    provider_key: 'shikimori_catalog',
+    name: 'Shikimori Каталог',
+    base_url: 'https://shikimori.one/api',
+    catalog_priority: 15,
+    stream_priority: 999,
+  },
+  {
+    id: 'aniliberty',
+    label: 'AniLiberty',
+    hint: 'Прямые потоки аниме (API v1)',
+    provider_key: 'online_extractors',
+    name: 'AniLiberty (аниме)',
+    base_url: 'https://aniliberty.top/api/v1',
+    aniliberty_url: 'https://aniliberty.top/api/v1',
+    rezka_url: '',
+    catalog_priority: 20,
+    stream_priority: 15,
+  },
+  {
+    id: 'hdrezka',
+    label: 'HDRezka Mirror',
+    hint: 'Фильмы, сериалы и дорамы через зеркало',
+    provider_key: 'online_extractors',
+    name: 'HDRezka Зеркало',
+    base_url: 'https://aniliberty.top/api/v1',
+    aniliberty_url: 'https://aniliberty.top/api/v1',
+    rezka_url: 'https://hdrezka.ag',
+    catalog_priority: 25,
+    stream_priority: 20,
+  },
+  {
+    id: 'stremio',
+    label: 'Stremio HTTP-аддон',
+    hint: 'Подключение по manifest.json',
+    provider_key: 'stremio_addon',
+    name: '',
+    base_url: '',
+    catalog_priority: 30,
+    stream_priority: 25,
+  },
+  {
+    id: 'lampac',
+    label: 'Lampac Bridge',
+    hint: 'Локальный сервер Lampac NextGen',
+    provider_key: 'lampac_bridge',
+    name: 'Домашний Lampac',
+    base_url: 'http://192.168.100.10:9118',
+    endpoint: '/lite/rezka',
+    catalog_priority: 40,
+    stream_priority: 35,
+  },
+];
+
+function parseMirrorList(raw: string): string[] {
+  return raw
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function formatMirrorList(value: unknown): string {
+  if (!Array.isArray(value)) return '';
+  return value.map((item) => String(item || '').trim()).filter(Boolean).join(', ');
+}
 
 function describeAuthFailure(f: AuthFailureRecord): string {
   if (f.code === 'UNAUTHORIZED') {
@@ -101,24 +209,48 @@ export function CuratorView({
 
   // Sources & metadata sync UI state
   const [addingSource, setAddingSource] = useState(false);
-  const [newSrcType, setNewSrcType] = useState<'online_extractors' | 'stremio_addon' | 'lampac_bridge'>('stremio_addon');
+  const [activePresetId, setActivePresetId] = useState<string>('stremio');
+  const [newSrcType, setNewSrcType] = useState<SourceProviderKey>('stremio_addon');
   const [newSrcName, setNewSrcName] = useState('');
   const [newSrcBaseUrl, setNewSrcBaseUrl] = useState('');
-  const [newSrcPriority, setNewSrcPriority] = useState<number>(30);
+  const [newSrcCatalogPriority, setNewSrcCatalogPriority] = useState<number>(30);
+  const [newSrcStreamPriority, setNewSrcStreamPriority] = useState<number>(25);
   const [newSrcAniLibertyUrl, setNewSrcAniLibertyUrl] = useState('https://aniliberty.top/api/v1');
+  const [newSrcRezkaUrl, setNewSrcRezkaUrl] = useState('');
+  const [newSrcFallbackUrls, setNewSrcFallbackUrls] = useState('');
+  const [newSrcRezkaFallbackUrls, setNewSrcRezkaFallbackUrls] = useState('');
   const [newSrcEndpoint, setNewSrcEndpoint] = useState('/lite/rezka');
   const [newSrcToken, setNewSrcToken] = useState('');
   const [submittingSrc, setSubmittingSrc] = useState(false);
+
+  const [validatingManifest, setValidatingManifest] = useState(false);
+  const [manifestValidation, setManifestValidation] = useState<StremioValidateResult | null>(null);
+  const [editManifestValidation, setEditManifestValidation] = useState<StremioValidateResult | null>(null);
 
   const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
   const [editSrcName, setEditSrcName] = useState('');
   const [editSrcBaseUrl, setEditSrcBaseUrl] = useState('');
   const [editSrcEndpoint, setEditSrcEndpoint] = useState('');
   const [editSrcAniUrl, setEditSrcAniUrl] = useState('');
+  const [editSrcRezkaUrl, setEditSrcRezkaUrl] = useState('');
+  const [editSrcFallbackUrls, setEditSrcFallbackUrls] = useState('');
+  const [editSrcRezkaFallbackUrls, setEditSrcRezkaFallbackUrls] = useState('');
+  const [editSrcCatalogPriority, setEditSrcCatalogPriority] = useState<number>(30);
+  const [editSrcStreamPriority, setEditSrcStreamPriority] = useState<number>(30);
 
   const [testingSourceId, setTestingSourceId] = useState<string | null>(null);
   const [syncingSourceId, setSyncingSourceId] = useState<string | null>(null);
   const [sourceTestResults, setSourceTestResults] = useState<Record<string, SourceTestResult>>({});
+
+  // Inline test search per source
+  const [searchOpenSourceId, setSearchOpenSourceId] = useState<string | null>(null);
+  const [sourceSearchQueries, setSourceSearchQueries] = useState<Record<string, string>>({});
+  const [sourceSearchLoadingId, setSourceSearchLoadingId] = useState<string | null>(null);
+  const [sourceSearchResults, setSourceSearchResults] = useState<Record<string, SourceTestSearchResult>>({});
+
+  // Live system telemetry for ARM64 / SQLite / Harvester
+  const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
+  const [loadingMetrics, setLoadingMetrics] = useState(false);
 
   const [syncCatalogKind, setSyncCatalogKind] = useState<'all' | 'tmdb' | 'shikimori'>('all');
   const [syncQuery, setSyncQuery] = useState('');
@@ -245,14 +377,16 @@ export function CuratorView({
       setChannels(chs.channels);
       setTvCategories(chs.categories);
     } else if (tab === 'sources') {
-      const [srcs, diags, cSettings, cStatus] = await Promise.all([
+      const [srcs, diags, cSettings, cStatus, sysMetrics] = await Promise.all([
         api.getSources(),
         api.getDiagnostics(diagDeviceFilter || undefined),
         api.getCacheSettings().catch(() => null),
         api.getCacheStatus().catch(() => ({ items: [] })),
+        api.getSystemMetrics().catch(() => null),
       ]);
       setSources(srcs.sources);
       setDiagnostics(diags.items);
+      if (sysMetrics) setMetrics(sysMetrics);
       if (cSettings) {
         setCacheSettings(cSettings);
         setCacheDirInput(cSettings.media_cache_dir);
@@ -266,6 +400,20 @@ export function CuratorView({
   useEffect(() => {
     void loadTabData();
   }, [loadTabData]);
+
+  // Poll live telemetry every 15s while Sources tab is active
+  useEffect(() => {
+    if (tab !== 'sources') return;
+    const timer = window.setInterval(() => {
+      api
+        .getSystemMetrics()
+        .then((res) => setMetrics(res))
+        .catch(() => {
+          // silent
+        });
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [tab]);
 
   const activeDevice = devices.find((d) => d.device_id === selectedDeviceId) || devices[0] || null;
   const activeProfile =
@@ -447,6 +595,55 @@ export function CuratorView({
     }
   }
 
+  function applySourcePreset(preset: SourcePreset) {
+    setActivePresetId(preset.id);
+    setNewSrcType(preset.provider_key);
+    setNewSrcName(preset.name);
+    setNewSrcBaseUrl(preset.base_url);
+    setNewSrcCatalogPriority(preset.catalog_priority);
+    setNewSrcStreamPriority(preset.stream_priority);
+    setNewSrcAniLibertyUrl(preset.aniliberty_url ?? 'https://aniliberty.top/api/v1');
+    setNewSrcRezkaUrl(preset.rezka_url ?? '');
+    setNewSrcFallbackUrls('');
+    setNewSrcRezkaFallbackUrls('');
+    setNewSrcEndpoint(preset.endpoint ?? '/lite/rezka');
+    setNewSrcToken('');
+    setManifestValidation(null);
+  }
+
+  async function handleValidateStremio(url: string, target: 'new' | 'edit') {
+    const clean = url.trim();
+    if (!clean) return;
+    setValidatingManifest(true);
+    try {
+      const res = await api.validateStremioManifest(clean);
+      if (target === 'new') {
+        setManifestValidation(res);
+        if (res.ok && res.name && !newSrcName.trim()) {
+          setNewSrcName(res.name);
+        }
+      } else {
+        setEditManifestValidation(res);
+        if (res.ok && res.name && !editSrcName.trim()) {
+          setEditSrcName(res.name);
+        }
+      }
+      notify(res.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось проверить manifest.json';
+      const failed: StremioValidateResult = {
+        ok: false,
+        manifest_url: clean,
+        message: msg,
+      };
+      if (target === 'new') setManifestValidation(failed);
+      else setEditManifestValidation(failed);
+      notify(msg);
+    } finally {
+      setValidatingManifest(false);
+    }
+  }
+
   async function handleCreateSource(e: FormEvent) {
     e.preventDefault();
     if (!newSrcName.trim()) {
@@ -456,32 +653,56 @@ export function CuratorView({
     setSubmittingSrc(true);
     try {
       const config: Record<string, unknown> = {};
+      let baseUrlToSave: string | null = newSrcBaseUrl.trim() || null;
+      const fallbackUrls = parseMirrorList(newSrcFallbackUrls);
+      const rezkaFallbackUrls = parseMirrorList(newSrcRezkaFallbackUrls);
+
       if (newSrcType === 'online_extractors') {
-        config.aniliberty_url = newSrcAniLibertyUrl.trim() || 'https://aniliberty.top/api/v1';
+        const aniUrl = newSrcAniLibertyUrl.trim() || 'https://aniliberty.top/api/v1';
+        config.aniliberty_url = aniUrl;
+        config.rezka_url = newSrcRezkaUrl.trim();
+        config.fallback_urls = fallbackUrls;
+        config.rezka_fallback_urls = rezkaFallbackUrls;
         config.enable_aniliberty = true;
         config.enable_anime_dl_core = true;
         config.enable_rezka = true;
-        if (newSrcBaseUrl.trim()) config.rezka_mirror = newSrcBaseUrl.trim();
+        baseUrlToSave = aniUrl;
       } else if (newSrcType === 'lampac_bridge') {
         config.endpoint = newSrcEndpoint.trim() || '/lite/rezka';
         if (newSrcToken.trim()) config.token = newSrcToken.trim();
       } else if (newSrcType === 'stremio_addon' && newSrcBaseUrl.trim()) {
         config.manifest_url = newSrcBaseUrl.trim();
+      } else if (newSrcType === 'tmdb_catalog' && newSrcToken.trim()) {
+        config.api_key = newSrcToken.trim();
       }
+
+      const catPrio = Math.max(1, Math.min(999, Number(newSrcCatalogPriority) || 30));
+      const strPrio = Math.max(1, Math.min(999, Number(newSrcStreamPriority) || 30));
 
       const created = await api.createSource({
         provider_key: newSrcType,
         name: newSrcName.trim(),
-        base_url: newSrcBaseUrl.trim() || null,
-        priority: Number(newSrcPriority) || 30,
+        base_url: baseUrlToSave,
+        rezka_url: newSrcType === 'online_extractors' ? newSrcRezkaUrl.trim() || null : undefined,
+        fallback_urls: newSrcType === 'online_extractors' ? fallbackUrls : undefined,
+        rezka_fallback_urls: newSrcType === 'online_extractors' ? rezkaFallbackUrls : undefined,
+        priority: Math.min(catPrio, strPrio),
+        catalog_priority: catPrio,
+        stream_priority: strPrio,
         enabled: true,
         config,
       });
       setAddingSource(false);
       setNewSrcName('');
       setNewSrcBaseUrl('');
+      setNewSrcRezkaUrl('');
+      setNewSrcFallbackUrls('');
+      setNewSrcRezkaFallbackUrls('');
       setNewSrcToken('');
-      notify(`Источник «${created.name}» добавлен (приоритет ${created.priority})`);
+      setManifestValidation(null);
+      notify(
+        `Источник «${created.name}» добавлен (каталог ${created.catalog_priority ?? created.priority}, потоки ${created.stream_priority ?? created.priority})`,
+      );
       void loadTabData();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Не удалось добавить источник');
@@ -493,22 +714,41 @@ export function CuratorView({
   async function handleSaveSourceEdit(src: MediaSourceInfo) {
     try {
       const nextCfg: Record<string, unknown> = { ...(src.config || {}) };
+      let nextBaseUrl = editSrcBaseUrl.trim();
+      const fallbackUrls = parseMirrorList(editSrcFallbackUrls);
+      const rezkaFallbackUrls = parseMirrorList(editSrcRezkaFallbackUrls);
+
       if (src.provider_key === 'lampac_bridge' && editSrcEndpoint.trim()) {
         nextCfg.endpoint = editSrcEndpoint.trim();
       }
       if (src.provider_key === 'online_extractors') {
-        if (editSrcAniUrl.trim()) nextCfg.aniliberty_url = editSrcAniUrl.trim();
-        if (editSrcBaseUrl.trim()) nextCfg.rezka_mirror = editSrcBaseUrl.trim();
+        const aniUrl = editSrcAniUrl.trim() || 'https://aniliberty.top/api/v1';
+        nextCfg.aniliberty_url = aniUrl;
+        nextCfg.rezka_url = editSrcRezkaUrl.trim();
+        nextCfg.fallback_urls = fallbackUrls;
+        nextCfg.rezka_fallback_urls = rezkaFallbackUrls;
+        delete nextCfg.rezka_mirror;
+        nextBaseUrl = aniUrl;
       }
       if (src.provider_key === 'stremio_addon' && editSrcBaseUrl.trim()) {
         nextCfg.manifest_url = editSrcBaseUrl.trim();
       }
+
+      const catPrio = Math.max(1, Math.min(999, Number(editSrcCatalogPriority) || src.catalog_priority || src.priority));
+      const strPrio = Math.max(1, Math.min(999, Number(editSrcStreamPriority) || src.stream_priority || src.priority));
+
       await api.patchSource(src.source_id, {
         name: editSrcName.trim() || src.name,
-        base_url: editSrcBaseUrl.trim(),
+        base_url: nextBaseUrl,
+        catalog_priority: catPrio,
+        stream_priority: strPrio,
+        rezka_url: src.provider_key === 'online_extractors' ? editSrcRezkaUrl.trim() : undefined,
+        fallback_urls: src.provider_key === 'online_extractors' ? fallbackUrls : undefined,
+        rezka_fallback_urls: src.provider_key === 'online_extractors' ? rezkaFallbackUrls : undefined,
         config: nextCfg,
       });
       setEditingSourceId(null);
+      setEditManifestValidation(null);
       notify(`Источник «${editSrcName.trim() || src.name}» обновлён`);
       void loadTabData();
     } catch (err) {
@@ -521,12 +761,34 @@ export function CuratorView({
     try {
       const res = await api.testSource(src.source_id);
       setSourceTestResults((prev) => ({ ...prev, [src.source_id]: res }));
-      notify(res.ok ? `${src.name}: ${res.message}` : `${src.name}: ${res.message}`);
+      const pingSuffix = res.ping_ms != null ? ` (${res.ping_ms} мс)` : '';
+      notify(`${src.name}: ${res.message}${pingSuffix}`);
       void loadTabData();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Ошибка проверки соединения');
     } finally {
       setTestingSourceId(null);
+    }
+  }
+
+  async function handleSourceTestSearch(src: MediaSourceInfo, e: FormEvent) {
+    e.preventDefault();
+    const q = (sourceSearchQueries[src.source_id] || '').trim();
+    if (!q) {
+      notify('Введите запрос для тестового поиска');
+      return;
+    }
+    setSourceSearchLoadingId(src.source_id);
+    try {
+      const res = await api.testSourceSearch(src.source_id, q);
+      setSourceSearchResults((prev) => ({ ...prev, [src.source_id]: res }));
+      if (!res.ok) {
+        notify(res.message || `Тестовый поиск в «${src.name}» не дал результатов`);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка тестового поиска');
+    } finally {
+      setSourceSearchLoadingId(null);
     }
   }
 
@@ -1393,6 +1655,148 @@ export function CuratorView({
       {/* TAB 4: SOURCES & DIAGNOSTICS LOGS */}
       {tab === 'sources' && (
         <section className="space-y-5">
+          {/* Live Telemetry Card: Hybrid 3-Tier Library, ARM64 RAM & Harvester */}
+          <div className="bg-[#181C23] border border-white/[0.08] rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                  <Activity className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />
+                  <span>Телеметрия библиотеки и сервера (ARM64)</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Трёхуровневый каталог (RAM LRU + SQLite FTS5 + Live Fallback) и фоновый харвестер
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={loadingMetrics}
+                onClick={async () => {
+                  setLoadingMetrics(true);
+                  try {
+                    const res = await api.getSystemMetrics();
+                    setMetrics(res);
+                  } catch {
+                    notify('Не удалось обновить телеметрию');
+                  } finally {
+                    setLoadingMetrics(false);
+                  }
+                }}
+                className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/10 text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${loadingMetrics ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Обновить</span>
+              </button>
+            </div>
+
+            {metrics ? (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {/* SQLite & Catalog Size */}
+                <div className="p-3.5 rounded-xl bg-[#0F1115] border border-white/[0.06] space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-400 inline-flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5 text-[#E8A838]" aria-hidden="true" />
+                      <span>SQLite FTS5</span>
+                    </span>
+                    <span className="font-mono tabular-nums text-white font-semibold">
+                      {metrics.titles_count.toLocaleString('ru-RU')} карточек
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                    <div
+                      className={`h-full transition-all ${
+                        metrics.db_usage_percent >= 90
+                          ? 'bg-red-500'
+                          : metrics.db_usage_percent >= 75
+                          ? 'bg-amber-400'
+                          : 'bg-[#E8A838]'
+                      }`}
+                      style={{ width: `${Math.min(100, Math.max(2, metrics.db_usage_percent))}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400">
+                    <span>
+                      {metrics.db_size_mb} / {metrics.max_db_size_mb} МБ ({metrics.db_usage_percent}%)
+                    </span>
+                    <span>{metrics.episodes_count.toLocaleString('ru-RU')} сер.</span>
+                  </div>
+                </div>
+
+                {/* Process RSS / RAM Limit */}
+                <div className="p-3.5 rounded-xl bg-[#0F1115] border border-white/[0.06] space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-400 inline-flex items-center gap-1.5">
+                      <Cpu className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+                      <span>Память (RSS)</span>
+                    </span>
+                    <span className="font-mono tabular-nums text-white font-semibold">
+                      {metrics.rss_mb} / {metrics.ram_limit_mb} МБ
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                    <div
+                      className={`h-full transition-all ${
+                        metrics.ram_usage_percent >= 85
+                          ? 'bg-red-500'
+                          : metrics.ram_usage_percent >= 65
+                          ? 'bg-amber-400'
+                          : 'bg-sky-400'
+                      }`}
+                      style={{ width: `${Math.min(100, Math.max(2, metrics.ram_usage_percent))}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400">
+                    <span>Пик: {metrics.peak_rss_mb} МБ</span>
+                    <span>
+                      LRU: {metrics.ram_cache.entries}/{metrics.ram_cache.max_entries}
+                      {metrics.ram_cache.hits !== undefined ? ` · hits ${metrics.ram_cache.hits}` : ''}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Smart Background Harvester */}
+                <div className="p-3.5 rounded-xl bg-[#0F1115] border border-white/[0.06] space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-400 inline-flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                      <span>Харвестер</span>
+                    </span>
+                    <span
+                      className={`font-mono text-[11px] font-medium ${
+                        metrics.harvester.paused
+                          ? 'text-amber-300'
+                          : metrics.harvester.running
+                          ? 'text-emerald-400'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {metrics.harvester.paused
+                        ? 'Пауза'
+                        : metrics.harvester.running
+                        ? 'Активен'
+                        : metrics.harvester.state || 'Ожидание'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-300 font-mono tabular-nums">
+                    Волна: {metrics.harvester.current_wave || '—'}
+                    {metrics.harvester.current_year ? ` · год ${metrics.harvester.current_year}` : ''}
+                  </div>
+                  <div className="text-[11px] text-slate-400 truncate">
+                    {metrics.harvester.pause_reason
+                      ? `Причина паузы: ${metrics.harvester.pause_reason}`
+                      : `Собрано: ${metrics.harvester.total_harvested ?? 0} · Стрим: ${
+                          metrics.streaming_active ? 'да' : 'нет'
+                        }`}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="text-xs text-slate-400">Загрузка метрик сервера...</div>
+            )}
+          </div>
+
           {/* Metadata Catalog Sync (TMDB / Shikimori) */}
           <form
             onSubmit={handleSyncMetadata}
@@ -1635,14 +2039,20 @@ export function CuratorView({
           <div className="bg-[#181C23] border border-white/[0.08] rounded-2xl overflow-hidden">
             <div className="px-4 py-3 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-sm font-semibold text-white">Источники контента</h3>
+                <h3 className="text-sm font-semibold text-white">Источники контента и потоков</h3>
                 <p className="text-[11px] text-slate-400">
-                  Резолвятся водопадом по возрастанию приоритета (прямые ссылки на ТВ)
+                  Раздельный приоритет для каталога и видеопотоков, резервные зеркала и быстрый тест-поиск
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setAddingSource((prev) => !prev)}
+                onClick={() => {
+                  setAddingSource((prev) => {
+                    const next = !prev;
+                    if (next) applySourcePreset(SOURCE_PRESETS[4]);
+                    return next;
+                  });
+                }}
                 className="h-9 px-3 rounded-xl bg-white/[0.06] hover:bg-white/10 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1653,23 +2063,52 @@ export function CuratorView({
             {addingSource && (
               <form
                 onSubmit={handleCreateSource}
-                className="p-4 bg-[#0F1115]/70 border-b border-white/[0.08] space-y-3"
+                className="p-4 bg-[#0F1115]/70 border-b border-white/[0.08] space-y-4"
               >
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {/* 1-Click Presets */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-slate-400">
+                    Быстрый пресет источника (1 клик)
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {SOURCE_PRESETS.map((preset) => {
+                      const isActive = activePresetId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => applySourcePreset(preset)}
+                          title={preset.hint}
+                          className={`h-8 px-3 rounded-lg text-xs font-medium transition cursor-pointer border ${
+                            isActive
+                              ? 'bg-[#E8A838]/20 border-[#E8A838]/60 text-[#F2B84B]'
+                              : 'bg-[#181C23] border-white/10 text-slate-300 hover:border-white/25 hover:text-white'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Common Row: Provider Type, Name, Separate Priorities */}
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">Тип провайдера</label>
                     <select
                       value={newSrcType}
-                      onChange={(e) =>
-                        setNewSrcType(
-                          e.target.value as 'online_extractors' | 'stremio_addon' | 'lampac_bridge',
-                        )
-                      }
+                      onChange={(e) => {
+                        setNewSrcType(e.target.value as SourceProviderKey);
+                        setManifestValidation(null);
+                      }}
                       className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
                     >
-                      <option value="stremio_addon">Stremio Addon (manifest.json)</option>
-                      <option value="online_extractors">Онлайн-экстракторы (AniLiberty / Kodik / HDRezka)</option>
+                      <option value="stremio_addon">Stremio HTTP-аддон (manifest.json)</option>
+                      <option value="online_extractors">Онлайн-экстракторы (AniLiberty / HDRezka)</option>
                       <option value="lampac_bridge">Lampac NextGen Bridge</option>
+                      <option value="tmdb_catalog">TMDB Каталог (метаданные)</option>
+                      <option value="shikimori_catalog">Shikimori Каталог (аниме)</option>
                     </select>
                   </div>
                   <div>
@@ -1680,99 +2119,250 @@ export function CuratorView({
                       onChange={(e) => setNewSrcName(e.target.value)}
                       placeholder={
                         newSrcType === 'stremio_addon'
-                          ? 'Stremio Cinema'
+                          ? 'Автозаполнится из manifest.json'
                           : newSrcType === 'lampac_bridge'
                           ? 'Домашний Lampac'
-                          : 'HDRezka Зеркало'
+                          : newSrcType === 'tmdb_catalog'
+                          ? 'TMDB Каталог'
+                          : newSrcType === 'shikimori_catalog'
+                          ? 'Shikimori Каталог'
+                          : 'HDRezka / AniLiberty'
                       }
                       className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Приоритет (1 = первый)</label>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Приоритет каталога (1 = первый)
+                    </label>
                     <input
                       type="number"
                       min={1}
                       max={999}
-                      value={newSrcPriority}
-                      onChange={(e) => setNewSrcPriority(Number(e.target.value) || 30)}
-                      className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                      value={newSrcCatalogPriority}
+                      onChange={(e) => setNewSrcCatalogPriority(Number(e.target.value) || 30)}
+                      className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono tabular-nums text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Приоритет потоков (1 = первый)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={999}
+                      value={newSrcStreamPriority}
+                      onChange={(e) => setNewSrcStreamPriority(Number(e.target.value) || 30)}
+                      className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono tabular-nums text-white"
                     />
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      {newSrcType === 'stremio_addon'
-                        ? 'URL manifest.json'
-                        : newSrcType === 'lampac_bridge'
-                        ? 'Адрес сервера Lampac (base_url)'
-                        : 'Зеркало HDRezka (base_url, опционально)'}
-                    </label>
-                    <input
-                      type="url"
-                      value={newSrcBaseUrl}
-                      onChange={(e) => setNewSrcBaseUrl(e.target.value)}
-                      placeholder={
-                        newSrcType === 'stremio_addon'
-                          ? 'https://addon.example.com/manifest.json'
-                          : newSrcType === 'lampac_bridge'
-                          ? 'http://192.168.100.10:9118'
-                          : 'https://hdrezka.ag'
-                      }
-                      className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
-                    />
-                  </div>
-
-                  {newSrcType === 'online_extractors' && (
+                {/* Provider-Specific Clean Inputs (Zero Raw JSON) */}
+                {newSrcType === 'online_extractors' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">AniLiberty API v1</label>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        AniLiberty API v1 (аниме)
+                      </label>
                       <input
                         type="url"
                         value={newSrcAniLibertyUrl}
                         onChange={(e) => setNewSrcAniLibertyUrl(e.target.value)}
+                        placeholder="https://aniliberty.top/api/v1"
                         className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
                       />
                     </div>
-                  )}
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Зеркало HDRezka (фильмы, сериалы, дорамы)
+                      </label>
+                      <input
+                        type="url"
+                        value={newSrcRezkaUrl}
+                        onChange={(e) => setNewSrcRezkaUrl(e.target.value)}
+                        placeholder="https://hdrezka.ag"
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Резервные зеркала AniLiberty (через запятую)
+                      </label>
+                      <input
+                        type="text"
+                        value={newSrcFallbackUrls}
+                        onChange={(e) => setNewSrcFallbackUrls(e.target.value)}
+                        placeholder="https://anilibria.top/api/v1"
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Резервные зеркала HDRezka (через запятую)
+                      </label>
+                      <input
+                        type="text"
+                        value={newSrcRezkaFallbackUrls}
+                        onChange={(e) => setNewSrcRezkaFallbackUrls(e.target.value)}
+                        placeholder="https://rezka.ag, https://hdrezka.co"
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+                )}
 
-                  {newSrcType === 'lampac_bridge' && (
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="block text-[11px] text-slate-400 mb-1">Эндпоинт</label>
-                        <input
-                          type="text"
-                          value={newSrcEndpoint}
-                          onChange={(e) => setNewSrcEndpoint(e.target.value)}
-                          placeholder="/lite/rezka"
-                          className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
-                        />
+                {newSrcType === 'stremio_addon' && (
+                  <div className="space-y-2.5">
+                    <label className="block text-[11px] text-slate-400">
+                      URL manifest.json (автовалидация перед сохранением)
+                    </label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="url"
+                        value={newSrcBaseUrl}
+                        onChange={(e) => {
+                          setNewSrcBaseUrl(e.target.value);
+                          setManifestValidation(null);
+                        }}
+                        onBlur={() => {
+                          if (newSrcBaseUrl.trim().includes('manifest.json') && !manifestValidation) {
+                            void handleValidateStremio(newSrcBaseUrl, 'new');
+                          }
+                        }}
+                        placeholder="https://addon.example.com/manifest.json"
+                        className="flex-1 h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={validatingManifest || !newSrcBaseUrl.trim()}
+                        onClick={() => handleValidateStremio(newSrcBaseUrl, 'new')}
+                        className="h-10 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/15 disabled:opacity-40 text-xs text-white whitespace-nowrap cursor-pointer"
+                      >
+                        {validatingManifest ? 'Проверка...' : 'Проверить manifest.json'}
+                      </button>
+                    </div>
+                    {manifestValidation && (
+                      <div
+                        className={`p-3 rounded-xl border text-xs space-y-1 ${
+                          !manifestValidation.ok
+                            ? 'bg-red-500/10 border-red-500/30 text-red-300'
+                            : manifestValidation.is_torrent_only_suspect || !manifestValidation.has_stream
+                            ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                            : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
+                          <span>{manifestValidation.message}</span>
+                          {manifestValidation.ping_ms != null && (
+                            <span className="font-mono tabular-nums text-[11px]">
+                              {manifestValidation.ping_ms} мс
+                            </span>
+                          )}
+                        </div>
+                        {manifestValidation.ok && (
+                          <div className="text-[11px] opacity-85">
+                            Ресурсы: {(manifestValidation.resources || []).join(', ') || '—'} · Типы:{' '}
+                            {(manifestValidation.types || []).join(', ') || '—'}
+                          </div>
+                        )}
+                        {manifestValidation.warning && (
+                          <div className="text-[11px] text-amber-300 flex items-center gap-1.5 pt-0.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>{manifestValidation.warning}</span>
+                          </div>
+                        )}
                       </div>
+                    )}
+                  </div>
+                )}
+
+                {newSrcType === 'lampac_bridge' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Адрес сервера Lampac
+                      </label>
+                      <input
+                        type="url"
+                        value={newSrcBaseUrl}
+                        onChange={(e) => setNewSrcBaseUrl(e.target.value)}
+                        placeholder="http://192.168.100.10:9118"
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Эндпоинт</label>
+                      <input
+                        type="text"
+                        value={newSrcEndpoint}
+                        onChange={(e) => setNewSrcEndpoint(e.target.value)}
+                        placeholder="/lite/rezka"
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Token (опц.)</label>
+                      <input
+                        type="text"
+                        value={newSrcToken}
+                        onChange={(e) => setNewSrcToken(e.target.value)}
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {(newSrcType === 'tmdb_catalog' || newSrcType === 'shikimori_catalog') && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Base URL API
+                      </label>
+                      <input
+                        type="url"
+                        value={newSrcBaseUrl}
+                        onChange={(e) => setNewSrcBaseUrl(e.target.value)}
+                        placeholder={
+                          newSrcType === 'tmdb_catalog'
+                            ? 'https://api.themoviedb.org/3'
+                            : 'https://shikimori.one/api'
+                        }
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      />
+                    </div>
+                    {newSrcType === 'tmdb_catalog' && (
                       <div>
-                        <label className="block text-[11px] text-slate-400 mb-1">Token (опц.)</label>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          TMDB API Key (опц., если не задан в .env)
+                        </label>
                         <input
-                          type="text"
+                          type="password"
                           value={newSrcToken}
                           onChange={(e) => setNewSrcToken(e.target.value)}
+                          placeholder="Используется системный TMDB_API_KEY"
                           className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
                         />
                       </div>
-                    </div>
-                  )}
-                </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="flex items-center gap-2">
                   <button
                     type="submit"
                     disabled={submittingSrc}
-                    className="h-9 px-4 rounded-lg bg-[#E8A838] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                    className="h-9 px-4 rounded-lg bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] text-xs font-semibold cursor-pointer"
                   >
                     {submittingSrc ? 'Сохранение...' : 'Сохранить источник'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => setAddingSource(false)}
+                    onClick={() => {
+                      setAddingSource(false);
+                      setManifestValidation(null);
+                    }}
                     className="h-9 px-3 rounded-lg bg-white/[0.06] text-xs text-slate-300 cursor-pointer"
                   >
                     Отмена
@@ -1785,229 +2375,546 @@ export function CuratorView({
               {sources
                 .filter((src) => !(src.provider_key === 'seed_demo' && !src.enabled))
                 .map((src) => {
-                const testRes = sourceTestResults[src.source_id];
-                const isEditing = editingSourceId === src.source_id;
-                return (
-                  <div key={src.source_id} className="p-4 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-sm font-medium text-white flex flex-wrap items-center gap-2">
-                          <span>{src.name}</span>
-                          <span className="px-2 py-0.5 rounded bg-white/[0.06] font-mono text-[10px] text-slate-300">
-                            {src.provider_key}
-                          </span>
-                          {src.is_metadata_only && (
-                            <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[10px]">
-                              Метаданные
+                  const testRes = sourceTestResults[src.source_id];
+                  const isEditing = editingSourceId === src.source_id;
+                  const isSearchOpen = searchOpenSourceId === src.source_id;
+                  const searchRes = sourceSearchResults[src.source_id];
+                  const catPrio = src.catalog_priority ?? src.priority;
+                  const strPrio = src.stream_priority ?? src.priority;
+                  const fallbackCount =
+                    (Array.isArray(src.config?.fallback_urls) ? src.config.fallback_urls.length : 0) +
+                    (Array.isArray(src.config?.rezka_fallback_urls)
+                      ? src.config.rezka_fallback_urls.length
+                      : 0);
+
+                  return (
+                    <div key={src.source_id} className="p-4 space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-medium text-white flex flex-wrap items-center gap-2">
+                            <span>{src.name}</span>
+                            <span className="px-2 py-0.5 rounded bg-white/[0.06] font-mono text-[10px] text-slate-300">
+                              {src.provider_key}
                             </span>
-                          )}
-                        </div>
-                        <div className="text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2">
-                          <span>Тайтлов: {src.titles_count}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>Приоритет: {src.priority}</span>
-                          <span aria-hidden="true">·</span>
-                          <span
-                            className={
-                              src.cookies_status === 'OK'
-                                ? 'text-emerald-400'
-                                : src.cookies_status === 'EXPIRED'
-                                ? 'text-red-400'
-                                : 'text-amber-400'
-                            }
-                          >
-                            Cookies: {src.cookies_status}
-                          </span>
-                          {src.base_url && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono text-[11px] text-slate-400 truncate max-w-[260px]">
-                                {src.base_url}
+                            {src.is_metadata_only && (
+                              <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[10px]">
+                                Метаданные
                               </span>
-                            </>
+                            )}
+                            {testRes?.ping_ms != null && (
+                              <span
+                                className={`font-mono tabular-nums text-[11px] ${
+                                  testRes.ok ? 'text-emerald-400' : 'text-red-400'
+                                }`}
+                              >
+                                {testRes.ping_ms} мс
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="tabular-nums">Тайтлов: {src.titles_count}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums">
+                              Каталог: #{catPrio} / Потоки: #{strPrio}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={
+                                src.cookies_status === 'OK'
+                                  ? 'text-emerald-400'
+                                  : src.cookies_status === 'EXPIRED'
+                                  ? 'text-red-400'
+                                  : 'text-amber-400'
+                              }
+                            >
+                              Cookies: {src.cookies_status}
+                            </span>
+                            {src.base_url && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono text-[11px] text-slate-400 truncate max-w-[260px]">
+                                  {src.base_url}
+                                </span>
+                              </>
+                            )}
+                            {src.provider_key === 'online_extractors' &&
+                              Boolean(src.config?.rezka_url || src.config?.rezka_mirror) && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono text-[11px] text-[#F2B84B] truncate max-w-[240px]">
+                                    HDRezka: {String(src.config?.rezka_url || src.config?.rezka_mirror)}
+                                  </span>
+                                </>
+                              )}
+                            {fallbackCount > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-[11px] text-slate-300 tabular-nums">
+                                  Резервных зеркал: {fallbackCount}
+                                </span>
+                              </>
+                            )}
+                          </div>
+
+                          {testRes && (
+                            <div className="mt-1.5 space-y-1">
+                              <div
+                                className={`text-xs ${
+                                  testRes.ok ? 'text-emerald-400' : 'text-red-400'
+                                }`}
+                              >
+                                {testRes.ok ? '✓ ' : '✗ '}
+                                {testRes.message}
+                              </div>
+                              {testRes.extractors && Object.keys(testRes.extractors).length > 0 && (
+                                <div className="flex flex-wrap gap-2 text-[11px] font-mono tabular-nums">
+                                  {Object.entries(testRes.extractors).map(([key, item]) => (
+                                    <span
+                                      key={key}
+                                      className={`px-2 py-0.5 rounded bg-[#0F1115] border ${
+                                        item.ok
+                                          ? 'border-emerald-500/25 text-emerald-300'
+                                          : 'border-white/10 text-slate-400'
+                                      }`}
+                                    >
+                                      {key}: {item.status}
+                                      {item.ping_ms != null ? ` (${item.ping_ms} мс)` : ''}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {!testRes && src.last_error && (
+                            <div className="text-xs text-amber-300 mt-1">
+                              Последняя ошибка: {src.last_error}
+                            </div>
                           )}
                         </div>
-                        {testRes && (
-                          <div
-                            className={`text-xs mt-1 ${
-                              testRes.ok ? 'text-emerald-400' : 'text-red-400'
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {src.provider_key !== 'seed_demo' && (
+                            <button
+                              type="button"
+                              onClick={() => handleSyncSourceCatalog(src)}
+                              disabled={syncingSourceId === src.source_id}
+                              className="h-9 px-3 rounded-lg bg-[#E8A838]/15 hover:bg-[#E8A838]/25 border border-[#E8A838]/40 text-xs font-medium text-[#F2B84B] inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <RefreshCw
+                                className={`w-3.5 h-3.5 ${
+                                  syncingSourceId === src.source_id ? 'animate-spin' : ''
+                                }`}
+                                aria-hidden="true"
+                              />
+                              <span>
+                                {syncingSourceId === src.source_id
+                                  ? 'Обновление...'
+                                  : 'Обновить каталог'}
+                              </span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleTestSource(src)}
+                            disabled={testingSourceId === src.source_id}
+                            className="h-9 px-3 rounded-lg bg-white/[0.06] hover:bg-white/10 text-xs text-slate-200 cursor-pointer"
+                          >
+                            {testingSourceId === src.source_id ? 'Проверка...' : 'Проверить связь'}
+                          </button>
+                          {src.provider_key !== 'seed_demo' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSearchOpenSourceId((prev) =>
+                                  prev === src.source_id ? null : src.source_id,
+                                )
+                              }
+                              className={`h-9 px-3 rounded-lg text-xs inline-flex items-center gap-1.5 cursor-pointer ${
+                                isSearchOpen
+                                  ? 'bg-[#E8A838]/20 text-[#F2B84B]'
+                                  : 'bg-white/[0.06] hover:bg-white/10 text-slate-200'
+                              }`}
+                            >
+                              <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Тестовый поиск</span>
+                            </button>
+                          )}
+                          {src.source_id !== 'src_seed_demo' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isEditing) {
+                                  setEditingSourceId(null);
+                                  setEditManifestValidation(null);
+                                } else {
+                                  setEditingSourceId(src.source_id);
+                                  setEditManifestValidation(null);
+                                  setEditSrcName(src.name);
+                                  setEditSrcBaseUrl(src.base_url || '');
+                                  setEditSrcEndpoint(String(src.config?.endpoint || '/lite/rezka'));
+                                  setEditSrcAniUrl(
+                                    String(
+                                      src.config?.aniliberty_url ||
+                                        src.base_url ||
+                                        'https://aniliberty.top/api/v1',
+                                    ),
+                                  );
+                                  setEditSrcRezkaUrl(
+                                    String(src.config?.rezka_url || src.config?.rezka_mirror || ''),
+                                  );
+                                  setEditSrcFallbackUrls(formatMirrorList(src.config?.fallback_urls));
+                                  setEditSrcRezkaFallbackUrls(
+                                    formatMirrorList(src.config?.rezka_fallback_urls),
+                                  );
+                                  setEditSrcCatalogPriority(catPrio);
+                                  setEditSrcStreamPriority(strPrio);
+                                }
+                              }}
+                              aria-label={`Настроить ${src.name}`}
+                              className="h-9 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/10 text-xs text-slate-200 cursor-pointer"
+                            >
+                              <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          )}
+
+                          {/* Quick inline catalog / stream priorities */}
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min={1}
+                              max={999}
+                              title="Приоритет каталога (1 = первый)"
+                              aria-label={`Приоритет каталога ${src.name}`}
+                              defaultValue={catPrio}
+                              key={`cat-${src.source_id}-${catPrio}`}
+                              onBlur={async (e) => {
+                                const val = Number(e.target.value);
+                                if (val >= 1 && val !== catPrio) {
+                                  await api.patchSource(src.source_id, { catalog_priority: val });
+                                  void loadTabData();
+                                }
+                              }}
+                              className="w-14 h-9 px-2 rounded-lg bg-[#0F1115] border border-white/10 text-xs font-mono tabular-nums text-white"
+                            />
+                            <input
+                              type="number"
+                              min={1}
+                              max={999}
+                              title="Приоритет потоков (1 = первый)"
+                              aria-label={`Приоритет потоков ${src.name}`}
+                              defaultValue={strPrio}
+                              key={`str-${src.source_id}-${strPrio}`}
+                              onBlur={async (e) => {
+                                const val = Number(e.target.value);
+                                if (val >= 1 && val !== strPrio) {
+                                  await api.patchSource(src.source_id, { stream_priority: val });
+                                  void loadTabData();
+                                }
+                              }}
+                              className="w-14 h-9 px-2 rounded-lg bg-[#0F1115] border border-white/10 text-xs font-mono tabular-nums text-[#F2B84B]"
+                            />
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api.patchSource(src.source_id, { enabled: !src.enabled });
+                              void loadTabData();
+                            }}
+                            className={`h-9 px-3 rounded-lg text-xs font-medium cursor-pointer ${
+                              src.enabled
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-white/[0.06] text-slate-400'
                             }`}
                           >
-                            {testRes.ok ? '✓ ' : '✗ '}
-                            {testRes.message}
-                          </div>
-                        )}
-                        {!testRes && src.last_error && (
-                          <div className="text-xs text-amber-300 mt-1">
-                            Последняя ошибка: {src.last_error}
-                          </div>
-                        )}
+                            {src.enabled ? 'Включён' : 'Отключён'}
+                          </button>
+                          {src.source_id !== 'src_seed_demo' && src.titles_count === 0 && (
+                            <button
+                              type="button"
+                              aria-label={`Удалить ${src.name}`}
+                              onClick={async () => {
+                                try {
+                                  await api.deleteSource(src.source_id);
+                                  notify(`Источник «${src.name}» удалён`);
+                                  void loadTabData();
+                                } catch (err) {
+                                  notify(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Не удалось удалить источник',
+                                  );
+                                }
+                              }}
+                              className="w-9 h-9 rounded-lg bg-white/[0.06] hover:bg-red-500/20 text-slate-300 hover:text-red-300 flex items-center justify-center cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        {src.provider_key !== 'seed_demo' && (
-                          <button
-                            type="button"
-                            onClick={() => handleSyncSourceCatalog(src)}
-                            disabled={syncingSourceId === src.source_id}
-                            className="h-9 px-3 rounded-lg bg-[#E8A838]/15 hover:bg-[#E8A838]/25 border border-[#E8A838]/40 text-xs font-medium text-[#F2B84B] inline-flex items-center gap-1.5 cursor-pointer"
+                      {/* Inline Test Search Panel */}
+                      {isSearchOpen && (
+                        <div className="p-3 rounded-xl bg-[#0F1115] border border-white/[0.08] space-y-2.5">
+                          <form
+                            onSubmit={(e) => handleSourceTestSearch(src, e)}
+                            className="flex flex-col sm:flex-row gap-2"
                           >
-                            <RefreshCw
-                              className={`w-3.5 h-3.5 ${syncingSourceId === src.source_id ? 'animate-spin' : ''}`}
-                              aria-hidden="true"
-                            />
-                            <span>
-                              {syncingSourceId === src.source_id ? 'Обновление...' : 'Обновить каталог'}
-                            </span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => handleTestSource(src)}
-                          disabled={testingSourceId === src.source_id}
-                          className="h-9 px-3 rounded-lg bg-white/[0.06] hover:bg-white/10 text-xs text-slate-200 cursor-pointer"
-                        >
-                          {testingSourceId === src.source_id ? 'Проверка...' : 'Проверить связь'}
-                        </button>
-                        {src.source_id !== 'src_seed_demo' && !src.is_metadata_only && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (isEditing) {
-                                setEditingSourceId(null);
-                              } else {
-                                setEditingSourceId(src.source_id);
-                                setEditSrcName(src.name);
-                                setEditSrcBaseUrl(src.base_url || '');
-                                setEditSrcEndpoint(String(src.config?.endpoint || '/lite/rezka'));
-                                setEditSrcAniUrl(
-                                  String(src.config?.aniliberty_url || 'https://aniliberty.top/api/v1'),
-                                );
-                              }
-                            }}
-                            aria-label={`Настроить ${src.name}`}
-                            className="h-9 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/10 text-xs text-slate-200 cursor-pointer"
-                          >
-                            <Settings className="w-3.5 h-3.5" aria-hidden="true" />
-                          </button>
-                        )}
-                        <input
-                          type="number"
-                          min={1}
-                          max={999}
-                          aria-label={`Приоритет ${src.name}`}
-                          defaultValue={src.priority}
-                          onBlur={async (e) => {
-                            const val = Number(e.target.value);
-                            if (val >= 1 && val !== src.priority) {
-                              await api.patchSource(src.source_id, { priority: val });
-                              void loadTabData();
-                            }
-                          }}
-                          className="w-16 h-9 px-2 rounded-lg bg-[#0F1115] border border-white/10 text-xs font-mono tabular-nums text-white"
-                        />
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await api.patchSource(src.source_id, { enabled: !src.enabled });
-                            void loadTabData();
-                          }}
-                          className={`h-9 px-3 rounded-lg text-xs font-medium cursor-pointer ${
-                            src.enabled
-                              ? 'bg-emerald-500/15 text-emerald-300'
-                              : 'bg-white/[0.06] text-slate-400'
-                          }`}
-                        >
-                          {src.enabled ? 'Включён' : 'Отключён'}
-                        </button>
-                        {src.source_id !== 'src_seed_demo' && src.titles_count === 0 && (
-                          <button
-                            type="button"
-                            aria-label={`Удалить ${src.name}`}
-                            onClick={async () => {
-                              try {
-                                await api.deleteSource(src.source_id);
-                                notify(`Источник «${src.name}» удалён`);
-                                void loadTabData();
-                              } catch (err) {
-                                notify(err instanceof Error ? err.message : 'Не удалось удалить источник');
-                              }
-                            }}
-                            className="w-9 h-9 rounded-lg bg-white/[0.06] hover:bg-red-500/20 text-slate-300 hover:text-red-300 flex items-center justify-center cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {isEditing && (
-                      <div className="p-3 rounded-xl bg-[#0F1115] border border-white/10 grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
-                        <div>
-                          <label className="block text-[11px] text-slate-400 mb-1">Название</label>
-                          <input
-                            type="text"
-                            value={editSrcName}
-                            onChange={(e) => setEditSrcName(e.target.value)}
-                            className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] text-slate-400 mb-1">
-                            {src.provider_key === 'stremio_addon'
-                              ? 'URL manifest.json'
-                              : 'Зеркало / Base URL'}
-                          </label>
-                          <input
-                            type="url"
-                            value={editSrcBaseUrl}
-                            onChange={(e) => setEditSrcBaseUrl(e.target.value)}
-                            className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
-                          />
-                        </div>
-                        {src.provider_key === 'lampac_bridge' && (
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Эндпоинт Lampac</label>
                             <input
                               type="text"
-                              value={editSrcEndpoint}
-                              onChange={(e) => setEditSrcEndpoint(e.target.value)}
-                              className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                              value={sourceSearchQueries[src.source_id] || ''}
+                              onChange={(e) =>
+                                setSourceSearchQueries((prev) => ({
+                                  ...prev,
+                                  [src.source_id]: e.target.value,
+                                }))
+                              }
+                              placeholder={`Тестовый запрос для «${src.name}» (напр. Фрирен, Дюна, Наруто)`}
+                              className="flex-1 h-9 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white placeholder:text-slate-500"
                             />
-                          </div>
-                        )}
-                        {src.provider_key === 'online_extractors' && (
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">AniLiberty API</label>
-                            <input
-                              type="url"
-                              value={editSrcAniUrl}
-                              onChange={(e) => setEditSrcAniUrl(e.target.value)}
-                              className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
-                            />
-                          </div>
-                        )}
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleSaveSourceEdit(src)}
-                            className="h-9 px-3.5 rounded-lg bg-[#E8A838] text-[#0F1115] text-xs font-semibold cursor-pointer"
-                          >
-                            Сохранить
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingSourceId(null)}
-                            className="h-9 px-3 rounded-lg bg-white/[0.06] text-xs text-slate-300 cursor-pointer"
-                          >
-                            Отмена
-                          </button>
+                            <button
+                              type="submit"
+                              disabled={sourceSearchLoadingId === src.source_id}
+                              className="h-9 px-4 rounded-lg bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold whitespace-nowrap cursor-pointer"
+                            >
+                              {sourceSearchLoadingId === src.source_id ? 'Поиск...' : 'Найти'}
+                            </button>
+                          </form>
+
+                          {searchRes && (
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono tabular-nums">
+                                <span className={searchRes.ok ? 'text-emerald-400' : 'text-amber-300'}>
+                                  {searchRes.ok
+                                    ? `Найдено: ${searchRes.count}`
+                                    : searchRes.message || 'Нет совпадений'}
+                                </span>
+                                <span>{searchRes.ping_ms} мс</span>
+                              </div>
+                              {searchRes.items.length > 0 && (
+                                <div className="max-h-48 overflow-y-auto divide-y divide-white/[0.05] rounded-lg bg-[#181C23] border border-white/[0.06]">
+                                  {searchRes.items.slice(0, 8).map((item) => (
+                                    <div
+                                      key={item.title_id}
+                                      className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="text-white font-medium truncate">
+                                          {item.title}
+                                        </div>
+                                        <div className="text-[11px] text-slate-400">
+                                          {item.year > 0 ? item.year : '—'} ·{' '}
+                                          {KIND_LABELS[item.content_kind as keyof typeof KIND_LABELS] ||
+                                            item.content_kind}
+                                          {item.episodes_count > 0
+                                            ? ` · ${item.episodes_count} сер.`
+                                            : ''}
+                                        </div>
+                                      </div>
+                                      {item.rating > 0 && (
+                                        <span className="font-mono tabular-nums text-[11px] text-[#E8A838] shrink-0">
+                                          ★ {item.rating.toFixed(1)}
+                                        </span>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                      )}
+
+                      {/* Inline Edit Panel */}
+                      {isEditing && (
+                        <div className="p-3.5 rounded-xl bg-[#0F1115] border border-white/10 space-y-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-1">Название</label>
+                              <input
+                                type="text"
+                                value={editSrcName}
+                                onChange={(e) => setEditSrcName(e.target.value)}
+                                className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-1">
+                                Приоритет каталога
+                              </label>
+                              <input
+                                type="number"
+                                min={1}
+                                max={999}
+                                value={editSrcCatalogPriority}
+                                onChange={(e) => setEditSrcCatalogPriority(Number(e.target.value) || 30)}
+                                className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono tabular-nums text-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-1">
+                                Приоритет потоков
+                              </label>
+                              <input
+                                type="number"
+                                min={1}
+                                max={999}
+                                value={editSrcStreamPriority}
+                                onChange={(e) => setEditSrcStreamPriority(Number(e.target.value) || 30)}
+                                className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono tabular-nums text-white"
+                              />
+                            </div>
+                          </div>
+
+                          {src.provider_key === 'online_extractors' ? (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] text-slate-400 mb-1">
+                                  AniLiberty API (аниме)
+                                </label>
+                                <input
+                                  type="url"
+                                  value={editSrcAniUrl}
+                                  onChange={(e) => setEditSrcAniUrl(e.target.value)}
+                                  placeholder="https://aniliberty.top/api/v1"
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-slate-400 mb-1">
+                                  Зеркало HDRezka (rezka_url)
+                                </label>
+                                <input
+                                  type="url"
+                                  value={editSrcRezkaUrl}
+                                  onChange={(e) => setEditSrcRezkaUrl(e.target.value)}
+                                  placeholder="https://hdrezka.ag"
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-slate-400 mb-1">
+                                  Резервные зеркала AniLiberty (через запятую)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editSrcFallbackUrls}
+                                  onChange={(e) => setEditSrcFallbackUrls(e.target.value)}
+                                  placeholder="https://anilibria.top/api/v1"
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-slate-400 mb-1">
+                                  Резервные зеркала HDRezka (через запятую)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editSrcRezkaFallbackUrls}
+                                  onChange={(e) => setEditSrcRezkaFallbackUrls(e.target.value)}
+                                  placeholder="https://rezka.ag, https://hdrezka.co"
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                                />
+                              </div>
+                            </div>
+                          ) : src.provider_key === 'stremio_addon' ? (
+                            <div className="space-y-2">
+                              <label className="block text-[11px] text-slate-400">
+                                URL manifest.json
+                              </label>
+                              <div className="flex flex-col sm:flex-row gap-2">
+                                <input
+                                  type="url"
+                                  value={editSrcBaseUrl}
+                                  onChange={(e) => {
+                                    setEditSrcBaseUrl(e.target.value);
+                                    setEditManifestValidation(null);
+                                  }}
+                                  className="flex-1 h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={validatingManifest || !editSrcBaseUrl.trim()}
+                                  onClick={() => handleValidateStremio(editSrcBaseUrl, 'edit')}
+                                  className="h-9 px-3 rounded-lg bg-white/[0.08] hover:bg-white/15 text-xs text-white whitespace-nowrap cursor-pointer"
+                                >
+                                  {validatingManifest ? 'Проверка...' : 'Проверить manifest.json'}
+                                </button>
+                              </div>
+                              {editManifestValidation && (
+                                <div
+                                  className={`p-2.5 rounded-lg border text-xs ${
+                                    !editManifestValidation.ok
+                                      ? 'bg-red-500/10 border-red-500/30 text-red-300'
+                                      : editManifestValidation.warning
+                                      ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                                      : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                                  }`}
+                                >
+                                  <div>{editManifestValidation.message}</div>
+                                  {editManifestValidation.warning && (
+                                    <div className="text-[11px] text-amber-300 mt-0.5">
+                                      {editManifestValidation.warning}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] text-slate-400 mb-1">
+                                  Зеркало / Base URL
+                                </label>
+                                <input
+                                  type="url"
+                                  value={editSrcBaseUrl}
+                                  onChange={(e) => setEditSrcBaseUrl(e.target.value)}
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                                />
+                              </div>
+                              {src.provider_key === 'lampac_bridge' && (
+                                <div>
+                                  <label className="block text-[11px] text-slate-400 mb-1">
+                                    Эндпоинт Lampac
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={editSrcEndpoint}
+                                    onChange={(e) => setEditSrcEndpoint(e.target.value)}
+                                    className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleSaveSourceEdit(src)}
+                              className="h-9 px-3.5 rounded-lg bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                            >
+                              Сохранить
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingSourceId(null);
+                                setEditManifestValidation(null);
+                              }}
+                              className="h-9 px-3 rounded-lg bg-white/[0.06] text-xs text-slate-300 cursor-pointer"
+                            >
+                              Отмена
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
             </div>
           </div>
 

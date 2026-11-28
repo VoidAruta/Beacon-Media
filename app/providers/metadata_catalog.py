@@ -86,6 +86,7 @@ async def get_title_external_ids(
     )
     if row is None:
         return None
+    keys = set(row.keys())
     return TitleExternalIdsDTO(
         title_id=str(row["title_id"]),
         tmdb_id=int(row["tmdb_id"]) if row["tmdb_id"] is not None else None,
@@ -93,8 +94,16 @@ async def get_title_external_ids(
         imdb_id=str(row["imdb_id"]) if row["imdb_id"] else None,
         kp_id=int(row["kp_id"]) if row["kp_id"] is not None else None,
         shikimori_id=str(row["shikimori_id"]) if row["shikimori_id"] else None,
+        mal_id=int(row["mal_id"]) if ("mal_id" in keys and row["mal_id"] is not None) else None,
         aniliberty_alias=str(row["aniliberty_alias"]) if row["aniliberty_alias"] else None,
         rezka_url=str(row["rezka_url"]) if row["rezka_url"] else None,
+        match_source=str(row["match_source"]) if ("match_source" in keys and row["match_source"]) else None,
+        match_label=str(row["match_label"]) if ("match_label" in keys and row["match_label"]) else None,
+        match_confidence=(
+            float(row["match_confidence"])
+            if ("match_confidence" in keys and row["match_confidence"] is not None)
+            else None
+        ),
     )
 
 
@@ -107,10 +116,15 @@ async def upsert_title_external_ids(
     imdb_id: str | None = None,
     kp_id: int | None = None,
     shikimori_id: str | None = None,
+    mal_id: int | None = None,
     aniliberty_alias: str | None = None,
     rezka_url: str | None = None,
+    match_source: str | None = None,
+    match_label: str | None = None,
+    match_confidence: float | None = None,
+    force_overwrite_match: bool = False,
 ) -> None:
-    if all(
+    if not force_overwrite_match and all(
         v is None
         for v in (
             tmdb_id,
@@ -118,26 +132,75 @@ async def upsert_title_external_ids(
             imdb_id,
             kp_id,
             shikimori_id,
+            mal_id,
             aniliberty_alias,
             rezka_url,
+            match_source,
+            match_label,
+            match_confidence,
         )
     ):
         return
     now_str = now_iso()
+    if force_overwrite_match:
+        await db.execute(
+            """
+            INSERT INTO title_external_ids (
+                title_id, tmdb_id, tmdb_media_type, imdb_id, kp_id,
+                shikimori_id, mal_id, aniliberty_alias, rezka_url,
+                match_source, match_label, match_confidence, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(title_id) DO UPDATE SET
+                tmdb_id = COALESCE(excluded.tmdb_id, title_external_ids.tmdb_id),
+                tmdb_media_type = COALESCE(excluded.tmdb_media_type, title_external_ids.tmdb_media_type),
+                imdb_id = COALESCE(excluded.imdb_id, title_external_ids.imdb_id),
+                kp_id = COALESCE(excluded.kp_id, title_external_ids.kp_id),
+                shikimori_id = COALESCE(excluded.shikimori_id, title_external_ids.shikimori_id),
+                mal_id = COALESCE(excluded.mal_id, title_external_ids.mal_id),
+                aniliberty_alias = excluded.aniliberty_alias,
+                rezka_url = excluded.rezka_url,
+                match_source = excluded.match_source,
+                match_label = excluded.match_label,
+                match_confidence = excluded.match_confidence,
+                updated_at = excluded.updated_at
+            """,
+            (
+                title_id,
+                tmdb_id,
+                tmdb_media_type,
+                imdb_id,
+                kp_id,
+                shikimori_id,
+                mal_id,
+                aniliberty_alias,
+                rezka_url,
+                match_source,
+                match_label,
+                match_confidence,
+                now_str,
+            ),
+        )
+        return
+
     await db.execute(
         """
         INSERT INTO title_external_ids (
             title_id, tmdb_id, tmdb_media_type, imdb_id, kp_id,
-            shikimori_id, aniliberty_alias, rezka_url, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            shikimori_id, mal_id, aniliberty_alias, rezka_url,
+            match_source, match_label, match_confidence, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(title_id) DO UPDATE SET
             tmdb_id = COALESCE(excluded.tmdb_id, title_external_ids.tmdb_id),
             tmdb_media_type = COALESCE(excluded.tmdb_media_type, title_external_ids.tmdb_media_type),
             imdb_id = COALESCE(excluded.imdb_id, title_external_ids.imdb_id),
             kp_id = COALESCE(excluded.kp_id, title_external_ids.kp_id),
             shikimori_id = COALESCE(excluded.shikimori_id, title_external_ids.shikimori_id),
+            mal_id = COALESCE(excluded.mal_id, title_external_ids.mal_id),
             aniliberty_alias = COALESCE(excluded.aniliberty_alias, title_external_ids.aniliberty_alias),
             rezka_url = COALESCE(excluded.rezka_url, title_external_ids.rezka_url),
+            match_source = COALESCE(excluded.match_source, title_external_ids.match_source),
+            match_label = COALESCE(excluded.match_label, title_external_ids.match_label),
+            match_confidence = COALESCE(excluded.match_confidence, title_external_ids.match_confidence),
             updated_at = excluded.updated_at
         """,
         (
@@ -147,11 +210,21 @@ async def upsert_title_external_ids(
             imdb_id,
             kp_id,
             shikimori_id,
+            mal_id,
             aniliberty_alias,
             rezka_url,
+            match_source,
+            match_label,
+            match_confidence,
             now_str,
         ),
     )
+
+
+def _norm_dedup_name(text: str | None) -> str:
+    if not text:
+        return ""
+    return re.sub(r"[^a-zа-я0-9]+", "", str(text).casefold().replace("ё", "е"))
 
 
 async def _find_existing_title_id(
@@ -188,6 +261,13 @@ async def _find_existing_title_id(
         )
         if row is not None:
             return str(row["title_id"])
+    if ext.get("mal_id") is not None:
+        row = await db.fetchone(
+            "SELECT title_id FROM title_external_ids WHERE mal_id = ?",
+            (int(ext["mal_id"]),),
+        )
+        if row is not None:
+            return str(row["title_id"])
     if ext.get("aniliberty_alias"):
         row = await db.fetchone(
             "SELECT title_id FROM title_external_ids WHERE aniliberty_alias = ?",
@@ -208,6 +288,27 @@ async def _find_existing_title_id(
     )
     if row is not None:
         return str(row["title_id"])
+
+    # Deduplication fallback by normalized title + exact year + content type
+    if t.year and t.year > 1900:
+        cand_norms = {
+            _norm_dedup_name(n)
+            for n in (t.title, t.original_title, t.romaji_title)
+            if n and len(_norm_dedup_name(n)) >= 3
+        }
+        if cand_norms:
+            same_year_rows = await db.fetchall(
+                "SELECT title_id, title, original_title, romaji_title FROM titles WHERE year = ? AND type = ? LIMIT 80",
+                (int(t.year), t.type),
+            )
+            for sr in same_year_rows:
+                sr_norms = {
+                    _norm_dedup_name(sr[col])
+                    for col in ("title", "original_title", "romaji_title")
+                    if sr[col]
+                }
+                if cand_norms & sr_norms:
+                    return str(sr["title_id"])
     return t.title_id
 
 
@@ -334,8 +435,12 @@ async def upsert_catalog_titles(
             imdb_id=str(ext["imdb_id"]) if ext.get("imdb_id") else None,
             kp_id=int(ext["kp_id"]) if ext.get("kp_id") is not None else None,
             shikimori_id=str(ext["shikimori_id"]) if ext.get("shikimori_id") else None,
+            mal_id=int(ext["mal_id"]) if ext.get("mal_id") is not None and str(ext["mal_id"]).isdigit() else None,
             aniliberty_alias=str(ext["aniliberty_alias"]) if ext.get("aniliberty_alias") else None,
             rezka_url=str(ext["rezka_url"]) if ext.get("rezka_url") else None,
+            match_source=str(ext["match_source"]) if ext.get("match_source") else None,
+            match_label=str(ext["match_label"]) if ext.get("match_label") else None,
+            match_confidence=float(ext["match_confidence"]) if ext.get("match_confidence") is not None else None,
         )
 
         for tag_type, tag_code in t.tags:
@@ -652,41 +757,73 @@ class TmdbCatalogProvider(BaseMediaProvider):
             return []
         capped = clamp_catalog_limit(limit)
         req_page = max(1, page)
+        cfg = config or {}
+        target_year = cfg.get("harvester_year")
         kind_up = (content_kind or "ALL").strip().upper()
-        if kind_up == "ALL":
+        if kind_up == "ALL" and not target_year:
             return await self.fetch_collections(limit=capped, page=req_page)
 
         media_type: Literal["movie", "tv"] = "movie" if kind_up == "MOVIE" else "tv"
         if kind_up == "MOVIE":
-            listing = await self._request_json("movie/popular", {"page": req_page})
+            if target_year:
+                listing = await self._request_json(
+                    "discover/movie",
+                    {
+                        "primary_release_year": int(target_year),
+                        "sort_by": "popularity.desc",
+                        "page": req_page,
+                    },
+                )
+            else:
+                listing = await self._request_json("movie/popular", {"page": req_page})
         elif kind_up == "SERIES":
-            listing = await self._request_json("tv/on_the_air", {"page": req_page})
+            if target_year:
+                listing = await self._request_json(
+                    "discover/tv",
+                    {
+                        "first_air_date_year": int(target_year),
+                        "sort_by": "popularity.desc",
+                        "page": req_page,
+                    },
+                )
+            else:
+                listing = await self._request_json("tv/on_the_air", {"page": req_page})
         elif kind_up == "DORAMA":
-            listing = await self._request_json(
-                "discover/tv",
-                {
-                    "with_origin_country": "KR|JP|CN",
-                    "with_genres": "18",
-                    "sort_by": "popularity.desc",
-                    "page": req_page,
-                },
-            )
+            params_d: dict[str, Any] = {
+                "with_origin_country": "KR|JP|CN",
+                "with_genres": "18",
+                "sort_by": "popularity.desc",
+                "page": req_page,
+            }
+            if target_year:
+                params_d["first_air_date_year"] = int(target_year)
+            listing = await self._request_json("discover/tv", params_d)
         elif kind_up == "ANIME":
-            listing = await self._request_json(
-                "discover/tv",
-                {
-                    "with_origin_country": "JP",
-                    "with_genres": "16",
-                    "sort_by": "popularity.desc",
-                    "page": req_page,
-                },
-            )
+            params_a: dict[str, Any] = {
+                "with_origin_country": "JP",
+                "with_genres": "16",
+                "sort_by": "popularity.desc",
+                "page": req_page,
+            }
+            if target_year:
+                params_a["first_air_date_year"] = int(target_year)
+            listing = await self._request_json("discover/tv", params_a)
         elif kind_up == "DONGHUA":
+            params_c: dict[str, Any] = {
+                "with_origin_country": "CN",
+                "with_genres": "16",
+                "sort_by": "popularity.desc",
+                "page": req_page,
+            }
+            if target_year:
+                params_c["first_air_date_year"] = int(target_year)
+            listing = await self._request_json("discover/tv", params_c)
+        elif kind_up == "ALL" and target_year:
+            media_type = "movie"
             listing = await self._request_json(
-                "discover/tv",
+                "discover/movie",
                 {
-                    "with_origin_country": "CN",
-                    "with_genres": "16",
+                    "primary_release_year": int(target_year),
                     "sort_by": "popularity.desc",
                     "page": req_page,
                 },
@@ -792,11 +929,14 @@ class TmdbCatalogProvider(BaseMediaProvider):
         config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not self._get_api_key():
-            return {"ok": False, "message": "Не задан секрет TMDB_API_KEY в Beacon"}
+            return {"ok": False, "ping_ms": None, "message": "Не задан секрет TMDB_API_KEY в Beacon"}
+        started = time.perf_counter()
         data = await self._request_json("configuration")
+        ping_ms = int(round((time.perf_counter() - started) * 1000))
         return {
             "ok": bool(data.get("images")),
-            "message": "TMDB API доступен и авторизован",
+            "ping_ms": ping_ms,
+            "message": f"TMDB API доступен и авторизован ({ping_ms} мс)",
         }
 
 
@@ -986,6 +1126,7 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
             episodes=episodes,
             external_ids={
                 "shikimori_id": shiki_id,
+                "mal_id": int(shiki_id) if shiki_id.isdigit() else None,
             },
         )
 
@@ -1050,7 +1191,25 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
         if kind_up not in ("ALL", "ANIME", "DONGHUA", "MOVIE"):
             return []
         capped = clamp_catalog_limit(limit)
-        items = await self.fetch_collections(limit=capped, page=max(1, page))
+        cfg = config or {}
+        target_year = cfg.get("harvester_year")
+        if target_year:
+            raw = await self._request_json(
+                "animes",
+                {
+                    "order": "popularity",
+                    "season": str(int(target_year)),
+                    "limit": capped,
+                    "page": max(1, page),
+                },
+            )
+            items = [
+                self._dto_from_shikimori(entry)
+                for entry in (raw if isinstance(raw, list) else [])
+                if isinstance(entry, dict) and entry.get("id")
+            ]
+        else:
+            items = await self.fetch_collections(limit=capped, page=max(1, page))
         if kind_up != "ALL":
             items = [i for i in items if i.content_kind == kind_up]
         return items[:capped]
@@ -1116,10 +1275,13 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
         base_url: str | None = None,
         config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        started = time.perf_counter()
         data = await self._request_json("animes", {"limit": 1})
+        ping_ms = int(round((time.perf_counter() - started) * 1000))
         return {
             "ok": isinstance(data, list),
-            "message": "Shikimori API доступен",
+            "ping_ms": ping_ms,
+            "message": f"Shikimori API доступен ({ping_ms} мс)",
         }
 
 
