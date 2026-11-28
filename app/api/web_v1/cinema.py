@@ -1,0 +1,1038 @@
+"""PC Cinema Web API (/api/web/v1/cinema/*): worlds, calendar, lists, voiceover resolve & progress."""
+from __future__ import annotations
+
+import json
+import secrets
+from datetime import timedelta
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, Field
+
+from app.api.web_v1.auth import require_web_auth
+from app.core.errors import ApiError
+from app.core.time_utils import now_iso, to_iso_utc, utc_now
+from app.services.catalog_sync import (
+    federated_fetch_catalog_page,
+    federated_search_titles,
+    materialize_title_if_needed,
+)
+from app.services.playback_service import PlaybackService
+from app.services.recommender import apply_title_event_delta
+from app.services.watcher import check_new_episodes_once
+
+router = APIRouter(
+    prefix="/api/web/v1/cinema",
+    tags=["web-cinema"],
+    dependencies=[Depends(require_web_auth)],
+)
+
+DEFAULT_WEB_PROFILE = "prof_main_web"
+VALID_KINDS = {"ALL", "MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"}
+VALID_LIST_STATUSES = {"NONE", "WATCHING", "PLANNED", "COMPLETED", "ON_HOLD", "DROPPED"}
+
+WEEKDAY_LABELS = {
+    1: "Понедельник",
+    2: "Вторник",
+    3: "Среда",
+    4: "Четверг",
+    5: "Пятница",
+    6: "Суббота",
+    7: "Воскресенье",
+}
+
+
+class ListStatusPatchRequest(BaseModel):
+    list_status: Literal["NONE", "WATCHING", "PLANNED", "COMPLETED", "ON_HOLD", "DROPPED"]
+    profile_id: str = DEFAULT_WEB_PROFILE
+
+
+class CinemaPlaybackResolveRequest(BaseModel):
+    title_id: str = Field(min_length=1, max_length=64)
+    episode_id: str = Field(min_length=1, max_length=96)
+    studio_name: str | None = None
+    audio_type: Literal["DUB", "SUB", "ORIGINAL"] | None = None
+    max_height: int = Field(default=1080, ge=360, le=1080)
+    profile_id: str = DEFAULT_WEB_PROFILE
+
+
+class CinemaProgressRequest(BaseModel):
+    title_id: str = Field(min_length=1, max_length=64)
+    episode_id: str = Field(min_length=1, max_length=96)
+    position_sec: int = Field(ge=0)
+    duration_sec: int = Field(default=0, ge=0)
+    is_completed: bool = False
+    profile_id: str = DEFAULT_WEB_PROFILE
+
+
+async def _resolve_profile_id(request: Request, profile_id: str) -> str:
+    db = request.app.state.db
+    row = await db.fetchone(
+        "SELECT profile_id FROM profiles WHERE profile_id = ?", (profile_id,)
+    )
+    if row is not None:
+        return str(row["profile_id"])
+    fallback = await db.fetchone(
+        "SELECT profile_id FROM profiles WHERE ui_mode = 'web_full' LIMIT 1"
+    )
+    if fallback is not None:
+        return str(fallback["profile_id"])
+    any_prof = await db.fetchone("SELECT profile_id FROM profiles LIMIT 1")
+    if any_prof is None:
+        raise ApiError(404, "PROFILE_NOT_FOUND", "Профили не найдены")
+    return str(any_prof["profile_id"])
+
+
+def _allow_network_providers(request: Request) -> bool:
+    settings = getattr(request.app.state, "settings", None)
+    return (not getattr(settings, "seed_demo_on_startup", False)) or bool(
+        getattr(request.app.state, "has_injected_http_client", False)
+    )
+
+
+async def _materialize_or_404(request: Request, title_id: str) -> str:
+    db = request.app.state.db
+    mat_id = await materialize_title_if_needed(
+        db,
+        request.app.state.provider_registry,
+        request.app.state.image_cache,
+        getattr(request.app.state, "transient_catalog", None),
+        title_id,
+    )
+    if not mat_id:
+        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
+    return mat_id
+
+
+def _serialize_title_card(row: Any) -> dict[str, Any]:
+    keys = row.keys()
+    cached_cnt = (
+        int(row["cached_episodes_count"])
+        if "cached_episodes_count" in keys and row["cached_episodes_count"] is not None
+        else 0
+    )
+    return {
+        "title_id": str(row["title_id"]),
+        "type": str(row["type"]),
+        "content_kind": str(row["content_kind"]),
+        "title": str(row["title"]),
+        "original_title": row["original_title"],
+        "romaji_title": row["romaji_title"],
+        "year": int(row["year"]),
+        "duration_minutes": int(row["duration_minutes"]),
+        "seasons_count": int(row["seasons_count"]),
+        "country_label": str(row["country_label"]),
+        "genres_label": str(row["genres_label"]),
+        "rating": float(row["rating"]),
+        "short_tagline": str(row["short_tagline"]),
+        "series_status": str(row["series_status"]),
+        "air_day_of_week": row["air_day_of_week"],
+        "poster_url": row["poster_url"],
+        "backdrop_url": row["backdrop_url"],
+        "watch_state": row["watch_state"] if "watch_state" in keys and row["watch_state"] else "UNWATCHED",
+        "web_list_status": (
+            row["web_list_status"]
+            if "web_list_status" in keys and row["web_list_status"]
+            else "NONE"
+        ),
+        "current_episode_id": (
+            row["current_episode_id"] if "current_episode_id" in keys else None
+        ),
+        "new_episode_id": (
+            row["new_episode_id"] if "new_episode_id" in keys else None
+        ),
+        "episodes_count": int(row["episodes_count"]) if "episodes_count" in keys and row["episodes_count"] is not None else 0,
+        "cached_episodes_count": cached_cnt,
+        "is_cached": cached_cnt > 0,
+        "is_materialized": True,
+    }
+
+
+@router.get("/home")
+async def cinema_home(
+    request: Request,
+    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+) -> dict[str, Any]:
+    db = request.app.state.db
+    pid = await _resolve_profile_id(request, profile_id)
+
+    # New episodes shelf: ONLY titles actively followed/watched by this user that received a new episode
+    new_ep_rows = await db.fetchall(
+        """
+        SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
+               e.episode_id AS latest_episode_id, e.season_number AS latest_season,
+               e.episode_number AS latest_episode, e.title AS latest_episode_title,
+               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+               (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
+        FROM profile_title_state pts
+        JOIN titles t ON t.title_id = pts.title_id
+        JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
+        JOIN episodes e ON e.title_id = t.title_id
+          AND e.episode_id = COALESCE(
+              pts.new_episode_id,
+              (SELECT e2.episode_id FROM episodes e2 WHERE e2.title_id = t.title_id ORDER BY e2.season_number DESC, e2.episode_number DESC LIMIT 1)
+          )
+        WHERE pts.profile_id = ?
+          AND pts.watch_state = 'NEW_EPISODE_AVAILABLE'
+        ORDER BY pts.updated_at DESC, e.updated_at DESC
+        LIMIT 12
+        """,
+        (pid,),
+    )
+    new_episodes_shelf = []
+    for r in new_ep_rows:
+        card = _serialize_title_card(r)
+        card.update(
+            {
+                "latest_episode_id": str(r["latest_episode_id"]),
+                "latest_season": int(r["latest_season"]),
+                "latest_episode": int(r["latest_episode"]),
+                "latest_episode_title": str(r["latest_episode_title"]),
+                "is_unseen_new": True,
+            }
+        )
+        new_episodes_shelf.append(card)
+
+    # Continue watching for web profile
+    cw_rows = await db.fetchall(
+        """
+        SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
+               wp.position_sec, wp.duration_sec AS ep_duration_sec,
+               e.season_number, e.episode_number, e.title AS episode_title,
+               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+               (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
+        FROM profile_title_state pts
+        JOIN titles t ON t.title_id = pts.title_id
+        LEFT JOIN episodes e ON e.title_id = t.title_id AND e.episode_id = COALESCE(pts.new_episode_id, pts.current_episode_id)
+        LEFT JOIN watch_progress wp ON wp.profile_id = pts.profile_id AND wp.title_id = t.title_id AND wp.episode_id = e.episode_id
+        WHERE pts.profile_id = ?
+          AND (pts.watch_state IN ('IN_PROGRESS', 'NEW_EPISODE_AVAILABLE') OR pts.web_list_status = 'WATCHING')
+        ORDER BY COALESCE(pts.last_watched_at, pts.updated_at) DESC
+        LIMIT 12
+        """,
+        (pid,),
+    )
+    continue_watching = []
+    for r in cw_rows:
+        card = _serialize_title_card(r)
+        dur = int(r["ep_duration_sec"] or 0)
+        pos = int(r["position_sec"] or 0)
+        card.update(
+            {
+                "position_sec": pos,
+                "duration_sec": dur,
+                "progress_percent": round((pos / dur) * 100, 1) if dur > 0 else 0.0,
+                "season_number": r["season_number"],
+                "episode_number": r["episode_number"],
+                "episode_title": r["episode_title"],
+            }
+        )
+        continue_watching.append(card)
+
+    # Featured spotlight + world rows
+    all_rows = await db.fetchall(
+        """
+        SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
+               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+               (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
+        FROM titles t
+        JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
+        LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
+        ORDER BY t.rating DESC, t.year DESC
+        """,
+        (pid,),
+    )
+    all_cards = [_serialize_title_card(r) for r in all_rows]
+    spotlight = next(
+        (c for c in all_cards if c["content_kind"] in ("ANIME", "DONGHUA", "DORAMA")),
+        all_cards[0] if all_cards else None,
+    )
+
+    # List counts
+    count_rows = await db.fetchall(
+        """
+        SELECT web_list_status, COUNT(*) AS cnt
+        FROM profile_title_state
+        WHERE profile_id = ? AND web_list_status != 'NONE'
+        GROUP BY web_list_status
+        """,
+        (pid,),
+    )
+    list_counts = {st: 0 for st in ("WATCHING", "PLANNED", "COMPLETED", "ON_HOLD", "DROPPED")}
+    for cr in count_rows:
+        st = str(cr["web_list_status"])
+        if st in list_counts:
+            list_counts[st] = int(cr["cnt"])
+
+    worlds = [
+        {
+            "kind": "ANIME",
+            "title": "Аниме",
+            "items": [c for c in all_cards if c["content_kind"] == "ANIME"][:8],
+        },
+        {
+            "kind": "DONGHUA",
+            "title": "Донхуа",
+            "items": [c for c in all_cards if c["content_kind"] == "DONGHUA"][:8],
+        },
+        {
+            "kind": "DORAMA",
+            "title": "Дорамы",
+            "items": [c for c in all_cards if c["content_kind"] == "DORAMA"][:8],
+        },
+        {
+            "kind": "SERIES",
+            "title": "Сериалы",
+            "items": [c for c in all_cards if c["content_kind"] == "SERIES"][:8],
+        },
+        {
+            "kind": "MOVIE",
+            "title": "Фильмы",
+            "items": [c for c in all_cards if c["content_kind"] == "MOVIE"][:8],
+        },
+    ]
+
+    return {
+        "profile_id": pid,
+        "spotlight": spotlight,
+        "new_episodes": new_episodes_shelf,
+        "continue_watching": continue_watching,
+        "list_counts": list_counts,
+        "worlds": [w for w in worlds if w["items"]],
+    }
+
+
+@router.post("/new-episodes/refresh")
+async def refresh_new_episodes_for_watching(request: Request) -> dict[str, Any]:
+    """On-demand check for new episodes strictly across user's actively watched series."""
+    stats = await check_new_episodes_once(
+        request.app.state.db,
+        request.app.state.provider_registry,
+        request.app.state.ws_manager,
+    )
+    return stats
+
+
+@router.get("/search")
+async def cinema_federated_search(
+    request: Request,
+    q: str = Query(..., min_length=2),
+    kind: str = Query(default="ALL"),
+    limit: int = Query(default=48, ge=1, le=120),
+    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+) -> dict[str, Any]:
+    """Federated parallel search across all active sources without persisting search results."""
+    db = request.app.state.db
+    pid = await _resolve_profile_id(request, profile_id)
+    kind_up = kind.strip().upper()
+    if kind_up not in VALID_KINDS:
+        raise ApiError(400, "INVALID_KIND", f"Неподдерживаемый мир контента '{kind}'")
+
+    settings = request.app.state.settings
+    res = await federated_search_titles(
+        db,
+        request.app.state.provider_registry,
+        getattr(request.app.state, "transient_catalog", None),
+        query=q.strip(),
+        profile_id=pid,
+        content_kinds=[kind_up] if kind_up != "ALL" else None,
+        limit=limit,
+        per_provider_limit=12,
+        timeout_sec=getattr(settings, "federated_search_timeout_sec", 3.8),
+        allow_network_providers=_allow_network_providers(request),
+    )
+    return {
+        "profile_id": pid,
+        "query": q.strip(),
+        "total": res["total"],
+        "providers_queried": res["providers_queried"],
+        "provider_statuses": res["provider_statuses"],
+        "items": res["items"],
+    }
+
+
+@router.get("/catalog")
+async def cinema_catalog(
+    request: Request,
+    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+    kind: str = Query(default="ALL"),
+    status: str | None = Query(default=None),
+    year: int | None = Query(default=None),
+    tag: str | None = Query(default=None),
+    list_status: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    sort: Literal["popular", "new", "rating"] = Query(default="popular"),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=24, ge=1, le=120),
+    offset: int | None = Query(default=None, ge=0),
+) -> dict[str, Any]:
+    db = request.app.state.db
+    pid = await _resolve_profile_id(request, profile_id)
+
+    kind_up = kind.strip().upper()
+    if kind_up not in VALID_KINDS:
+        raise ApiError(400, "INVALID_KIND", f"Неподдерживаемый мир контента '{kind}'")
+
+    effective_page = page
+    if offset is not None and page == 1 and offset > 0:
+        effective_page = (offset // max(1, limit)) + 1
+
+    settings = request.app.state.settings
+    year_rows = await db.fetchall("SELECT DISTINCT year FROM titles ORDER BY year DESC")
+    tag_rows = await db.fetchall(
+        "SELECT DISTINCT tag_code FROM title_tags WHERE tag_type = 'TOPIC' ORDER BY tag_code ASC"
+    )
+    db_years = {int(r["year"]) for r in year_rows}
+
+    # Live federated search (lazy: zero SQLite writes)
+    if q and len(q.strip()) >= 2 and not list_status:
+        fed = await federated_search_titles(
+            db,
+            request.app.state.provider_registry,
+            getattr(request.app.state, "transient_catalog", None),
+            query=q.strip(),
+            profile_id=pid,
+            content_kinds=[kind_up] if kind_up != "ALL" else None,
+            limit=max(limit, 48),
+            per_provider_limit=12,
+            timeout_sec=getattr(settings, "federated_search_timeout_sec", 3.8),
+            allow_network_providers=_allow_network_providers(request),
+        )
+        items = fed["items"]
+        if status:
+            st_up = status.strip().upper()
+            items = [c for c in items if str(c["series_status"]).upper() == st_up]
+        if year is not None:
+            items = [c for c in items if int(c["year"]) == year]
+        start_idx = (effective_page - 1) * limit
+        page_items = items[start_idx : start_idx + limit]
+        has_more = (start_idx + limit) < len(items)
+        all_years = sorted(db_years | {int(c["year"]) for c in items if c.get("year")}, reverse=True)
+        return {
+            "profile_id": pid,
+            "page": effective_page,
+            "limit": limit,
+            "total": len(items),
+            "has_more": has_more,
+            "items": page_items,
+            "available_years": all_years,
+            "available_tags": [str(r["tag_code"]) for r in tag_rows],
+            "provider_statuses": fed["provider_statuses"],
+        }
+
+    # User personal lists and topic-filtered views read directly from materialized SQLite
+    if (list_status and list_status.strip().upper() in VALID_LIST_STATUSES and list_status.strip().upper() != "NONE") or tag:
+        clauses: list[str] = ["s.enabled = 1"]
+        params: list[Any] = [pid]
+        if kind_up != "ALL":
+            clauses.append("t.content_kind = ?")
+            params.append(kind_up)
+        if status and status.strip().upper() in ("ONGOING", "COMPLETED", "RELEASED", "ANNOUNCED"):
+            clauses.append("t.series_status = ?")
+            params.append(status.strip().upper())
+        if year is not None:
+            clauses.append("t.year = ?")
+            params.append(year)
+        if tag:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM title_tags tt WHERE tt.title_id = t.title_id AND tt.tag_code = ?)"
+            )
+            params.append(tag.strip().upper())
+        if list_status and list_status.strip().upper() in VALID_LIST_STATUSES and list_status.strip().upper() != "NONE":
+            clauses.append("pts.web_list_status = ?")
+            params.append(list_status.strip().upper())
+        if q and q.strip():
+            clauses.append("t.search_text LIKE ?")
+            params.append(f"%{q.strip().casefold()}%")
+
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        order_sql = {
+            "popular": "t.rating DESC, t.year DESC, t.title ASC",
+            "new": "t.year DESC, t.rating DESC, t.title ASC",
+            "rating": "t.rating DESC, t.title ASC",
+        }[sort]
+
+        count_row = await db.fetchone(
+            f"""
+            SELECT COUNT(*) AS cnt
+            FROM titles t
+            JOIN sources s ON s.source_id = t.source_id
+            LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
+            {where_sql}
+            """,
+            params,
+        )
+        total = int(count_row["cnt"]) if count_row else 0
+        sql_offset = offset if offset is not None else (effective_page - 1) * limit
+        rows = await db.fetchall(
+            f"""
+            SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
+                   (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+                   (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
+            FROM titles t
+            JOIN sources s ON s.source_id = t.source_id
+            LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
+            {where_sql}
+            ORDER BY {order_sql}
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, sql_offset],
+        )
+        return {
+            "profile_id": pid,
+            "page": effective_page,
+            "limit": limit,
+            "total": total,
+            "has_more": (sql_offset + limit) < total,
+            "items": [_serialize_title_card(r) for r in rows],
+            "available_years": sorted(db_years, reverse=True),
+            "available_tags": [str(r["tag_code"]) for r in tag_rows],
+        }
+
+    # Paged live federated catalog (lazy: no SQLite writes on browse)
+    live_page = await federated_fetch_catalog_page(
+        db,
+        request.app.state.provider_registry,
+        getattr(request.app.state, "transient_catalog", None),
+        profile_id=pid,
+        kind=kind_up,
+        page=effective_page,
+        limit=limit,
+        status_filter=status,
+        year=year,
+        sort=sort,
+        timeout_sec=getattr(settings, "federated_search_timeout_sec", 3.8),
+        allow_network_providers=_allow_network_providers(request),
+    )
+    all_years = sorted(
+        db_years | {int(c["year"]) for c in live_page["items"] if c.get("year")},
+        reverse=True,
+    )
+    return {
+        "profile_id": pid,
+        "page": live_page["page"],
+        "limit": live_page["limit"],
+        "total": live_page["total"],
+        "has_more": live_page["has_more"],
+        "items": live_page["items"],
+        "available_years": all_years,
+        "available_tags": [str(r["tag_code"]) for r in tag_rows],
+        "providers_queried": live_page["providers_queried"],
+    }
+
+
+@router.get("/calendar")
+async def cinema_calendar(
+    request: Request,
+    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+) -> dict[str, Any]:
+    db = request.app.state.db
+    pid = await _resolve_profile_id(request, profile_id)
+
+    ongoing_rows = await db.fetchall(
+        """
+        SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
+               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
+        FROM titles t
+        JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
+        LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
+        WHERE t.series_status = 'ONGOING'
+        ORDER BY COALESCE(t.air_day_of_week, 99) ASC, t.rating DESC
+        """,
+        (pid,),
+    )
+
+    days_map: dict[int, list[dict[str, Any]]] = {d: [] for d in range(1, 8)}
+    unscheduled: list[dict[str, Any]] = []
+    for r in ongoing_rows:
+        card = _serialize_title_card(r)
+        dow = r["air_day_of_week"]
+        if dow is not None and 1 <= int(dow) <= 7:
+            days_map[int(dow)].append(card)
+        else:
+            unscheduled.append(card)
+
+    new_ep_rows = await db.fetchall(
+        """
+        SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
+               e.episode_id AS latest_episode_id, e.season_number AS latest_season,
+               e.episode_number AS latest_episode, e.title AS latest_episode_title,
+               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
+        FROM titles t
+        JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
+        LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
+        JOIN episodes e ON e.title_id = t.title_id
+          AND e.episode_id = COALESCE(
+              pts.new_episode_id,
+              (SELECT e2.episode_id FROM episodes e2 WHERE e2.title_id = t.title_id ORDER BY e2.season_number DESC, e2.episode_number DESC LIMIT 1)
+          )
+        WHERE pts.watch_state = 'NEW_EPISODE_AVAILABLE' OR t.series_status = 'ONGOING'
+        ORDER BY CASE WHEN pts.watch_state = 'NEW_EPISODE_AVAILABLE' THEN 0 ELSE 1 END,
+                 e.updated_at DESC
+        LIMIT 12
+        """,
+        (pid,),
+    )
+    new_episodes = []
+    for r in new_ep_rows:
+        card = _serialize_title_card(r)
+        card.update(
+            {
+                "latest_episode_id": str(r["latest_episode_id"]),
+                "latest_season": int(r["latest_season"]),
+                "latest_episode": int(r["latest_episode"]),
+                "latest_episode_title": str(r["latest_episode_title"]),
+                "is_unseen_new": str(r["watch_state"] or "") == "NEW_EPISODE_AVAILABLE",
+            }
+        )
+        new_episodes.append(card)
+
+    return {
+        "profile_id": pid,
+        "days": [
+            {
+                "day_of_week": d,
+                "label": WEEKDAY_LABELS[d],
+                "items": days_map[d],
+            }
+            for d in range(1, 8)
+        ],
+        "unscheduled": unscheduled,
+        "new_episodes": new_episodes,
+    }
+
+
+@router.get("/titles/{title_id}")
+async def cinema_title_detail(
+    title_id: str,
+    request: Request,
+    profile_id: str = Query(default=DEFAULT_WEB_PROFILE),
+) -> dict[str, Any]:
+    db = request.app.state.db
+    pid = await _resolve_profile_id(request, profile_id)
+    title_id = await _materialize_or_404(request, title_id)
+
+    title_row = await db.fetchone(
+        """
+        SELECT t.*, pts.watch_state, pts.web_list_status, pts.user_rating,
+               pts.current_episode_id, pts.new_episode_id,
+               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+               (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
+        FROM titles t
+        LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
+        WHERE t.title_id = ?
+        """,
+        (pid, title_id),
+    )
+    if title_row is None:
+        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
+
+    ep_rows = await db.fetchall(
+        """
+        SELECT e.*, wp.position_sec, wp.is_completed,
+               ce.status AS cache_status, ce.size_bytes AS cache_size_bytes,
+               ce.total_bytes AS cache_total_bytes, ce.error_message AS cache_error
+        FROM episodes e
+        LEFT JOIN watch_progress wp
+          ON wp.profile_id = ? AND wp.title_id = e.title_id AND wp.episode_id = e.episode_id
+        LEFT JOIN cached_episodes ce ON ce.episode_id = e.episode_id
+        WHERE e.title_id = ?
+        ORDER BY e.season_number ASC, e.episode_number ASC
+        """,
+        (pid, title_id),
+    )
+
+    pref_row = await db.fetchone(
+        """
+        SELECT studio_name, audio_type, priority_score
+        FROM profile_voiceover_prefs
+        WHERE profile_id = ? AND content_kind = ?
+        ORDER BY priority_score DESC, updated_at DESC
+        LIMIT 1
+        """,
+        (pid, str(title_row["content_kind"])),
+    )
+
+    tag_rows = await db.fetchall(
+        "SELECT tag_type, tag_code FROM title_tags WHERE title_id = ? ORDER BY tag_type, tag_code",
+        (title_id,),
+    )
+
+    seasons_map: dict[int, list[dict[str, Any]]] = {}
+    all_studios: list[dict[str, str]] = []
+    seen_studios: set[tuple[str, str]] = set()
+
+    for er in ep_rows:
+        try:
+            audio_tracks = json.loads(str(er["available_audio_json"]))
+        except Exception:
+            audio_tracks = []
+        for tr in audio_tracks:
+            key = (str(tr.get("studio_name") or ""), str(tr.get("audio_type") or "DUB"))
+            if key[0] and key not in seen_studios:
+                seen_studios.add(key)
+                all_studios.append(
+                    {
+                        "studio_name": key[0],
+                        "audio_label": str(tr.get("audio_label") or key[0]),
+                        "audio_type": key[1],
+                        "lang": str(tr.get("lang") or "ru"),
+                    }
+                )
+        s_num = int(er["season_number"])
+        c_status = str(er["cache_status"]) if er["cache_status"] else "NONE"
+        c_sz = int(er["cache_size_bytes"] or 0)
+        c_tot = int(er["cache_total_bytes"] or 0)
+        c_pct = 100 if c_status == "READY" else (min(99, int((c_sz * 100) / c_tot)) if c_tot > 0 else 0)
+        seasons_map.setdefault(s_num, []).append(
+            {
+                "episode_id": str(er["episode_id"]),
+                "season_number": s_num,
+                "episode_number": int(er["episode_number"]),
+                "title": str(er["title"]),
+                "subtitle": er["subtitle"],
+                "duration_sec": int(er["duration_sec"] or 0),
+                "intro_start_sec": er["intro_start_sec"],
+                "intro_end_sec": er["intro_end_sec"],
+                "credits_start_sec": er["credits_start_sec"],
+                "air_date": er["air_date"],
+                "position_sec": int(er["position_sec"] or 0),
+                "is_completed": bool(er["is_completed"] or 0),
+                "available_audio": audio_tracks,
+                "cache_status": c_status,
+                "cache_progress_percent": c_pct,
+                "cache_size_bytes": c_sz,
+                "cache_error": er["cache_error"],
+            }
+        )
+
+    card = _serialize_title_card(title_row)
+    card.update(
+        {
+            "short_description": str(title_row["short_description"]),
+            "cast_text": str(title_row["cast_text"]),
+            "user_rating": title_row["user_rating"],
+            "tags": [{"type": str(t["tag_type"]), "code": str(t["tag_code"])} for t in tag_rows],
+            "available_studios": all_studios,
+            "preferred_studio": (
+                {
+                    "studio_name": str(pref_row["studio_name"]),
+                    "audio_type": str(pref_row["audio_type"]),
+                }
+                if pref_row
+                else None
+            ),
+            "seasons": [
+                {"season_number": s, "episodes": eps}
+                for s, eps in sorted(seasons_map.items())
+            ],
+        }
+    )
+    return card
+
+
+@router.patch("/titles/{title_id}/list")
+async def update_title_list_status(
+    title_id: str,
+    body: ListStatusPatchRequest,
+    request: Request,
+) -> dict[str, Any]:
+    db = request.app.state.db
+    pid = await _resolve_profile_id(request, body.profile_id)
+    title_id = await _materialize_or_404(request, title_id)
+
+    title = await db.fetchone(
+        "SELECT title_id FROM titles WHERE title_id = ?", (title_id,)
+    )
+    if title is None:
+        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
+
+    now_str = now_iso()
+    mapped_watch_state = {
+        "NONE": "UNWATCHED",
+        "PLANNED": "UNWATCHED",
+        "WATCHING": "IN_PROGRESS",
+        "ON_HOLD": "IN_PROGRESS",
+        "COMPLETED": "WATCHED",
+        "DROPPED": "DROPPED",
+    }[body.list_status]
+
+    await db.execute(
+        """
+        INSERT INTO profile_title_state (
+            profile_id, title_id, watch_state, web_list_status, updated_at
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(profile_id, title_id) DO UPDATE SET
+            web_list_status = excluded.web_list_status,
+            watch_state = CASE
+                WHEN excluded.web_list_status IN ('COMPLETED', 'DROPPED') THEN excluded.watch_state
+                WHEN profile_title_state.watch_state = 'UNWATCHED' AND excluded.web_list_status = 'WATCHING' THEN 'IN_PROGRESS'
+                ELSE profile_title_state.watch_state
+            END,
+            updated_at = excluded.updated_at
+        """,
+        (pid, title_id, mapped_watch_state, body.list_status, now_str),
+    )
+
+    return {
+        "profile_id": pid,
+        "title_id": title_id,
+        "web_list_status": body.list_status,
+    }
+
+
+@router.post("/playback/resolve")
+async def cinema_resolve_playback(
+    body: CinemaPlaybackResolveRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Resolve stream via PlaybackService waterfall with studio/audio_type persistence."""
+    db = request.app.state.db
+    registry = request.app.state.provider_registry
+    settings = request.app.state.settings
+    pid = await _resolve_profile_id(request, body.profile_id)
+    resolved_title_id = await _materialize_or_404(request, body.title_id)
+    body = body.model_copy(update={"title_id": resolved_title_id})
+
+    title_row = await db.fetchone(
+        "SELECT title_id, content_kind FROM titles WHERE title_id = ?",
+        (body.title_id,),
+    )
+    if title_row is None:
+        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{body.title_id}' не найден")
+
+    ep_check = await db.fetchone(
+        "SELECT available_audio_json FROM episodes WHERE title_id = ? AND episode_id = ?",
+        (body.title_id, body.episode_id),
+    )
+    if ep_check is None:
+        raise ApiError(404, "EPISODE_NOT_FOUND", f"Серия '{body.episode_id}' не найдена")
+
+    content_kind = str(title_row["content_kind"])
+    now = utc_now()
+    now_str = to_iso_utc(now)
+    assert now_str is not None
+
+    try:
+        available_audio = json.loads(str(ep_check["available_audio_json"]))
+    except Exception:
+        available_audio = []
+
+    preferred_override: list[str] | None = None
+    chosen_audio_type = body.audio_type
+    if body.studio_name:
+        sname = body.studio_name.strip()
+        if not chosen_audio_type:
+            match_tr = next(
+                (t for t in available_audio if str(t.get("studio_name")) == sname),
+                None,
+            )
+            chosen_audio_type = str(match_tr.get("audio_type") or "DUB") if match_tr else "DUB"
+        max_row = await db.fetchone(
+            """
+            SELECT MAX(priority_score) AS mx
+            FROM profile_voiceover_prefs
+            WHERE profile_id = ? AND content_kind = ?
+            """,
+            (pid, content_kind),
+        )
+        new_score = max(10.0, float(max_row["mx"] or 0.0) + 5.0)
+        await db.execute(
+            """
+            INSERT INTO profile_voiceover_prefs (
+                profile_id, content_kind, studio_name, audio_type, priority_score, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(profile_id, content_kind, studio_name, audio_type) DO UPDATE SET
+                priority_score = excluded.priority_score,
+                updated_at = excluded.updated_at
+            """,
+            (pid, content_kind, sname, chosen_audio_type, new_score, now_str),
+        )
+        preferred_override = [sname]
+
+    bundle = await PlaybackService.resolve_stream_chain(
+        db,
+        registry,
+        settings,
+        profile_id=pid,
+        title_id=body.title_id,
+        episode_id=body.episode_id,
+        max_height=body.max_height,
+        capabilities={},
+        preferred_voiceovers=preferred_override,
+    )
+    title_full = bundle["title_row"]
+    ep_row = bundle["ep_row"]
+    resolved = bundle["resolved"]
+    stream_id = bundle["stream_id"]
+
+    prog = await db.fetchone(
+        """
+        SELECT position_sec, is_completed
+        FROM watch_progress
+        WHERE profile_id = ? AND title_id = ? AND episode_id = ?
+        """,
+        (pid, body.title_id, body.episode_id),
+    )
+    resume_sec = int(prog["position_sec"]) if (prog and int(prog["is_completed"]) == 0) else 0
+
+    s_num = int(ep_row["season_number"])
+    e_num = int(ep_row["episode_number"])
+    next_ep = await db.fetchone(
+        """
+        SELECT episode_id, season_number, episode_number, title
+        FROM episodes
+        WHERE title_id = ?
+          AND ((season_number = ? AND episode_number > ?) OR season_number > ?)
+        ORDER BY season_number ASC, episode_number ASC
+        LIMIT 1
+        """,
+        (body.title_id, s_num, e_num, s_num),
+    )
+    prev_ep = await db.fetchone(
+        """
+        SELECT episode_id, season_number, episode_number, title
+        FROM episodes
+        WHERE title_id = ?
+          AND ((season_number = ? AND episode_number < ?) OR season_number < ?)
+        ORDER BY season_number DESC, episode_number DESC
+        LIMIT 1
+        """,
+        (body.title_id, s_num, e_num, s_num),
+    )
+
+    return {
+        "stream_id": stream_id,
+        "title_id": body.title_id,
+        "episode_id": body.episode_id,
+        "display_title": str(title_full["title"]),
+        "display_subtitle": (
+            str(title_full["year"])
+            if str(title_full["type"]) == "MOVIE"
+            else f"Сезон {s_num} · Серия {e_num}"
+        ),
+        "stream_url": bundle["stream_url"],
+        "fallback_url": bundle["fallback_url"],
+        "format": resolved.format,
+        "resolution_height": resolved.resolution_height,
+        "audio_label": resolved.audio_label,
+        "selected_studio": resolved.studio_name,
+        "selected_audio_type": resolved.audio_type,
+        "available_audio": available_audio,
+        "subtitles": getattr(resolved, "subtitles", []) or [],
+        "is_cached": bool(bundle.get("is_cached", False)),
+        "duration_sec": int(ep_row["duration_sec"] or 0),
+        "resume_position_sec": resume_sec,
+        "intro_start_sec": ep_row["intro_start_sec"],
+        "intro_end_sec": ep_row["intro_end_sec"],
+        "credits_start_sec": ep_row["credits_start_sec"],
+        "next_episode": dict(next_ep) if next_ep else None,
+        "prev_episode": dict(prev_ep) if prev_ep else None,
+        "expires_at": bundle["expires_str"],
+    }
+
+
+@router.post("/progress")
+async def cinema_save_progress(
+    body: CinemaProgressRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Save web player playback progress to shared watch_progress table (source='WEB_CLIENT')."""
+    db = request.app.state.db
+    settings = request.app.state.settings
+    pid = await _resolve_profile_id(request, body.profile_id)
+
+    ep = await db.fetchone(
+        "SELECT season_number, episode_number, duration_sec FROM episodes WHERE title_id = ? AND episode_id = ?",
+        (body.title_id, body.episode_id),
+    )
+    if ep is None:
+        raise ApiError(404, "EPISODE_NOT_FOUND", "Серия или тайтл не найдены")
+
+    prev_prog = await db.fetchone(
+        "SELECT is_completed FROM watch_progress WHERE profile_id = ? AND title_id = ? AND episode_id = ?",
+        (pid, body.title_id, body.episode_id),
+    )
+    was_completed = bool(prev_prog and int(prev_prog["is_completed"]) == 1)
+
+    now_str = now_iso()
+    dur = body.duration_sec or int(ep["duration_sec"] or 0)
+    threshold_ratio = max(0.5, min(0.99, getattr(settings, "web_completion_threshold_percent", 85) / 100.0))
+    completed = body.is_completed or (dur > 0 and body.position_sec >= int(dur * threshold_ratio))
+
+    await db.execute(
+        """
+        INSERT INTO watch_progress (
+            profile_id, title_id, episode_id, season_number, episode_number,
+            position_sec, duration_sec, is_completed, is_rewatch, source,
+            updated_at, server_received_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'WEB_CLIENT', ?, ?)
+        ON CONFLICT(profile_id, title_id, episode_id) DO UPDATE SET
+            position_sec = excluded.position_sec,
+            duration_sec = excluded.duration_sec,
+            is_completed = CASE WHEN watch_progress.is_completed = 1 THEN 1 ELSE excluded.is_completed END,
+            source = 'WEB_CLIENT',
+            updated_at = excluded.updated_at,
+            server_received_at = excluded.server_received_at
+        """,
+        (
+            pid,
+            body.title_id,
+            body.episode_id,
+            int(ep["season_number"]),
+            int(ep["episode_number"]),
+            body.position_sec,
+            dur,
+            1 if (completed or was_completed) else 0,
+            now_str,
+            now_str,
+        ),
+    )
+
+    if completed and not was_completed:
+        await apply_title_event_delta(
+            db,
+            pid,
+            body.title_id,
+            1.0,
+            half_life_days=getattr(settings, "decay_half_life_days", 35.0),
+        )
+
+    if completed or was_completed:
+        try:
+            await db.execute(
+                """
+                UPDATE cached_episodes
+                SET watched_at = COALESCE(watched_at, ?), updated_at = ?
+                WHERE episode_id = ? AND status = 'READY'
+                """,
+                (now_str, now_str, body.episode_id),
+            )
+        except Exception:
+            pass
+
+    await db.execute(
+        """
+        INSERT INTO profile_title_state (
+            profile_id, title_id, watch_state, web_list_status,
+            current_episode_id, last_watched_at, updated_at
+        ) VALUES (?, ?, 'IN_PROGRESS', 'WATCHING', ?, ?, ?)
+        ON CONFLICT(profile_id, title_id) DO UPDATE SET
+            watch_state = CASE WHEN profile_title_state.watch_state = 'UNWATCHED' THEN 'IN_PROGRESS' ELSE profile_title_state.watch_state END,
+            web_list_status = CASE WHEN profile_title_state.web_list_status = 'NONE' THEN 'WATCHING' ELSE profile_title_state.web_list_status END,
+            current_episode_id = excluded.current_episode_id,
+            last_watched_at = excluded.last_watched_at,
+            updated_at = excluded.updated_at
+        """,
+        (pid, body.title_id, body.episode_id, now_str, now_str),
+    )
+
+    return {
+        "saved": True,
+        "profile_id": pid,
+        "title_id": body.title_id,
+        "episode_id": body.episode_id,
+        "position_sec": body.position_sec,
+        "is_completed": completed,
+        "source": "WEB_CLIENT",
+    }

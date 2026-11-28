@@ -1,0 +1,384 @@
+"""Abstract BaseMediaProvider interface, normalized DTOs, and shared codec/audio helpers."""
+from __future__ import annotations
+
+import hashlib
+import re
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import httpx
+
+MAX_CATALOG_BATCH_LIMIT = 25
+
+
+def clamp_catalog_limit(limit: int | None, default: int = MAX_CATALOG_BATCH_LIMIT) -> int:
+    """Strictly bound per-sync batch sizes to protect 384 MB RAM on ARM64."""
+    try:
+        val = int(limit) if limit is not None else default
+    except (TypeError, ValueError):
+        val = default
+    return max(1, min(val, MAX_CATALOG_BATCH_LIMIT))
+
+
+def make_safe_title_id(prefix: str, raw_key: str) -> str:
+    """Build a deterministic URL/API-safe title_id strictly within 64 chars."""
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw_key or "").strip()).strip("_")
+    if not slug:
+        slug = hashlib.sha1(repr(raw_key).encode("utf-8")).hexdigest()[:12]
+    candidate = f"{prefix}{slug}"
+    if len(candidate) <= 56:
+        return candidate
+    digest = hashlib.sha1(f"{prefix}{raw_key}".encode("utf-8")).hexdigest()[:8]
+    keep = max(8, 56 - len(prefix) - 9)
+    return f"{prefix}{slug[:keep]}_{digest}"
+
+_INCOMPATIBLE_CODEC_RE = re.compile(
+    r"(?<![a-z0-9])(hevc|x265|h\.?265|10[\s._\-]?bit|10bit|hi10p?|hdr10?\+?|dolby[\s._\-]?vision|dovi|dv|av1|vp0?9)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_RES_4K_RE = re.compile(r"(?<![a-z0-9])(2160p?|4k|uhd)(?![a-z0-9])", re.IGNORECASE)
+_H264_RE = re.compile(r"(?<![a-z0-9])(h\.?264|x264|avc1?)(?![a-z0-9])", re.IGNORECASE)
+_RU_AUDIO_RE = re.compile(
+    r"(?<![a-zа-яё0-9])(rus|ru|dub|mvo|dvo|avo|lostfilm|hdrezka|rhs|anilibria|aniliberty|anidub|animedia|kodik|jaskier|newstudio|baibako|alexfilm|kubik)(?![a-zа-яё0-9])|"
+    r"(рус|дубляж|многоголос|закадр|озвучк)",
+    re.IGNORECASE,
+)
+_CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
+
+
+class ProviderError(Exception):
+    """Base error raised by content/video providers."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "PROVIDER_ERROR",
+        status_code: int | None = None,
+        retryable: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status_code = status_code
+        self.retryable = retryable
+
+
+class StreamNotFoundError(ProviderError):
+    def __init__(self, message: str = "No matching stream found", **kwargs: Any) -> None:
+        super().__init__(message, code="STREAM_NOT_FOUND", retryable=False, **kwargs)
+
+
+class IncompatibleCodecError(ProviderError):
+    def __init__(
+        self,
+        message: str = "Only incompatible codecs (e.g. HEVC/HDR/4K) available for this device",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(message, code="INCOMPATIBLE_CODEC", retryable=False, **kwargs)
+
+
+def is_tv_incompatible_release(text: str, *, max_height: int = 1080) -> bool:
+    """Reject HEVC/x265/10-bit/HDR/DolbyVision/AV1/VP9 and 4K when capped at <= 1080p."""
+    if not text:
+        return False
+    if _INCOMPATIBLE_CODEC_RE.search(text):
+        return True
+    if max_height <= 1080 and _RES_4K_RE.search(text):
+        return True
+    return False
+
+
+def extract_resolution_height(text: str, default: int = 720) -> int:
+    low = (text or "").lower()
+    if "2160" in low or "4k" in low or "uhd" in low:
+        return 2160
+    if "1080" in low or "fhd" in low or "bdrip" in low:
+        return 1080
+    if "720" in low or "hd" in low:
+        return 720
+    if "480" in low or "sd" in low:
+        return 480
+    if "360" in low:
+        return 360
+    return default
+
+
+def has_h264_codec_marker(text: str) -> bool:
+    return bool(text and _H264_RE.search(text))
+
+
+def has_russian_audio_marker(
+    text: str, voices: list[str] | None = None
+) -> bool:
+    if voices:
+        joined = " ".join(str(v) for v in voices if v)
+        if _CYRILLIC_RE.search(joined) or _RU_AUDIO_RE.search(joined):
+            return True
+    return bool(text and _RU_AUDIO_RE.search(text))
+
+
+def detect_audio_metadata(
+    text: str,
+    *,
+    voices: list[str] | None = None,
+    preferred: list[str] | None = None,
+    default_studio: str = "Русская озвучка",
+) -> tuple[str, str, Literal["DUB", "SUB", "ORIGINAL"]]:
+    low = (text or "").lower()
+    audio_type: Literal["DUB", "SUB", "ORIGINAL"] = "DUB"
+    if "sub" in low or "субтитр" in low:
+        audio_type = "SUB"
+    elif "orig" in low or "оригинал" in low:
+        audio_type = "ORIGINAL"
+
+    if preferred and voices:
+        for pref in preferred:
+            pref_low = pref.casefold()
+            for v in voices:
+                if pref_low in str(v).casefold():
+                    studio = str(v).strip()
+                    return studio, studio, audio_type
+
+    if voices:
+        studio = str(voices[0]).strip()
+        if studio:
+            return studio, studio, audio_type
+
+    if preferred:
+        for pref in preferred:
+            if pref.casefold() in (text or "").casefold():
+                return pref, pref, audio_type
+
+    return default_studio, default_studio, audio_type
+
+
+@dataclass
+class AudioTrackDTO:
+    studio_name: str
+    audio_label: str
+    audio_type: Literal["DUB", "SUB", "ORIGINAL"] = "DUB"
+    language: str = "ru"
+
+
+@dataclass
+class EpisodeDTO:
+    episode_id: str
+    season_number: int
+    episode_number: int
+    title: str
+    subtitle: str | None
+    duration_sec: int
+    external_episode_id: str
+    credits_start_sec: int | None = None
+    intro_start_sec: int | None = None
+    intro_end_sec: int | None = None
+    air_date: str | None = None
+    available_audio: list[AudioTrackDTO] = field(default_factory=list)
+    subtitles: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class MediaTitleDTO:
+    title_id: str
+    external_id: str
+    type: Literal["MOVIE", "SERIES"]
+    content_kind: Literal["MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"]
+    title: str
+    year: int
+    duration_minutes: int
+    seasons_count: int
+    country_label: str
+    genres_label: str
+    rating: float
+    short_tagline: str
+    short_description: str
+    original_title: str | None = None
+    romaji_title: str | None = None
+    cast_text: str = ""
+    series_status: Literal["RELEASED", "ONGOING", "COMPLETED", "ANNOUNCED"] = "COMPLETED"
+    air_day_of_week: int | None = None
+    next_episode_at: str | None = None
+    poster_source_url: str | None = None
+    backdrop_source_url: str | None = None
+    palette_rgb: tuple[int, int, int] = (44, 62, 80)
+    is_calibration_blitz: bool = False
+    blitz_short_line: str | None = None
+    tags: list[tuple[str, str]] = field(default_factory=list)
+    episodes: list[EpisodeDTO] = field(default_factory=list)
+    external_ids: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class TitleExternalIdsDTO:
+    title_id: str
+    tmdb_id: int | None = None
+    tmdb_media_type: str | None = None
+    imdb_id: str | None = None
+    kp_id: int | None = None
+    shikimori_id: str | None = None
+    aniliberty_alias: str | None = None
+    rezka_url: str | None = None
+
+
+@dataclass
+class PlaybackContextDTO:
+    title_id: str
+    episode_id: str
+    title: str
+    original_title: str | None = None
+    romaji_title: str | None = None
+    year: int = 0
+    content_type: Literal["MOVIE", "SERIES"] = "MOVIE"
+    content_kind: str = "MOVIE"
+    season_number: int = 0
+    episode_number: int = 0
+    title_source_id: str = ""
+    external_id: str = ""
+    external_episode_id: str = ""
+    ui_mode: Literal["senior_tv", "web_full"] = "senior_tv"
+    require_tv_compatible: bool = True
+    max_height: int = 1080
+    preferred_voiceovers: list[str] = field(default_factory=list)
+    external_ids: TitleExternalIdsDTO | None = None
+    source_id: str = ""
+    source_base_url: str | None = None
+    source_config: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ResolvedStreamDTO:
+    upstream_url: str
+    fallback_upstream_url: str | None
+    format: Literal["HLS", "MP4"]
+    resolution_height: int
+    audio_label: str
+    studio_name: str
+    audio_type: Literal["DUB", "SUB", "ORIGINAL"]
+    http_headers: dict[str, str] = field(default_factory=dict)
+    use_proxy: bool = False
+    needs_codec_filter: bool = False
+    intro_start_sec: int | None = None
+    intro_end_sec: int | None = None
+    credits_start_sec: int | None = None
+    external_id_updates: dict[str, Any] = field(default_factory=dict)
+    subtitles: list[dict[str, str]] = field(default_factory=list)
+
+
+class BaseMediaProvider(ABC):
+    """Plugin interface for all Beacon Media sources."""
+
+    provider_key: str
+    display_name: str
+    is_metadata_only: bool = False
+
+    def __init__(self, http_client: httpx.AsyncClient | None = None) -> None:
+        self.http_client = http_client
+
+    def set_http_client(self, http_client: httpx.AsyncClient | None) -> None:
+        self.http_client = http_client
+
+    def _require_http_client(self) -> httpx.AsyncClient:
+        if self.http_client is not None:
+            return self.http_client
+        return httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0), follow_redirects=True)
+
+    async def fetch_collections(self) -> list[MediaTitleDTO]:
+        """Return titles and episodes for initial or periodic catalog sync."""
+        return []
+
+    async def search(self, query: str) -> list[MediaTitleDTO]:
+        """Search provider catalog by query string."""
+        return []
+
+    async def get_title_details(self, external_id: str) -> MediaTitleDTO | None:
+        """Fetch detailed metadata for a specific external title ID."""
+        return None
+
+    async def get_episodes(self, external_id: str, season: int) -> list[EpisodeDTO]:
+        """Fetch episodes for a given external title ID and season number."""
+        return []
+
+    async def fetch_catalog(
+        self,
+        content_kind: str | None = None,
+        limit: int = MAX_CATALOG_BATCH_LIMIT,
+        *,
+        page: int = 1,
+        base_url: str | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> list[MediaTitleDTO]:
+        """Fetch up to 25 fresh catalog cards for the given content kind and page."""
+        return []
+
+    async def search_catalog(
+        self,
+        query: str,
+        content_kind: str | None = None,
+        *,
+        limit: int = MAX_CATALOG_BATCH_LIMIT,
+        base_url: str | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> list[MediaTitleDTO]:
+        """Search provider catalog live for cards matching query and optional kind."""
+        return []
+
+    @abstractmethod
+    async def resolve_stream(
+        self,
+        external_episode_id: str,
+        max_height: int = 1080,
+        preferred_voiceovers: list[str] | None = None,
+    ) -> ResolvedStreamDTO:
+        """Resolve an H.264 8-bit SDR + AAC 2.0 stream URL and fallback."""
+
+    async def resolve_for_title(self, ctx: PlaybackContextDTO) -> ResolvedStreamDTO:
+        """Extended resolution using full title/external_ids/source config context."""
+        return await self.resolve_stream(
+            external_episode_id=ctx.external_episode_id,
+            max_height=ctx.max_height,
+            preferred_voiceovers=ctx.preferred_voiceovers or None,
+        )
+
+    async def test_connection(
+        self,
+        base_url: str | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Lightweight health/connectivity probe for the Curator Sources tab."""
+        return {
+            "ok": True,
+            "provider_key": self.provider_key,
+            "message": f"{self.display_name} готов к работе",
+        }
+
+    async def handle_http_auth_error(
+        self,
+        db: object,
+        *,
+        source_id: str,
+        secret_name: str,
+        status_code: int,
+        detail: str = "",
+    ) -> bool:
+        """Mark source cookies EXPIRED and notify Beacon when upstream returns 401/403."""
+        if status_code not in (401, 403):
+            return False
+        from app.core.beacon_bridge import beacon_bridge
+        from app.core.time_utils import now_iso
+
+        note = detail or f"Upstream returned HTTP {status_code} for {self.display_name}"
+        beacon_bridge.cookies_expired(secret_name, note=note)
+        if hasattr(db, "execute"):
+            await db.execute(  # type: ignore[attr-defined]
+                """
+                UPDATE sources
+                SET cookies_status = 'EXPIRED',
+                    last_error = ?,
+                    updated_at = ?
+                WHERE source_id = ?
+                """,
+                (note, now_iso(), source_id),
+            )
+        return True

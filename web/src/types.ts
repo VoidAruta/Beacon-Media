@@ -1,0 +1,417 @@
+export type ContentKind = 'MOVIE' | 'SERIES' | 'ANIME' | 'DONGHUA' | 'DORAMA';
+export type WebListStatus = 'NONE' | 'WATCHING' | 'PLANNED' | 'COMPLETED' | 'ON_HOLD' | 'DROPPED';
+export type CuratorTab = 'remote' | 'profile' | 'tv' | 'sources';
+
+export interface AuthStatus {
+  pin_required: boolean;
+  authenticated: boolean;
+}
+
+export interface AudioTrack {
+  studio_name: string;
+  audio_label: string;
+  audio_type: 'DUB' | 'SUB' | 'ORIGINAL';
+  lang?: string;
+}
+
+export interface TitleCard {
+  title_id: string;
+  type: 'MOVIE' | 'SERIES';
+  content_kind: ContentKind;
+  title: string;
+  original_title?: string | null;
+  romaji_title?: string | null;
+  year: number;
+  duration_minutes: number;
+  seasons_count: number;
+  country_label: string;
+  genres_label: string;
+  rating: number;
+  short_tagline: string;
+  series_status: string;
+  air_day_of_week?: number | null;
+  poster_url?: string | null;
+  backdrop_url?: string | null;
+  watch_state: string;
+  web_list_status: WebListStatus;
+  current_episode_id?: string | null;
+  new_episode_id?: string | null;
+  episodes_count: number;
+  position_sec?: number;
+  duration_sec?: number;
+  progress_percent?: number;
+  season_number?: number | null;
+  episode_number?: number | null;
+  episode_title?: string | null;
+  latest_episode_id?: string;
+  latest_season?: number;
+  latest_episode?: number;
+  latest_episode_title?: string;
+  is_unseen_new?: boolean;
+  is_cached?: boolean;
+  cached_episodes_count?: number;
+  is_materialized?: boolean;
+  sources?: Array<{
+    source_id: string;
+    provider_key: string;
+    source_name: string;
+    external_id: string;
+  }>;
+  available_voiceovers?: string[];
+}
+
+export interface SubtitleTrack {
+  id: string;
+  label: string;
+  lang: string;
+  url: string;
+  format: 'vtt' | 'srt';
+}
+
+export interface EpisodeItem {
+  episode_id: string;
+  season_number: number;
+  episode_number: number;
+  title: string;
+  subtitle?: string | null;
+  duration_sec: number;
+  intro_start_sec?: number | null;
+  intro_end_sec?: number | null;
+  credits_start_sec?: number | null;
+  air_date?: string | null;
+  position_sec: number;
+  is_completed: boolean;
+  available_audio: AudioTrack[];
+  cache_status?: 'NONE' | 'QUEUED' | 'DOWNLOADING' | 'READY' | 'ERROR';
+  cache_progress_percent?: number;
+  cache_size_bytes?: number;
+  cache_error?: string | null;
+}
+
+export interface TitleDetail extends TitleCard {
+  short_description: string;
+  cast_text: string;
+  user_rating?: string | null;
+  tags: Array<{ type: string; code: string }>;
+  available_studios: AudioTrack[];
+  preferred_studio?: { studio_name: string; audio_type: 'DUB' | 'SUB' | 'ORIGINAL' } | null;
+  seasons: Array<{
+    season_number: number;
+    episodes: EpisodeItem[];
+  }>;
+}
+
+export interface CinemaHomeData {
+  profile_id: string;
+  spotlight: TitleCard | null;
+  new_episodes: TitleCard[];
+  continue_watching: TitleCard[];
+  list_counts: Record<Exclude<WebListStatus, 'NONE'>, number>;
+  worlds: Array<{
+    kind: ContentKind;
+    title: string;
+    items: TitleCard[];
+  }>;
+}
+
+export interface ProviderSearchStatus {
+  source_id: string;
+  provider_key: string;
+  name: string;
+  status: 'ok' | 'timeout' | 'error';
+  count: number;
+}
+
+export interface CinemaCatalogData {
+  profile_id: string;
+  page?: number;
+  limit?: number;
+  has_more?: boolean;
+  total: number;
+  items: TitleCard[];
+  available_years: number[];
+  available_tags: string[];
+  provider_statuses?: ProviderSearchStatus[];
+}
+
+export interface CinemaCalendarData {
+  profile_id: string;
+  days: Array<{
+    day_of_week: number;
+    label: string;
+    items: TitleCard[];
+  }>;
+  unscheduled: TitleCard[];
+  new_episodes: TitleCard[];
+}
+
+export interface ResolvedPlayback {
+  stream_id: string;
+  title_id: string;
+  episode_id: string;
+  display_title: string;
+  display_subtitle: string;
+  stream_url: string;
+  fallback_url?: string | null;
+  format: string;
+  resolution_height: number;
+  audio_label: string;
+  selected_studio: string;
+  selected_audio_type: 'DUB' | 'SUB' | 'ORIGINAL';
+  available_audio: AudioTrack[];
+  subtitles?: SubtitleTrack[];
+  is_cached?: boolean;
+  duration_sec: number;
+  resume_position_sec: number;
+  intro_start_sec?: number | null;
+  intro_end_sec?: number | null;
+  credits_start_sec?: number | null;
+  next_episode?: {
+    episode_id: string;
+    season_number: number;
+    episode_number: number;
+    title: string;
+  } | null;
+  prev_episode?: {
+    episode_id: string;
+    season_number: number;
+    episode_number: number;
+    title: string;
+  } | null;
+  expires_at: string;
+}
+
+export interface LiveDeviceState {
+  state: string;
+  title_id?: string | null;
+  title_name?: string | null;
+  episode_id?: string | null;
+  season_number?: number | null;
+  episode_number?: number | null;
+  position_sec?: number | null;
+  duration_sec?: number | null;
+  external_app_package?: string | null;
+  updated_at?: string | null;
+}
+
+export interface DeviceCommandRecord {
+  command_id: string;
+  command_type: string;
+  status: string;
+  ack_reason?: string | null;
+  issued_at: string;
+  acked_at?: string | null;
+}
+
+export interface DeviceInfo {
+  device_id: string;
+  device_name: string;
+  profile_id: string;
+  profile_name: string;
+  ui_mode: string;
+  client_version?: string | null;
+  ws_connected: boolean;
+  live_state?: LiveDeviceState | null;
+  last_seen_at: string;
+  recent_commands: DeviceCommandRecord[];
+}
+
+export interface AuthFailureRecord {
+  ts: string;
+  client_ip: string;
+  path: string;
+  code: string;
+  device_id?: string | null;
+  has_token: boolean;
+  profile_id?: string | null;
+  client_version?: string | null;
+}
+
+export interface WebProfileInfo {
+  profile_id: string;
+  display_name: string;
+  ui_mode: string;
+  allowed_kinds: string[];
+  onboarding_completed: boolean;
+  profile_confidence: number;
+  content_filters_summary: string;
+  home_version: number;
+  active_pin?: {
+    pin_id: string;
+    title_id: string;
+    badge_text: string;
+    expires_at: string;
+    title: string;
+  } | null;
+  updated_at: string;
+}
+
+export interface ProfileHistoryData {
+  profile_id: string;
+  display_name: string;
+  onboarding_completed: boolean;
+  profile_confidence: number;
+  content_filters_summary: string;
+  stop_filters: string[];
+  items: Array<{
+    title_id: string;
+    watch_state: string;
+    web_list_status: string;
+    user_rating?: string | null;
+    current_episode_id?: string | null;
+    completed_at?: string | null;
+    last_watched_at?: string | null;
+    updated_at: string;
+    title: string;
+    type: string;
+    content_kind: ContentKind;
+    year: number;
+    seasons_count: number;
+    poster_url?: string | null;
+    genres_label: string;
+  }>;
+}
+
+export interface DiagnosticRecord {
+  id: number;
+  device_id: string;
+  profile_id: string;
+  event_type: 'PLAYBACK_ERROR' | 'PLAYBACK_RECOVERY';
+  title_id?: string | null;
+  title_name?: string | null;
+  episode_id?: string | null;
+  reason_or_code?: string | null;
+  http_status?: number | null;
+  attempt?: number | null;
+  resolution_height?: number | null;
+  created_at: string;
+}
+
+export interface MediaSourceInfo {
+  source_id: string;
+  name: string;
+  provider_key: string;
+  base_url?: string | null;
+  content_kinds: string[];
+  config?: Record<string, unknown>;
+  enabled: boolean;
+  priority: number;
+  cookies_status: 'OK' | 'EXPIRED' | 'MISSING';
+  last_sync_at?: string | null;
+  last_error?: string | null;
+  titles_count: number;
+  is_metadata_only?: boolean;
+  capabilities?: Record<string, boolean>;
+}
+
+export interface ProviderTypeMeta {
+  label: string;
+  description: string;
+  default_kinds: string[];
+  requires_base_url: boolean;
+}
+
+export interface SourceTestResult {
+  ok: boolean;
+  source_id: string;
+  provider_key: string;
+  message: string;
+  capabilities?: Record<string, boolean>;
+}
+
+export interface MetadataSyncResult {
+  tmdb_synced: number;
+  shikimori_synced: number;
+  errors: string[];
+}
+
+export interface SourceSyncResult {
+  source_id: string;
+  provider_key: string;
+  synced: number;
+  by_kind?: Record<string, number>;
+  errors: string[];
+  skipped?: boolean;
+}
+
+export interface TvPlaylistInfo {
+  playlist_id: string;
+  name: string;
+  source_type: 'URL' | 'UPLOAD';
+  source_url?: string | null;
+  epg_url?: string | null;
+  enabled: boolean;
+  sync_interval_min: number;
+  last_sync_at?: string | null;
+  last_error?: string | null;
+  channels_count: number;
+}
+
+export interface TvCategoryInfo {
+  category_id: string;
+  label: string;
+  sort_order: number;
+}
+
+export interface TvChannelInfo {
+  channel_id: string;
+  playlist_id?: string | null;
+  number: number;
+  name: string;
+  tvg_id?: string | null;
+  category_id: string;
+  category_label: string;
+  logo_url?: string | null;
+  stream_url: string;
+  stream_url_upstream: string;
+  fallback_url_upstream?: string | null;
+  current_program?: string | null;
+  enabled: boolean;
+}
+
+export interface CacheSettingsInfo {
+  media_cache_dir: string;
+  min_free_bytes: number;
+  min_free_gb: number;
+  auto_cleanup_24h: boolean;
+  dir_writable: boolean;
+  dir_error?: string | null;
+  disk_free_bytes: number;
+  disk_total_bytes: number;
+  disk_free_gb: number;
+}
+
+export interface CacheDirCheckResult {
+  ok: boolean;
+  writable: boolean;
+  path: string;
+  error?: string | null;
+  free_bytes: number;
+  total_bytes: number;
+  free_gb: number;
+}
+
+export interface CachedEpisodeRecord {
+  cache_id: string;
+  title_id: string;
+  title_name?: string | null;
+  episode_id: string;
+  season_number: number;
+  episode_number: number;
+  voiceover?: string | null;
+  file_path: string;
+  file_name: string;
+  size_bytes: number;
+  total_bytes: number;
+  progress_percent?: number;
+  status: 'QUEUED' | 'DOWNLOADING' | 'READY' | 'ERROR';
+  error_message?: string | null;
+  watched_at?: string | null;
+}
+
+export interface CacheScanResult {
+  scanned_files: number;
+  adopted: number;
+  pruned_missing: number;
+  ready_count: number;
+}

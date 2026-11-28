@@ -1,0 +1,673 @@
+"""Universal Stremio Addons HTTP client (/manifest.json, /catalog, /meta, /stream)."""
+from __future__ import annotations
+
+import logging
+from typing import Any, Literal
+from urllib.parse import quote
+
+import httpx
+
+from app.providers.base import (
+    AudioTrackDTO,
+    BaseMediaProvider,
+    EpisodeDTO,
+    IncompatibleCodecError,
+    MAX_CATALOG_BATCH_LIMIT,
+    MediaTitleDTO,
+    PlaybackContextDTO,
+    ProviderError,
+    ResolvedStreamDTO,
+    StreamNotFoundError,
+    clamp_catalog_limit,
+    detect_audio_metadata,
+    extract_resolution_height,
+    has_russian_audio_marker,
+    is_tv_incompatible_release,
+    make_safe_title_id,
+)
+
+logger = logging.getLogger("beacon.provider.stremio_addon")
+
+
+def normalize_addon_root(manifest_or_root_url: str) -> str:
+    cleaned = (manifest_or_root_url or "").strip().rstrip("/")
+    if cleaned.lower().endswith("/manifest.json"):
+        return cleaned[: -len("/manifest.json")]
+    return cleaned
+
+
+class StremioAddonProvider(BaseMediaProvider):
+    """Generic Stremio Addon protocol provider over HTTP JSON."""
+
+    provider_key = "stremio_addon"
+    display_name = "Stremio Addon"
+
+    def _build_stremio_id(self, ctx: PlaybackContextDTO) -> str:
+        base_id = (
+            ctx.external_ids.imdb_id
+            if ctx.external_ids and ctx.external_ids.imdb_id
+            else (
+                f"tmdb:{ctx.external_ids.tmdb_id}"
+                if ctx.external_ids and ctx.external_ids.tmdb_id
+                else ctx.external_id or ctx.title_id
+            )
+        )
+        if ctx.content_type == "SERIES":
+            s = max(1, ctx.season_number or 1)
+            e = max(1, ctx.episode_number or 1)
+            return f"{base_id}:{s}:{e}"
+        return str(base_id)
+
+    def _select_best_streams(
+        self,
+        streams: list[dict[str, Any]],
+        *,
+        require_tv_compatible: bool,
+        max_height: int,
+        preferred_voiceovers: list[str] | None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        http_streams: list[dict[str, Any]] = []
+        for s in streams:
+            if not isinstance(s, dict):
+                continue
+            url = str(s.get("url") or "").strip()
+            if url.startswith(("http://", "https://")):
+                http_streams.append(s)
+
+        if not http_streams:
+            raise StreamNotFoundError("Stremio addon returned no HTTP(S) streams")
+
+        compatible: list[tuple[dict[str, Any], int, str]] = []
+        for s in http_streams:
+            hints = s.get("behaviorHints") or {}
+            label = " ".join(
+                str(x)
+                for x in (
+                    s.get("name") or "",
+                    s.get("title") or "",
+                    s.get("description") or "",
+                    hints.get("filename") or "",
+                    s.get("url") or "",
+                )
+            )
+            if require_tv_compatible and is_tv_incompatible_release(
+                label, max_height=max_height
+            ):
+                continue
+            height = extract_resolution_height(label, default=720)
+            if require_tv_compatible and height > max_height:
+                continue
+            compatible.append((s, height, label))
+
+        if not compatible:
+            raise IncompatibleCodecError(
+                "All Stremio addon streams exceed cap or use incompatible codecs (HEVC/HDR/4K)"
+            )
+
+        def _score(entry: tuple[dict[str, Any], int, str]) -> tuple[int, int, int]:
+            _s, h, label = entry
+            has_ru = 1 if has_russian_audio_marker(label) else 0
+            pref_hit = 0
+            if preferred_voiceovers:
+                for idx, pv in enumerate(preferred_voiceovers):
+                    if pv.casefold() in label.casefold():
+                        pref_hit = len(preferred_voiceovers) - idx
+                        break
+            capped_h = h if h <= max_height else max(0, max_height - (h - max_height))
+            return (has_ru, pref_hit, capped_h)
+
+        compatible.sort(key=_score, reverse=True)
+        primary = compatible[0]
+        secondary = next(
+            (c for c in compatible[1:] if c[1] <= primary[1] and c[0]["url"] != primary[0]["url"]),
+            None,
+        )
+        return primary[0], (secondary[0] if secondary else None)
+
+    async def fetch_collections(self) -> list[MediaTitleDTO]:
+        return []
+
+    async def search(self, query: str) -> list[MediaTitleDTO]:
+        return []
+
+    async def get_title_details(self, external_id: str) -> MediaTitleDTO | None:
+        return None
+
+    async def get_episodes(self, external_id: str, season: int) -> list[EpisodeDTO]:
+        return []
+
+    @staticmethod
+    def _classify_stremio_kind(
+        cat_info: dict[str, Any] | None,
+        meta_item: dict[str, Any] | None = None,
+        default_media_type: str = "movie",
+    ) -> Literal["MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"]:
+        cat_blob = " ".join(
+            str((cat_info or {}).get(k) or "") for k in ("id", "name", "type")
+        ).casefold()
+        meta_genres = " ".join(
+            str(g) for g in ((meta_item or {}).get("genres") or [])
+        ).casefold()
+        meta_country = str((meta_item or {}).get("country") or "").casefold()
+        raw_type = str((meta_item or {}).get("type") or (cat_info or {}).get("type") or default_media_type).casefold()
+
+        if "donghua" in cat_blob or "донхуа" in cat_blob:
+            return "DONGHUA"
+        if "anime" in cat_blob or "аниме" in cat_blob or "anime" in meta_genres:
+            return "ANIME"
+        if any(w in cat_blob for w in ("dorama", "kdrama", "дорама")) or (
+            any(c in meta_country for c in ("korea", "japan", "china", "корея", "япония", "китай"))
+            and "drama" in meta_genres
+            and "anime" not in meta_genres
+        ):
+            return "DORAMA"
+        if raw_type == "movie":
+            return "MOVIE"
+        return "SERIES"
+
+    def _meta_to_dto(
+        self,
+        m: dict[str, Any],
+        *,
+        default_media_type: str,
+        cat_info: dict[str, Any] | None = None,
+        forced_kind: str | None = None,
+    ) -> MediaTitleDTO | None:
+        mid = str(m.get("id") or "").strip()
+        if not mid:
+            return None
+        mapped_kind = (
+            forced_kind
+            if forced_kind in ("MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA")
+            else self._classify_stremio_kind(cat_info, m, default_media_type)
+        )
+        raw_type = str(m.get("type") or default_media_type).lower()
+        is_movie = mapped_kind == "MOVIE" or raw_type == "movie"
+        if is_movie and mapped_kind not in ("ANIME", "DONGHUA", "DORAMA"):
+            mapped_kind = "MOVIE"
+
+        title_id = make_safe_title_id("ttl_stremio_", mid)
+        title = str(m.get("name") or mid).strip()
+        rel_info = str(m.get("releaseInfo") or "2024")
+        year = int(rel_info[:4]) if len(rel_info) >= 4 and rel_info[:4].isdigit() else 2024
+
+        imdb_raw = (
+            mid if mid.startswith("tt") else (m.get("imdb_id") or (m.get("ids") or {}).get("imdb"))
+        )
+        ext_ids: dict[str, Any] = {}
+        if imdb_raw:
+            ext_ids["imdb_id"] = str(imdb_raw)
+        tmdb_raw = m.get("tmdb_id") or (m.get("ids") or {}).get("tmdb")
+        if tmdb_raw is not None and str(tmdb_raw).isdigit():
+            ext_ids["tmdb_id"] = int(tmdb_raw)
+            ext_ids["tmdb_media_type"] = "movie" if is_movie else "tv"
+
+        try:
+            rating = round(float(m.get("imdbRating") or 7.5), 1)
+        except (TypeError, ValueError):
+            rating = 7.5
+
+        eps: list[EpisodeDTO] = []
+        raw_videos = m.get("videos")
+        if isinstance(raw_videos, list) and raw_videos and not is_movie:
+            seen_se: set[tuple[int, int]] = set()
+            for idx, vid in enumerate(raw_videos[:100], start=1):
+                if not isinstance(vid, dict):
+                    continue
+                s = max(1, int(vid.get("season") or 1))
+                e = max(1, int(vid.get("episode") or idx))
+                if (s, e) in seen_se:
+                    continue
+                seen_se.add((s, e))
+                eps.append(
+                    EpisodeDTO(
+                        episode_id=f"ep_{title_id}_s{s:02d}_e{e:02d}",
+                        season_number=s,
+                        episode_number=e,
+                        title=str(vid.get("title") or vid.get("name") or f"Серия {e}"),
+                        subtitle=None,
+                        duration_sec=2700,
+                        air_date=(str(vid.get("released"))[:10] if vid.get("released") else None),
+                        external_episode_id=str(vid.get("id") or f"{mid}:{s}:{e}"),
+                        available_audio=[AudioTrackDTO("Stremio", "Stremio Stream", "DUB", "ru")],
+                    )
+                )
+        elif not is_movie:
+            eps.append(
+                EpisodeDTO(
+                    episode_id=f"ep_{title_id}_s01_e01",
+                    season_number=1,
+                    episode_number=1,
+                    title="Серия 1",
+                    subtitle=None,
+                    duration_sec=2700,
+                    external_episode_id=f"{mid}:1:1",
+                    available_audio=[AudioTrackDTO("Stremio", "Stremio Stream", "DUB", "ru")],
+                )
+            )
+        else:
+            eps.append(
+                EpisodeDTO(
+                    episode_id=f"ep_{title_id}_movie",
+                    season_number=0,
+                    episode_number=0,
+                    title=title,
+                    subtitle=None,
+                    duration_sec=6000,
+                    external_episode_id=str(mid),
+                    available_audio=[AudioTrackDTO("Stremio", "Stremio Stream", "DUB", "ru")],
+                )
+            )
+
+        genres_label = " • ".join(str(g) for g in (m.get("genres") or [])[:3] if g) or "Stremio"
+        desc = str(m.get("description") or title).strip()
+        return MediaTitleDTO(
+            title_id=title_id,
+            external_id=mid,
+            type="MOVIE" if is_movie else "SERIES",
+            content_kind=mapped_kind,  # type: ignore[arg-type]
+            title=title,
+            year=year,
+            duration_minutes=100 if is_movie else 45,
+            seasons_count=0 if is_movie else max((e.season_number for e in eps), default=1),
+            country_label=str(m.get("country") or "Мир"),
+            genres_label=genres_label,
+            rating=rating,
+            short_tagline=(desc[:110] + "...") if len(desc) > 110 else (desc or title),
+            short_description=desc or title,
+            poster_source_url=m.get("poster"),
+            backdrop_source_url=m.get("background") or m.get("poster"),
+            tags=[("TOPIC", "FAMILY_STORIES"), ("ERA", "MODERN" if year >= 2005 else "CLASSIC")],
+            episodes=eps,
+            external_ids=ext_ids,
+        )
+
+    @staticmethod
+    def _catalog_supports_search(cat: dict[str, Any]) -> bool:
+        extra = cat.get("extra")
+        if isinstance(extra, list):
+            if any(isinstance(e, dict) and e.get("name") == "search" for e in extra):
+                return True
+            if extra:
+                return False
+        extra_sup = cat.get("extraSupported")
+        if isinstance(extra_sup, list):
+            return "search" in extra_sup
+        return True
+
+    def _select_manifest_catalogs(
+        self,
+        manifest: dict[str, Any],
+        content_kind: str | None,
+        *,
+        for_search: bool,
+    ) -> list[dict[str, Any]]:
+        catalogs = [c for c in (manifest.get("catalogs") or []) if isinstance(c, dict) and c.get("id")]
+        if not catalogs:
+            catalogs = [
+                {"type": "movie", "id": "top", "name": "Movies"},
+                {"type": "series", "id": "top", "name": "Series"},
+            ]
+
+        if for_search:
+            searchable = [c for c in catalogs if self._catalog_supports_search(c)]
+            if searchable:
+                catalogs = searchable
+
+        kind_up = (content_kind or "ALL").strip().upper()
+        if kind_up == "ALL":
+            return catalogs[:4]
+
+        exact = [
+            c
+            for c in catalogs
+            if self._classify_stremio_kind(c, None, str(c.get("type") or "movie")) == kind_up
+        ]
+        if exact:
+            return exact[:3]
+
+        if for_search and kind_up in ("DORAMA", "ANIME", "DONGHUA"):
+            return [c for c in catalogs if str(c.get("type") or "").lower() in ("series", "tv")][:2]
+        return []
+
+    async def _fetch_manifest(
+        self, client: httpx.AsyncClient, root: str
+    ) -> dict[str, Any]:
+        resp = await client.get(f"{root}/manifest.json", timeout=5.0)
+        if resp.status_code >= 400:
+            return {}
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+
+    async def fetch_addon_catalog(
+        self,
+        manifest_url: str,
+        *,
+        media_type: str = "movie",
+        catalog_id: str = "top",
+        query: str | None = None,
+        page: int = 1,
+        limit: int = MAX_CATALOG_BATCH_LIMIT,
+        cat_info: dict[str, Any] | None = None,
+        forced_kind: str | None = None,
+    ) -> list[MediaTitleDTO]:
+        root = normalize_addon_root(manifest_url)
+        if not root:
+            return []
+        capped = clamp_catalog_limit(limit)
+        skip = max(0, (max(1, page) - 1) * capped)
+        if query:
+            url = f"{root}/catalog/{media_type}/{catalog_id}/search={quote(query.strip())}.json"
+        elif skip > 0:
+            url = f"{root}/catalog/{media_type}/{catalog_id}/skip={skip}.json"
+        else:
+            url = f"{root}/catalog/{media_type}/{catalog_id}.json"
+        client = self._require_http_client()
+        owns = self.http_client is None
+        try:
+            resp = await client.get(url, timeout=5.0)
+            if resp.status_code == 404:
+                return []
+            resp.raise_for_status()
+            metas = resp.json().get("metas") or []
+        finally:
+            if owns:
+                await client.aclose()
+
+        out: list[MediaTitleDTO] = []
+        for m in metas[:capped]:
+            if not isinstance(m, dict):
+                continue
+            dto = self._meta_to_dto(
+                m,
+                default_media_type=media_type,
+                cat_info=cat_info,
+                forced_kind=forced_kind,
+            )
+            if dto is not None:
+                out.append(dto)
+        return out
+
+    async def fetch_catalog(
+        self,
+        content_kind: str | None = None,
+        limit: int = MAX_CATALOG_BATCH_LIMIT,
+        *,
+        page: int = 1,
+        base_url: str | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> list[MediaTitleDTO]:
+        cfg = config or {}
+        root = normalize_addon_root((base_url or str(cfg.get("manifest_url") or "")).strip())
+        if not root:
+            return []
+        capped = clamp_catalog_limit(limit)
+
+        client = self._require_http_client()
+        owns = self.http_client is None
+        try:
+            manifest = await self._fetch_manifest(client, root)
+            selected = self._select_manifest_catalogs(manifest, content_kind, for_search=False)
+            if not selected:
+                return []
+
+            results: list[MediaTitleDTO] = []
+            seen_ids: set[str] = set()
+            for cat in selected:
+                if len(results) >= capped:
+                    break
+                mtype = str(cat.get("type") or "movie")
+                cid = str(cat.get("id"))
+                batch = await self.fetch_addon_catalog(
+                    root,
+                    media_type=mtype,
+                    catalog_id=cid,
+                    page=page,
+                    limit=capped - len(results),
+                    cat_info=cat,
+                )
+                for dto in batch:
+                    if dto.external_id not in seen_ids:
+                        seen_ids.add(dto.external_id)
+                        results.append(dto)
+                        if len(results) >= capped:
+                            break
+            return results
+        except Exception as exc:
+            logger.warning("Stremio fetch_catalog failed for %s: %s", root, exc)
+            return []
+        finally:
+            if owns:
+                await client.aclose()
+
+    async def search_catalog(
+        self,
+        query: str,
+        content_kind: str | None = None,
+        *,
+        limit: int = MAX_CATALOG_BATCH_LIMIT,
+        base_url: str | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> list[MediaTitleDTO]:
+        if len(query.strip()) < 2:
+            return []
+        cfg = config or {}
+        root = normalize_addon_root((base_url or str(cfg.get("manifest_url") or "")).strip())
+        if not root:
+            return []
+        capped = clamp_catalog_limit(limit)
+
+        client = self._require_http_client()
+        owns = self.http_client is None
+        try:
+            manifest = await self._fetch_manifest(client, root)
+            selected = self._select_manifest_catalogs(manifest, content_kind, for_search=True)
+            if not selected:
+                return []
+
+            results: list[MediaTitleDTO] = []
+            seen_ids: set[str] = set()
+            kind_up = (content_kind or "ALL").strip().upper()
+            for cat in selected:
+                if len(results) >= capped:
+                    break
+                mtype = str(cat.get("type") or "movie")
+                cid = str(cat.get("id"))
+                batch = await self.fetch_addon_catalog(
+                    root,
+                    media_type=mtype,
+                    catalog_id=cid,
+                    query=query,
+                    limit=capped - len(results),
+                    cat_info=cat,
+                    forced_kind=kind_up if kind_up in ("DORAMA", "ANIME", "DONGHUA") else None,
+                )
+                for dto in batch:
+                    if dto.external_id not in seen_ids:
+                        seen_ids.add(dto.external_id)
+                        results.append(dto)
+                        if len(results) >= capped:
+                            break
+            return results
+        except Exception as exc:
+            logger.warning("Stremio search_catalog failed for %s: %s", root, exc)
+            return []
+        finally:
+            if owns:
+                await client.aclose()
+
+    async def get_meta(
+        self, manifest_url: str, media_type: str, item_id: str
+    ) -> tuple[MediaTitleDTO | None, list[EpisodeDTO]]:
+        root = normalize_addon_root(manifest_url)
+        client = self._require_http_client()
+        owns = self.http_client is None
+        try:
+            resp = await client.get(f"{root}/meta/{media_type}/{quote(item_id)}.json")
+            resp.raise_for_status()
+            meta = resp.json().get("meta")
+        finally:
+            if owns:
+                await client.aclose()
+
+        if not isinstance(meta, dict):
+            return None, []
+        is_movie = str(meta.get("type") or media_type) == "movie"
+        title_id = f"ttl_stremio_{item_id.replace(':', '_')}"
+        eps: list[EpisodeDTO] = []
+        for idx, vid in enumerate(meta.get("videos") or [], start=1):
+            s = int(vid.get("season") or 1)
+            e = int(vid.get("episode") or idx)
+            eps.append(
+                EpisodeDTO(
+                    episode_id=f"ep_{title_id}_s{s:02d}_e{e:02d}",
+                    season_number=s,
+                    episode_number=e,
+                    title=str(vid.get("title") or vid.get("name") or f"Серия {e}"),
+                    subtitle=None,
+                    duration_sec=2700,
+                    air_date=(str(vid.get("released"))[:10] if vid.get("released") else None),
+                    external_episode_id=str(vid.get("id") or f"{item_id}:{s}:{e}"),
+                    available_audio=[AudioTrackDTO("Stremio", "Stremio Stream", "DUB", "ru")],
+                )
+            )
+        dto = MediaTitleDTO(
+            title_id=title_id,
+            external_id=item_id,
+            type="MOVIE" if is_movie else "SERIES",
+            content_kind="MOVIE" if is_movie else "SERIES",
+            title=str(meta.get("name") or item_id),
+            year=int(str(meta.get("releaseInfo") or "2024")[:4]) if str(meta.get("releaseInfo") or "").startswith(("19", "20")) else 2024,
+            duration_minutes=100 if is_movie else 45,
+            seasons_count=0 if is_movie else max((e.season_number for e in eps), default=1),
+            country_label="Мир",
+            genres_label=" • ".join((meta.get("genres") or [])[:3]) or "Stremio",
+            rating=7.5,
+            short_tagline=str(meta.get("name") or item_id),
+            short_description=str(meta.get("description") or ""),
+            poster_source_url=meta.get("poster"),
+            backdrop_source_url=meta.get("background"),
+            episodes=eps,
+            external_ids={"imdb_id": item_id} if item_id.startswith("tt") else {},
+        )
+        return dto, eps
+
+    async def resolve_stream(
+        self,
+        external_episode_id: str,
+        max_height: int = 1080,
+        preferred_voiceovers: list[str] | None = None,
+    ) -> ResolvedStreamDTO:
+        raise StreamNotFoundError("StremioAddonProvider requires PlaybackContextDTO")
+
+    async def resolve_for_title(self, ctx: PlaybackContextDTO) -> ResolvedStreamDTO:
+        manifest_url = (
+            ctx.source_base_url or str(ctx.source_config.get("manifest_url") or "")
+        ).strip()
+        root = normalize_addon_root(manifest_url)
+        if not root:
+            raise StreamNotFoundError("Не указан URL manifest.json для Stremio-аддона")
+
+        stremio_type = "movie" if ctx.content_type == "MOVIE" else "series"
+        stremio_id = self._build_stremio_id(ctx)
+        url = f"{root}/stream/{stremio_type}/{quote(stremio_id)}.json"
+
+        client = self._require_http_client()
+        owns = self.http_client is None
+        try:
+            resp = await client.get(url)
+            if resp.status_code in (401, 403):
+                raise ProviderError(
+                    f"Stremio addon auth error HTTP {resp.status_code}",
+                    status_code=resp.status_code,
+                    retryable=False,
+                )
+            resp.raise_for_status()
+            payload = resp.json()
+        finally:
+            if owns:
+                await client.aclose()
+
+        streams = payload.get("streams") or []
+        best, fallback = self._select_best_streams(
+            streams,
+            require_tv_compatible=ctx.require_tv_compatible,
+            max_height=ctx.max_height,
+            preferred_voiceovers=ctx.preferred_voiceovers,
+        )
+
+        best_url = str(best["url"]).strip()
+        fallback_url = str(fallback["url"]).strip() if fallback else None
+        label_txt = " ".join(
+            str(x) for x in (best.get("name") or "", best.get("title") or "", best.get("description") or "")
+        )
+        height = min(ctx.max_height, extract_resolution_height(label_txt, default=ctx.max_height))
+        fmt = "MP4" if ".mp4" in best_url.lower().split("?")[0] else "HLS"
+        studio, audio_label, audio_type = detect_audio_metadata(
+            label_txt,
+            preferred=ctx.preferred_voiceovers,
+            default_studio=str(best.get("name") or "Stremio"),
+        )
+
+        headers: dict[str, str] = {"User-Agent": "BeaconMedia/1.0"}
+        hints = best.get("behaviorHints") or {}
+        proxy_req = (hints.get("proxyHeaders") or {}).get("request")
+        if isinstance(proxy_req, dict):
+            headers.update({str(k): str(v) for k, v in proxy_req.items()})
+
+        raw_subs = best.get("subtitles") or []
+        subtitles: list[dict[str, str]] = []
+        if isinstance(raw_subs, list):
+            for idx, sub in enumerate(raw_subs):
+                if isinstance(sub, dict) and sub.get("url"):
+                    s_url = str(sub["url"]).strip()
+                    s_lang = str(sub.get("lang") or "ru")
+                    subtitles.append(
+                        {
+                            "id": str(sub.get("id") or f"sub_{idx}"),
+                            "label": str(sub.get("label") or sub.get("lang") or f"Субтитры {idx + 1}"),
+                            "lang": s_lang,
+                            "url": s_url,
+                            "format": "srt" if ".srt" in s_url.lower() else "vtt",
+                        }
+                    )
+
+        needs_filter = bool(hints.get("mixedCodecs") or best.get("mixed_codecs"))
+        return ResolvedStreamDTO(
+            upstream_url=best_url,
+            fallback_upstream_url=fallback_url,
+            format=fmt,
+            resolution_height=height,
+            audio_label=audio_label,
+            studio_name=studio,
+            audio_type=audio_type,
+            http_headers=headers,
+            use_proxy=needs_filter,
+            needs_codec_filter=needs_filter,
+            subtitles=subtitles,
+        )
+
+    async def test_connection(
+        self,
+        base_url: str | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        cfg = config or {}
+        raw = (base_url or cfg.get("manifest_url") or "").strip()
+        root = normalize_addon_root(raw)
+        if not root:
+            return {"ok": False, "message": "Укажите URL manifest.json"}
+        client = self._require_http_client()
+        owns = self.http_client is None
+        try:
+            resp = await client.get(f"{root}/manifest.json", timeout=5.0)
+            resp.raise_for_status()
+            manifest = resp.json()
+            name = manifest.get("name") or manifest.get("id") or "Stremio Addon"
+            ver = manifest.get("version") or "?"
+            return {"ok": True, "message": f"Манифест «{name}» v{ver} доступен"}
+        except Exception as exc:
+            return {"ok": False, "message": f"Ошибка чтения manifest.json: {exc}"}
+        finally:
+            if owns:
+                await client.aclose()

@@ -1,0 +1,2113 @@
+import { FormEvent, useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FolderSearch,
+  HardDrive,
+  History,
+  Pin,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Server,
+  Settings,
+  Trash2,
+  Tv,
+  Upload,
+} from 'lucide-react';
+import { api, formatDuration, formatShortDate, KIND_LABELS } from '../lib/api';
+import type {
+  AuthFailureRecord,
+  CacheDirCheckResult,
+  CachedEpisodeRecord,
+  CacheSettingsInfo,
+  CuratorTab,
+  DeviceInfo,
+  DiagnosticRecord,
+  MediaSourceInfo,
+  MetadataSyncResult,
+  ProfileHistoryData,
+  SourceTestResult,
+  TitleCard,
+  TvCategoryInfo,
+  TvChannelInfo,
+  TvPlaylistInfo,
+  WebProfileInfo,
+} from '../types';
+import { MarkWatchedModal } from './MarkWatchedModal';
+import { PosterImage } from './PosterImage';
+
+function describeAuthFailure(f: AuthFailureRecord): string {
+  if (f.code === 'UNAUTHORIZED') {
+    return 'Нет заголовков X-Device-Id / X-Device-Token (привязка в приложении ещё не выполнена)';
+  }
+  if (f.code === 'INVALID_DEVICE_TOKEN' || f.code === 'WS_INVALID_TOKEN') {
+    return 'Токен устройства не найден или устарел (привяжите устройство заново в Настройках куратора)';
+  }
+  if (f.code === 'INVALID_PAIRING_PIN') {
+    return 'Неверный PIN-код привязки (PAIRING_PIN)';
+  }
+  if (f.code === 'PROFILE_NOT_FOUND' || f.code === 'WS_UNKNOWN_PROFILE') {
+    return `Профиль «${f.profile_id || '?'}» не найден`;
+  }
+  return `Ошибка заголовков (${f.code})`;
+}
+
+export function CuratorView({
+  activeTab,
+  onTabChange,
+}: {
+  activeTab?: CuratorTab;
+  onTabChange?: (next: CuratorTab) => void;
+} = {}) {
+  const [internalTab, setInternalTab] = useState<CuratorTab>(activeTab || 'remote');
+  const tab = activeTab ?? internalTab;
+  const setTab = useCallback(
+    (next: CuratorTab) => {
+      setInternalTab(next);
+      onTabChange?.(next);
+    },
+    [onTabChange],
+  );
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [authFailures, setAuthFailures] = useState<AuthFailureRecord[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [profiles, setProfiles] = useState<WebProfileInfo[]>([]);
+  const [selectedProfileId, setSelectedProfileId] = useState<string>('prof_grandma_01');
+  const [history, setHistory] = useState<ProfileHistoryData | null>(null);
+
+  // Device settings & profile creation
+  const [managingDevice, setManagingDevice] = useState(false);
+  const [editDeviceName, setEditDeviceName] = useState('');
+  const [editDeviceProfileId, setEditDeviceProfileId] = useState('');
+  const [confirmDeleteDevice, setConfirmDeleteDevice] = useState(false);
+  const [creatingProfile, setCreatingProfile] = useState(false);
+  const [newProfileName, setNewProfileName] = useState('');
+  const [newProfileMode, setNewProfileMode] = useState<'senior_tv' | 'web_full'>('senior_tv');
+
+  const [query, setQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<TitleCard[]>([]);
+  const [loadingCatalog, setLoadingCatalog] = useState(true);
+
+  const [playlists, setPlaylists] = useState<TvPlaylistInfo[]>([]);
+  const [channels, setChannels] = useState<TvChannelInfo[]>([]);
+  const [tvCategories, setTvCategories] = useState<TvCategoryInfo[]>([]);
+  const [sources, setSources] = useState<MediaSourceInfo[]>([]);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticRecord[]>([]);
+  const [diagDeviceFilter, setDiagDeviceFilter] = useState<string>('');
+
+  // Sources & metadata sync UI state
+  const [addingSource, setAddingSource] = useState(false);
+  const [newSrcType, setNewSrcType] = useState<'online_extractors' | 'stremio_addon' | 'lampac_bridge'>('stremio_addon');
+  const [newSrcName, setNewSrcName] = useState('');
+  const [newSrcBaseUrl, setNewSrcBaseUrl] = useState('');
+  const [newSrcPriority, setNewSrcPriority] = useState<number>(30);
+  const [newSrcAniLibertyUrl, setNewSrcAniLibertyUrl] = useState('https://aniliberty.top/api/v1');
+  const [newSrcEndpoint, setNewSrcEndpoint] = useState('/lite/rezka');
+  const [newSrcToken, setNewSrcToken] = useState('');
+  const [submittingSrc, setSubmittingSrc] = useState(false);
+
+  const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
+  const [editSrcName, setEditSrcName] = useState('');
+  const [editSrcBaseUrl, setEditSrcBaseUrl] = useState('');
+  const [editSrcEndpoint, setEditSrcEndpoint] = useState('');
+  const [editSrcAniUrl, setEditSrcAniUrl] = useState('');
+
+  const [testingSourceId, setTestingSourceId] = useState<string | null>(null);
+  const [syncingSourceId, setSyncingSourceId] = useState<string | null>(null);
+  const [sourceTestResults, setSourceTestResults] = useState<Record<string, SourceTestResult>>({});
+
+  const [syncCatalogKind, setSyncCatalogKind] = useState<'all' | 'tmdb' | 'shikimori'>('all');
+  const [syncQuery, setSyncQuery] = useState('');
+  const [syncingMeta, setSyncingMeta] = useState(false);
+  const [syncMetaReport, setSyncMetaReport] = useState<MetadataSyncResult | null>(null);
+
+  // Playlist creation form state
+  const [plName, setPlName] = useState('');
+  const [plMode, setPlMode] = useState<'url' | 'text' | 'file'>('text');
+  const [plUrl, setPlUrl] = useState('');
+  const [plText, setPlText] = useState('');
+  const [plEpgUrl, setPlEpgUrl] = useState('');
+  const [plFile, setPlFile] = useState<File | null>(null);
+  const [submittingPl, setSubmittingPl] = useState(false);
+
+  // Channel fallback inline editor
+  const [editingFallbackId, setEditingFallbackId] = useState<string | null>(null);
+  const [editingFallbackVal, setEditingFallbackVal] = useState('');
+
+  // Offline cache settings & queue state
+  const [cacheSettings, setCacheSettings] = useState<CacheSettingsInfo | null>(null);
+  const [cacheDirInput, setCacheDirInput] = useState('');
+  const [cacheMinFreeGb, setCacheMinFreeGb] = useState('1.5');
+  const [cacheAutoCleanup24h, setCacheAutoCleanup24h] = useState(true);
+  const [cacheCheckResult, setCacheCheckResult] = useState<CacheDirCheckResult | null>(null);
+  const [cacheQueue, setCacheQueue] = useState<CachedEpisodeRecord[]>([]);
+  const [savingCacheCfg, setSavingCacheCfg] = useState(false);
+  const [scanningCache, setScanningCache] = useState(false);
+
+  // Mark-watched modal & reset confirm
+  const [markTarget, setMarkTarget] = useState<TitleCard | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [bannerMsg, setBannerMsg] = useState<string | null>(null);
+
+  const notify = useCallback((text: string) => {
+    setBannerMsg(text);
+    window.setTimeout(() => {
+      setBannerMsg((prev) => (prev === text ? null : prev));
+    }, 3500);
+  }, []);
+
+  const loadDevicesAndProfiles = useCallback(async () => {
+    try {
+      const [devRes, profRes] = await Promise.all([api.getDevices(), api.getProfiles()]);
+      setDevices(devRes.devices);
+      setAuthFailures(devRes.auth_failures || []);
+      setProfiles(profRes.profiles);
+      setSelectedDeviceId((prev) =>
+        prev && devRes.devices.some((d) => d.device_id === prev)
+          ? prev
+          : devRes.devices[0]?.device_id || '',
+      );
+      setSelectedProfileId((prev) =>
+        prev && profRes.profiles.some((p) => p.profile_id === prev)
+          ? prev
+          : profRes.profiles[0]?.profile_id || 'prof_grandma_01',
+      );
+    } catch {
+      // handled gracefully
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadDevicesAndProfiles();
+  }, [loadDevicesAndProfiles]);
+
+  // Live SSE updates from TV WebSocket events
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') return;
+    const es = new EventSource('/api/web/v1/events/stream', { withCredentials: true });
+    const onUpdate = () => {
+      void loadDevicesAndProfiles();
+    };
+    const onAck = (e: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(e.data);
+        const st = parsed?.data?.status;
+        if (st) {
+          notify(`ТВ ответил на команду: ${st}`);
+        }
+      } catch {
+        // ignore
+      }
+      void loadDevicesAndProfiles();
+    };
+    es.addEventListener('device_status', onUpdate);
+    es.addEventListener('device_state', onUpdate);
+    es.addEventListener('device_registered', onUpdate);
+    es.addEventListener('auth_failure', onUpdate);
+    es.addEventListener('command_sent', onUpdate);
+    es.addEventListener('command_ack', onAck);
+    return () => {
+      es.close();
+    };
+  }, [loadDevicesAndProfiles, notify]);
+
+  // Search catalog for Remote tab
+  useEffect(() => {
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setLoadingCatalog(true);
+      api
+        .getCinemaCatalog({ q: query, kind: 'ALL', limit: 24, profile_id: selectedProfileId })
+        .then((res) => {
+          if (active) setSearchResults(res.items);
+        })
+        .finally(() => {
+          if (active) setLoadingCatalog(false);
+        });
+    }, 150);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [query, selectedProfileId]);
+
+  const loadTabData = useCallback(async () => {
+    if (tab === 'profile' && selectedProfileId) {
+      const h = await api.getProfileHistory(selectedProfileId);
+      setHistory(h);
+    } else if (tab === 'tv') {
+      const [pls, chs] = await Promise.all([api.getTvPlaylists(), api.getTvChannels()]);
+      setPlaylists(pls.playlists);
+      setChannels(chs.channels);
+      setTvCategories(chs.categories);
+    } else if (tab === 'sources') {
+      const [srcs, diags, cSettings, cStatus] = await Promise.all([
+        api.getSources(),
+        api.getDiagnostics(diagDeviceFilter || undefined),
+        api.getCacheSettings().catch(() => null),
+        api.getCacheStatus().catch(() => ({ items: [] })),
+      ]);
+      setSources(srcs.sources);
+      setDiagnostics(diags.items);
+      if (cSettings) {
+        setCacheSettings(cSettings);
+        setCacheDirInput(cSettings.media_cache_dir);
+        setCacheMinFreeGb(String(cSettings.min_free_gb));
+        setCacheAutoCleanup24h(cSettings.auto_cleanup_24h);
+      }
+      setCacheQueue(cStatus.items || []);
+    }
+  }, [tab, selectedProfileId, diagDeviceFilter]);
+
+  useEffect(() => {
+    void loadTabData();
+  }, [loadTabData]);
+
+  const activeDevice = devices.find((d) => d.device_id === selectedDeviceId) || devices[0] || null;
+  const activeProfile =
+    profiles.find((p) => p.profile_id === (activeDevice?.profile_id || selectedProfileId)) ||
+    profiles[0] ||
+    null;
+
+  useEffect(() => {
+    if (activeDevice) {
+      setSelectedProfileId(activeDevice.profile_id);
+      setEditDeviceName(activeDevice.device_name);
+      setEditDeviceProfileId(activeDevice.profile_id);
+      setConfirmDeleteDevice(false);
+    }
+  }, [activeDevice?.device_id, activeDevice?.profile_id, activeDevice?.device_name]);
+
+  async function handleSaveDeviceSettings(e: FormEvent) {
+    e.preventDefault();
+    if (!activeDevice) return;
+    try {
+      const res = await api.patchDevice(activeDevice.device_id, {
+        device_name: editDeviceName.trim() || activeDevice.device_name,
+        profile_id: editDeviceProfileId || activeDevice.profile_id,
+      });
+      setManagingDevice(false);
+      notify(`Настройки «${res.device_name}» сохранены (профиль: ${res.profile_name})`);
+      void loadDevicesAndProfiles();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Не удалось обновить устройство');
+    }
+  }
+
+  async function handleDeleteActiveDevice() {
+    if (!activeDevice) return;
+    try {
+      await api.deleteDevice(activeDevice.device_id);
+      setManagingDevice(false);
+      setConfirmDeleteDevice(false);
+      notify(`Устройство «${activeDevice.device_name}» отвязано`);
+      void loadDevicesAndProfiles();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Не удалось удалить устройство');
+    }
+  }
+
+  async function handleCreateProfile(e: FormEvent) {
+    e.preventDefault();
+    if (!newProfileName.trim()) {
+      notify('Введите название профиля');
+      return;
+    }
+    try {
+      const created = await api.createProfile({
+        display_name: newProfileName.trim(),
+        ui_mode: newProfileMode,
+      });
+      setNewProfileName('');
+      setCreatingProfile(false);
+      setSelectedProfileId(created.profile_id);
+      notify(`Профиль «${created.display_name}» создан`);
+      void loadDevicesAndProfiles();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Не удалось создать профиль');
+    }
+  }
+
+  async function handleRemotePlay(item: TitleCard) {
+    if (!activeDevice) {
+      notify('Нет привязанного телевизора. Подключите ТВ-приложение к серверу.');
+      return;
+    }
+    try {
+      const res = await api.remotePlay(activeDevice.device_id, {
+        title_id: item.title_id,
+        force_interrupt: true,
+      });
+      notify(
+        res.delivered
+          ? `Запущено на «${activeDevice.device_name}»: ${item.title}`
+          : `ТВ сейчас офлайн — команда сохранена со статусом ${res.status}`,
+      );
+      void loadDevicesAndProfiles();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка запуска на ТВ');
+    }
+  }
+
+  async function handlePinToTop(item: TitleCard) {
+    if (!activeDevice) {
+      notify('Нет привязанного телевизора для закрепления.');
+      return;
+    }
+    try {
+      const res = await api.pinToTop(activeDevice.device_id, {
+        title_id: item.title_id,
+        badge_text: 'Совет от семьи',
+        ttl_hours: 24,
+      });
+      notify(
+        res.delivered
+          ? `Закреплено первым на ТВ: ${item.title}`
+          : `Закреплено в профиле (появится при включении ТВ): ${item.title}`,
+      );
+      void loadDevicesAndProfiles();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка закрепления');
+    }
+  }
+
+  async function handleSyncNow() {
+    if (!activeDevice) {
+      notify('Нет привязанного телевизора.');
+      return;
+    }
+    try {
+      const res = await api.syncDevice(activeDevice.device_id);
+      notify(
+        res.delivered
+          ? `Экран «${activeDevice.device_name}» обновлён`
+          : 'Сигнал обновления поставлен в очередь',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка синхронизации');
+    }
+  }
+
+  async function handleResetOnboarding() {
+    if (!selectedProfileId) return;
+    try {
+      await api.resetOnboarding(selectedProfileId);
+      setConfirmReset(false);
+      notify('Опросник сброшен — ТВ предложит пройти его заново');
+      void loadDevicesAndProfiles();
+      void loadTabData();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Не удалось сбросить опросник');
+    }
+  }
+
+  async function handleAddPlaylist(e: FormEvent) {
+    e.preventDefault();
+    if (!plName.trim()) {
+      notify('Введите название плейлиста');
+      return;
+    }
+    setSubmittingPl(true);
+    try {
+      let res: { channels_imported: number; epg_updated: number };
+      if (plMode === 'file' && plFile) {
+        const fd = new FormData();
+        fd.append('name', plName.trim());
+        if (plEpgUrl.trim()) fd.append('epg_url', plEpgUrl.trim());
+        fd.append('file', plFile);
+        res = await api.createTvPlaylistFile(fd);
+      } else if (plMode === 'url') {
+        res = await api.createTvPlaylistJson({
+          name: plName.trim(),
+          source_url: plUrl.trim(),
+          epg_url: plEpgUrl.trim() || undefined,
+        });
+      } else {
+        res = await api.createTvPlaylistJson({
+          name: plName.trim(),
+          m3u_text: plText,
+          epg_url: plEpgUrl.trim() || undefined,
+        });
+      }
+      setPlName('');
+      setPlUrl('');
+      setPlText('');
+      setPlEpgUrl('');
+      setPlFile(null);
+      notify(`Плейлист импортирован: каналов — ${res.channels_imported}`);
+      void loadTabData();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Не удалось импортировать плейлист');
+    } finally {
+      setSubmittingPl(false);
+    }
+  }
+
+  async function handleCreateSource(e: FormEvent) {
+    e.preventDefault();
+    if (!newSrcName.trim()) {
+      notify('Введите название источника');
+      return;
+    }
+    setSubmittingSrc(true);
+    try {
+      const config: Record<string, unknown> = {};
+      if (newSrcType === 'online_extractors') {
+        config.aniliberty_url = newSrcAniLibertyUrl.trim() || 'https://aniliberty.top/api/v1';
+        config.enable_aniliberty = true;
+        config.enable_anime_dl_core = true;
+        config.enable_rezka = true;
+        if (newSrcBaseUrl.trim()) config.rezka_mirror = newSrcBaseUrl.trim();
+      } else if (newSrcType === 'lampac_bridge') {
+        config.endpoint = newSrcEndpoint.trim() || '/lite/rezka';
+        if (newSrcToken.trim()) config.token = newSrcToken.trim();
+      } else if (newSrcType === 'stremio_addon' && newSrcBaseUrl.trim()) {
+        config.manifest_url = newSrcBaseUrl.trim();
+      }
+
+      const created = await api.createSource({
+        provider_key: newSrcType,
+        name: newSrcName.trim(),
+        base_url: newSrcBaseUrl.trim() || null,
+        priority: Number(newSrcPriority) || 30,
+        enabled: true,
+        config,
+      });
+      setAddingSource(false);
+      setNewSrcName('');
+      setNewSrcBaseUrl('');
+      setNewSrcToken('');
+      notify(`Источник «${created.name}» добавлен (приоритет ${created.priority})`);
+      void loadTabData();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Не удалось добавить источник');
+    } finally {
+      setSubmittingSrc(false);
+    }
+  }
+
+  async function handleSaveSourceEdit(src: MediaSourceInfo) {
+    try {
+      const nextCfg: Record<string, unknown> = { ...(src.config || {}) };
+      if (src.provider_key === 'lampac_bridge' && editSrcEndpoint.trim()) {
+        nextCfg.endpoint = editSrcEndpoint.trim();
+      }
+      if (src.provider_key === 'online_extractors') {
+        if (editSrcAniUrl.trim()) nextCfg.aniliberty_url = editSrcAniUrl.trim();
+        if (editSrcBaseUrl.trim()) nextCfg.rezka_mirror = editSrcBaseUrl.trim();
+      }
+      if (src.provider_key === 'stremio_addon' && editSrcBaseUrl.trim()) {
+        nextCfg.manifest_url = editSrcBaseUrl.trim();
+      }
+      await api.patchSource(src.source_id, {
+        name: editSrcName.trim() || src.name,
+        base_url: editSrcBaseUrl.trim(),
+        config: nextCfg,
+      });
+      setEditingSourceId(null);
+      notify(`Источник «${editSrcName.trim() || src.name}» обновлён`);
+      void loadTabData();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Не удалось сохранить источник');
+    }
+  }
+
+  async function handleTestSource(src: MediaSourceInfo) {
+    setTestingSourceId(src.source_id);
+    try {
+      const res = await api.testSource(src.source_id);
+      setSourceTestResults((prev) => ({ ...prev, [src.source_id]: res }));
+      notify(res.ok ? `${src.name}: ${res.message}` : `${src.name}: ${res.message}`);
+      void loadTabData();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка проверки соединения');
+    } finally {
+      setTestingSourceId(null);
+    }
+  }
+
+  async function handleSyncSourceCatalog(src: MediaSourceInfo) {
+    setSyncingSourceId(src.source_id);
+    try {
+      const res = await api.syncSourceCatalog(src.source_id);
+      const errNote = res.errors.length > 0 ? ` (ошибки: ${res.errors.join('; ')})` : '';
+      notify(`«${src.name}»: загружено/обновлено карточек — ${res.synced}${errNote}`);
+      void loadTabData();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Не удалось обновить каталог источника');
+    } finally {
+      setSyncingSourceId(null);
+    }
+  }
+
+  async function handleSyncMetadata(e: FormEvent) {
+    e.preventDefault();
+    setSyncingMeta(true);
+    try {
+      const res = await api.syncMetadataCatalog({
+        catalog: syncCatalogKind,
+        query: syncQuery.trim() || undefined,
+        limit: 10,
+      });
+      setSyncMetaReport(res);
+      notify(`Синхронизировано: TMDB — ${res.tmdb_synced}, Shikimori — ${res.shikimori_synced}`);
+      void loadTabData();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка синхронизации каталогов');
+    } finally {
+      setSyncingMeta(false);
+    }
+  }
+
+  const livePos = activeDevice?.live_state?.position_sec ?? 0;
+  const liveDur = activeDevice?.live_state?.duration_sec ?? 0;
+  const livePct = liveDur > 0 ? Math.min(100, Math.round((livePos / liveDur) * 100)) : 0;
+
+  return (
+    <div className="max-w-5xl mx-auto px-4 pt-4 pb-24 md:pb-10 space-y-5">
+      {/* Live Feedback Banner */}
+      {bannerMsg && (
+        <div
+          role="status"
+          className="px-4 py-3 rounded-xl bg-[#181C23] border border-[#E8A838]/40 text-sm text-slate-100 flex items-center justify-between gap-3"
+        >
+          <span>{bannerMsg}</span>
+          <button
+            type="button"
+            onClick={() => setBannerMsg(null)}
+            className="text-xs text-slate-400 hover:text-white cursor-pointer shrink-0"
+          >
+            Скрыть
+          </button>
+        </div>
+      )}
+
+      {/* Active TV Status Card */}
+      <section
+        aria-label="Активный телевизор"
+        className="bg-[#181C23] border border-white/[0.08] rounded-2xl p-4 sm:p-5 space-y-4"
+      >
+        {devices.length > 0 && (
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1" role="tablist" aria-label="Привязанные телевизоры">
+            {devices.map((d) => {
+              const selected = activeDevice?.device_id === d.device_id;
+              return (
+                <button
+                  key={d.device_id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => {
+                    setSelectedDeviceId(d.device_id);
+                    setManagingDevice(false);
+                    setConfirmDeleteDevice(false);
+                  }}
+                  className={`h-9 px-3 rounded-xl text-xs font-medium inline-flex items-center gap-2 whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-[#E8A838]/15 border-[#E8A838]/60 text-white'
+                      : 'bg-[#0F1115] border-white/[0.08] text-slate-300 hover:border-white/20'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      d.ws_connected ? 'bg-emerald-500' : 'bg-slate-500'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>{d.device_name}</span>
+                  <span className="text-[11px] text-slate-400">· {d.profile_name}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-11 h-11 rounded-xl bg-[#0F1115] border border-white/[0.08] flex items-center justify-center shrink-0">
+              <Tv className="w-5 h-5 text-[#E8A838]" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-base font-semibold text-white truncate">
+                  {activeDevice ? activeDevice.device_name : 'Телевизор не подключён'}
+                </h2>
+              </div>
+              <div className="flex items-center gap-2 text-xs text-slate-400 mt-0.5 flex-wrap">
+                {activeDevice ? (
+                  <>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          activeDevice.ws_connected ? 'bg-emerald-500' : 'bg-slate-500'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span className={activeDevice.ws_connected ? 'text-emerald-400' : 'text-slate-400'}>
+                        {activeDevice.ws_connected ? 'Онлайн' : 'Офлайн'}
+                      </span>
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>Профиль: {activeDevice.profile_name}</span>
+                    {devices.length > 1 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono text-[11px] text-slate-500">
+                          Всего ТВ: {devices.length}
+                        </span>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <span>Выполните привязку в приложении Android TV</span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {activeDevice && (
+              <button
+                type="button"
+                onClick={() => {
+                  setManagingDevice((prev) => !prev);
+                  setConfirmDeleteDevice(false);
+                }}
+                aria-label="Настроить устройство"
+                className="h-11 px-3 rounded-xl bg-white/[0.06] hover:bg-white/10 text-xs font-medium text-slate-200 flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Settings className="w-4 h-4" aria-hidden="true" />
+                <span className="hidden sm:inline">Настроить</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleSyncNow}
+              disabled={!activeDevice}
+              className="h-11 px-3.5 rounded-xl bg-white/[0.06] hover:bg-white/10 disabled:opacity-40 text-xs font-medium text-white flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <RefreshCw className="w-4 h-4" aria-hidden="true" />
+              <span>Обновить экран</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('sources')}
+              className="h-11 px-3.5 rounded-xl bg-white/[0.06] hover:bg-white/10 text-xs font-medium text-slate-200 flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-400" aria-hidden="true" />
+              <span>Логи ошибок</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Device Edit / Unlink Panel */}
+        {activeDevice && managingDevice && (
+          <form
+            onSubmit={handleSaveDeviceSettings}
+            className="p-3.5 rounded-xl bg-[#0F1115] border border-white/10 space-y-3"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Название телевизора</label>
+                <input
+                  type="text"
+                  value={editDeviceName}
+                  onChange={(e) => setEditDeviceName(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Профиль на этом ТВ</label>
+                <select
+                  value={editDeviceProfileId}
+                  onChange={(e) => setEditDeviceProfileId(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                >
+                  {profiles.map((p) => (
+                    <option key={p.profile_id} value={p.profile_id}>
+                      {p.display_name} ({p.ui_mode === 'senior_tv' ? 'ТВ' : 'ПК'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  className="h-9 px-3.5 rounded-lg bg-[#E8A838] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                >
+                  Сохранить
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setManagingDevice(false)}
+                  className="h-9 px-3 rounded-lg bg-white/[0.06] text-xs text-slate-300 cursor-pointer"
+                >
+                  Отмена
+                </button>
+              </div>
+              {!confirmDeleteDevice ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteDevice(true)}
+                  className="h-9 px-3 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-xs text-red-300 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Отвязать</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleDeleteActiveDevice}
+                  className="h-9 px-3 rounded-lg bg-red-500 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Подтвердить удаление
+                </button>
+              )}
+            </div>
+          </form>
+        )}
+
+        {/* Pairing Help & Unpaired Auth Failure Diagnostics */}
+        {(!activeDevice || authFailures.length > 0) && (
+          <div className="p-3.5 rounded-xl bg-[#0F1115] border border-amber-500/25 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-amber-300">
+                {!activeDevice
+                  ? 'Как подключить ТВ или телефон (тестово)'
+                  : 'Обнаружены непривязанные попытки входа'}
+              </span>
+              {typeof window !== 'undefined' && (
+                <code className="px-2 py-0.5 rounded bg-white/[0.06] font-mono text-[11px] text-slate-200">
+                  {window.location.origin}
+                </code>
+              )}
+            </div>
+            <p className="text-slate-400">
+              В приложении откройте <strong className="text-slate-200">Настройки куратора</strong>, укажите адрес сервера{' '}
+              <span className="font-mono text-slate-300">
+                {typeof window !== 'undefined' ? window.location.origin : 'http://<ip>:8085'}
+              </span>
+              , выберите профиль и нажмите <strong className="text-slate-200">«Привязать устройство»</strong> (при переходе со старого сервера нужно привязать заново для получения нового токена).
+            </p>
+            {authFailures.slice(0, 3).map((f, idx) => (
+              <div
+                key={`${f.ts}-${idx}`}
+                className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+              >
+                <span className="text-amber-200">
+                  IP {f.client_ip} → <code className="font-mono">{f.path}</code>: {describeAuthFailure(f)}
+                </span>
+                <span className="font-mono text-slate-500">{formatShortDate(f.ts)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Live Playback Info */}
+        {activeDevice && (
+          <div className="pt-3 border-t border-white/[0.06]">
+            {activeDevice.live_state?.state === 'NOW_PLAYING' ||
+            activeDevice.live_state?.state === 'PAUSED' ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <span className="text-slate-200 font-medium truncate">
+                    {activeDevice.live_state.state === 'PAUSED' ? 'На паузе: ' : 'Сейчас смотрит: '}
+                    {activeDevice.live_state.title_name || activeDevice.live_state.title_id || 'Воспроизведение'}
+                    {activeDevice.live_state.season_number
+                      ? ` · С${activeDevice.live_state.season_number}Э${activeDevice.live_state.episode_number}`
+                      : ''}
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-400 shrink-0">
+                    {formatDuration(livePos)} / {formatDuration(liveDur)}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full bg-white/10 rounded-full overflow-hidden">
+                  <div className="h-full bg-[#E8A838]" style={{ width: `${livePct}%` }} />
+                </div>
+              </div>
+            ) : activeDevice.live_state?.state === 'EXTERNAL_APP' ? (
+              <p className="text-xs text-slate-300">
+                Открыто внешнее приложение:{' '}
+                <span className="font-mono text-slate-200">
+                  {activeDevice.live_state.external_app_package || 'Android TV'}
+                </span>
+              </p>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                <span>На главном экране лаунчера</span>
+                <span className="font-mono tabular-nums">
+                  Был в сети: {formatShortDate(activeDevice.last_seen_at)}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Desktop Sub-Nav Tabs (mobile uses fixed bottom bar below) */}
+      <nav aria-label="Разделы пульта" className="hidden md:flex items-center gap-2 border-b border-white/[0.08] pb-3">
+        {(
+          [
+            { id: 'remote', label: 'Пульт и поиск', icon: Play },
+            { id: 'profile', label: 'История и профиль', icon: History },
+            { id: 'tv', label: 'ТВ-каналы (M3U)', icon: Radio },
+            { id: 'sources', label: 'Источники и логи', icon: Server },
+          ] as const
+        ).map(({ id, label, icon: Icon }) => {
+          const active = tab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setTab(id)}
+              className={`h-10 px-4 rounded-xl text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer ${
+                active
+                  ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                  : 'text-slate-300 hover:bg-white/[0.06]'
+              }`}
+            >
+              <Icon className="w-4 h-4" aria-hidden="true" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* TAB 1: REMOTE SEARCH & QUICK ACTIONS */}
+      {tab === 'remote' && (
+        <section className="space-y-4">
+          <div className="relative">
+            <Search
+              className="w-4 h-4 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Найти фильм, сериал или дораму для ТВ..."
+              aria-label="Поиск по каталогу для запуска на ТВ"
+              className="w-full h-12 pl-11 pr-4 rounded-xl bg-[#181C23] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+            />
+          </div>
+
+          {loadingCatalog ? (
+            <div className="py-10 text-center text-sm text-slate-400">Поиск по базе...</div>
+          ) : searchResults.length === 0 ? (
+            <div className="py-10 px-4 bg-[#181C23] border border-white/[0.08] rounded-2xl text-center space-y-3">
+              <p className="text-sm text-slate-300">
+                {query.trim()
+                  ? `Ничего не найдено по запросу «${query}».`
+                  : 'Раздел пока пуст — добавьте источник или воспользуйтесь поиском'}
+              </p>
+              {!query.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setTab('sources')}
+                  className="h-9 px-4 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Server className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Источники и логи</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {searchResults.map((item) => (
+                <article
+                  key={item.title_id}
+                  className="bg-[#181C23] border border-white/[0.08] rounded-2xl p-3.5 flex flex-col sm:flex-row gap-4"
+                >
+                  <div className="flex gap-3.5 flex-1 min-w-0">
+                    <PosterImage
+                      src={item.poster_url}
+                      alt={item.title}
+                      className="w-16 h-24 rounded-xl shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <h3 className="text-sm sm:text-base font-semibold text-white truncate">
+                        {item.title}
+                      </h3>
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-400 mt-1">
+                        <span>{KIND_LABELS[item.content_kind] || item.content_kind}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="tabular-nums">{item.year}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums text-[#F2B84B]">
+                          ★ {item.rating.toFixed(1)}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-400 mt-1.5 line-clamp-2">
+                        {item.short_tagline || item.genres_label}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 sm:flex sm:flex-col sm:w-48 gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleRemotePlay(item)}
+                      className="min-h-[44px] sm:min-h-[38px] px-2.5 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true" />
+                      <span className="truncate">На ТВ</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handlePinToTop(item)}
+                      className="min-h-[44px] sm:min-h-[38px] px-2.5 rounded-xl bg-white/[0.06] hover:bg-white/10 text-slate-100 font-medium text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Pin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span className="truncate">Закрепить</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMarkTarget(item)}
+                      className="min-h-[44px] sm:min-h-[38px] px-2.5 rounded-xl bg-white/[0.06] hover:bg-white/10 text-slate-200 font-medium text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span className="truncate">Смотрели</span>
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* TAB 2: PROFILE & WATCH HISTORY */}
+      {tab === 'profile' && (
+        <section className="space-y-4">
+          <div className="bg-[#181C23] border border-white/[0.08] rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <label htmlFor="profile-select" className="block text-xs text-slate-400 mb-1">
+                  Профиль просмотра
+                </label>
+                <select
+                  id="profile-select"
+                  value={selectedProfileId}
+                  onChange={(e) => setSelectedProfileId(e.target.value)}
+                  className="h-11 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white focus:outline-none focus:border-[#E8A838]"
+                >
+                  {profiles.map((p) => (
+                    <option key={p.profile_id} value={p.profile_id}>
+                      {p.display_name} ({p.ui_mode === 'senior_tv' ? 'ТВ' : 'ПК'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setCreatingProfile((prev) => !prev)}
+                  className="h-11 px-3.5 rounded-xl bg-white/[0.06] hover:bg-white/10 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" aria-hidden="true" />
+                  <span>Новый профиль</span>
+                </button>
+
+                {!confirmReset ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmReset(true)}
+                    className="h-11 px-4 rounded-xl bg-white/[0.06] hover:bg-white/10 text-xs font-medium text-slate-200 flex items-center gap-2 cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                    <span>Сбросить опросник</span>
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleResetOnboarding}
+                      className="h-11 px-4 rounded-xl bg-red-500/20 border border-red-500/40 text-xs font-semibold text-red-200 cursor-pointer"
+                    >
+                      Подтвердить сброс
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmReset(false)}
+                      className="h-11 px-3 rounded-xl bg-white/[0.06] text-xs text-slate-300 cursor-pointer"
+                    >
+                      Отмена
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {creatingProfile && (
+              <form
+                onSubmit={handleCreateProfile}
+                className="p-3.5 rounded-xl bg-[#0F1115] border border-white/10 flex flex-wrap items-end gap-3"
+              >
+                <div className="flex-1 min-w-[180px]">
+                  <label className="block text-[11px] text-slate-400 mb-1">Название профиля (напр. Спальня ТВ)</label>
+                  <input
+                    type="text"
+                    value={newProfileName}
+                    onChange={(e) => setNewProfileName(e.target.value)}
+                    placeholder="ТВ в спальне"
+                    className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Режим</label>
+                  <select
+                    value={newProfileMode}
+                    onChange={(e) => setNewProfileMode(e.target.value as 'senior_tv' | 'web_full')}
+                    className="h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                  >
+                    <option value="senior_tv">ТВ (спокойный профиль)</option>
+                    <option value="web_full">Полный (с аниме и дорамами)</option>
+                  </select>
+                </div>
+                <button
+                  type="submit"
+                  className="h-10 px-4 rounded-lg bg-[#E8A838] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                >
+                  Создать
+                </button>
+              </form>
+            )}
+
+            {history && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t border-white/[0.06] text-sm">
+                <div>
+                  <span className="block text-xs text-slate-400">Опросник вкусов</span>
+                  <span className="font-medium text-white">
+                    {history.onboarding_completed ? 'Пройден' : 'Ожидает прохождения'}
+                  </span>
+                </div>
+                <div>
+                  <span className="block text-xs text-slate-400">Уверенность рекомендаций</span>
+                  <span className="font-mono tabular-nums font-medium text-[#F2B84B]">
+                    {Math.round(history.profile_confidence * 100)}%
+                  </span>
+                </div>
+                <div>
+                  <span className="block text-xs text-slate-400">Стоп-фильтры</span>
+                  <span className="text-slate-200 text-xs">
+                    {history.content_filters_summary ||
+                      (history.stop_filters.length ? history.stop_filters.join(', ') : 'Не заданы')}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {activeProfile?.active_pin && (
+              <div className="pt-3 border-t border-white/[0.06] text-xs text-slate-300">
+                Активный совет на первом месте ТВ:{' '}
+                <span className="font-semibold text-[#F2B84B]">{activeProfile.active_pin.title}</span>{' '}
+                · до {formatShortDate(activeProfile.active_pin.expires_at)}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-[#181C23] border border-white/[0.08] rounded-2xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-white/[0.06] text-sm font-semibold text-white">
+              История просмотров и отметок
+            </div>
+            {!history || history.items.length === 0 ? (
+              <div className="p-6 text-center text-sm text-slate-400">
+                История пока пуста. Отметьте знакомые фильмы во вкладке «Пульт», чтобы улучшить рекомендации.
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {history.items.map((h) => (
+                  <div key={h.title_id} className="px-4 py-3 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <PosterImage src={h.poster_url} alt={h.title} className="w-10 h-14 rounded-lg shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-white truncate">{h.title}</div>
+                        <div className="text-xs text-slate-400 mt-0.5">
+                          {h.year} · {h.watch_state}
+                          {h.user_rating ? ` · Оценка: ${h.user_rating}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <span className="text-xs font-mono tabular-nums text-slate-500 shrink-0">
+                      {formatShortDate(h.updated_at)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* TAB 3: IPTV PLAYLISTS & CHANNELS */}
+      {tab === 'tv' && (
+        <section className="space-y-5">
+          {/* Add M3U Form */}
+          <form
+            onSubmit={handleAddPlaylist}
+            className="bg-[#181C23] border border-white/[0.08] rounded-2xl p-4 sm:p-5 space-y-4"
+          >
+            <h3 className="text-sm font-semibold text-white">Добавить IPTV-плейлист (M3U / XMLTV)</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input
+                type="text"
+                value={plName}
+                onChange={(e) => setPlName(e.target.value)}
+                placeholder="Название плейлиста (например, Домашнее ТВ)"
+                aria-label="Название плейлиста"
+                className="h-11 px-3.5 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+              />
+              <input
+                type="url"
+                value={plEpgUrl}
+                onChange={(e) => setPlEpgUrl(e.target.value)}
+                placeholder="URL телепрограммы XMLTV (.xml / .xml.gz) — опционально"
+                aria-label="URL телепрограммы XMLTV"
+                className="h-11 px-3.5 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5 p-1 bg-[#0F1115] rounded-xl w-fit">
+              {(
+                [
+                  { id: 'text', label: 'Вставить текст' },
+                  { id: 'url', label: 'По ссылке URL' },
+                  { id: 'file', label: 'Файл .m3u' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setPlMode(m.id)}
+                  className={`h-9 px-3 rounded-lg text-xs font-medium cursor-pointer ${
+                    plMode === m.id ? 'bg-[#181C23] text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {plMode === 'url' && (
+              <input
+                type="url"
+                value={plUrl}
+                onChange={(e) => setPlUrl(e.target.value)}
+                placeholder="https://example.com/playlist.m3u8"
+                aria-label="URL M3U плейлиста"
+                className="w-full h-11 px-3.5 rounded-xl bg-[#0F1115] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+              />
+            )}
+
+            {plMode === 'text' && (
+              <textarea
+                rows={4}
+                value={plText}
+                onChange={(e) => setPlText(e.target.value)}
+                placeholder={'#EXTM3U\n#EXTINF:-1 group-title="Кино",Кино ТВ\nhttps://example.com/live.m3u8'}
+                aria-label="Содержимое M3U плейлиста"
+                className="w-full p-3 rounded-xl bg-[#0F1115] border border-white/10 text-xs font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-[#E8A838]"
+              />
+            )}
+
+            {plMode === 'file' && (
+              <label className="flex items-center gap-3 h-12 px-4 rounded-xl bg-[#0F1115] border border-dashed border-white/20 text-xs text-slate-300 cursor-pointer">
+                <Upload className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />
+                <span>{plFile ? plFile.name : 'Выберите файл .m3u или .m3u8'}</span>
+                <input
+                  type="file"
+                  accept=".m3u,.m3u8,text/plain"
+                  onChange={(e) => setPlFile(e.target.files?.[0] || null)}
+                  className="sr-only"
+                />
+              </label>
+            )}
+
+            <button
+              type="submit"
+              disabled={submittingPl}
+              className="h-11 px-5 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] font-semibold text-sm cursor-pointer"
+            >
+              {submittingPl ? 'Импорт...' : 'Импортировать плейлист'}
+            </button>
+          </form>
+
+          {/* Existing Playlists */}
+          {playlists.length > 0 && (
+            <div className="bg-[#181C23] border border-white/[0.08] rounded-2xl divide-y divide-white/[0.06]">
+              {playlists.map((pl) => (
+                <div key={pl.playlist_id} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-white">{pl.name}</div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      {pl.source_type} · Каналов: {pl.channels_count} · Обновлён:{' '}
+                      {formatShortDate(pl.last_sync_at)}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const r = await api.syncTvPlaylist(pl.playlist_id);
+                          notify(`Плейлист обновлён: каналов ${r.channels_imported}, EPG ${r.epg_updated}`);
+                          void loadTabData();
+                        } catch (err) {
+                          notify(err instanceof Error ? err.message : 'Ошибка обновления плейлиста');
+                        }
+                      }}
+                      className="h-10 px-3 rounded-xl bg-white/[0.06] hover:bg-white/10 text-xs text-white flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Обновить</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Удалить плейлист ${pl.name}`}
+                      onClick={async () => {
+                        await api.deleteTvPlaylist(pl.playlist_id);
+                        notify(`Плейлист «${pl.name}» удалён`);
+                        void loadTabData();
+                      }}
+                      className="w-10 h-10 rounded-xl bg-white/[0.06] hover:bg-red-500/20 text-slate-300 hover:text-red-300 flex items-center justify-center cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Channels Management */}
+          <div className="bg-[#181C23] border border-white/[0.08] rounded-2xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-white/[0.06] text-sm font-semibold text-white">
+              Каналы ({channels.length})
+            </div>
+            <div className="divide-y divide-white/[0.06]">
+              {channels.map((ch) => (
+                <div key={ch.channel_id} className="p-3.5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="font-mono tabular-nums text-xs text-slate-400 w-7">
+                        {ch.number}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-white truncate">{ch.name}</div>
+                        <div className="text-xs text-slate-400 truncate">
+                          {ch.current_program || 'Без телепрограммы'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <select
+                        aria-label={`Категория для ${ch.name}`}
+                        value={ch.category_id}
+                        onChange={async (e) => {
+                          await api.patchTvChannel(ch.channel_id, { category_id: e.target.value });
+                          void loadTabData();
+                        }}
+                        className="h-9 px-2.5 rounded-lg bg-[#0F1115] border border-white/10 text-xs text-slate-200"
+                      >
+                        {tvCategories.map((cat) => (
+                          <option key={cat.category_id} value={cat.category_id}>
+                            {cat.label}
+                          </option>
+                        ))}
+                      </select>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingFallbackId(
+                            editingFallbackId === ch.channel_id ? null : ch.channel_id,
+                          );
+                          setEditingFallbackVal(ch.fallback_url_upstream || '');
+                        }}
+                        className="h-9 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/10 text-xs text-slate-300 cursor-pointer"
+                      >
+                        Резерв
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.patchTvChannel(ch.channel_id, { enabled: !ch.enabled });
+                          void loadTabData();
+                        }}
+                        className={`h-9 px-3 rounded-lg text-xs font-medium cursor-pointer ${
+                          ch.enabled
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-white/[0.05] text-slate-500'
+                        }`}
+                      >
+                        {ch.enabled ? 'Вкл' : 'Выкл'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {editingFallbackId === ch.channel_id && (
+                    <div className="flex items-center gap-2 pl-10">
+                      <input
+                        type="url"
+                        value={editingFallbackVal}
+                        onChange={(e) => setEditingFallbackVal(e.target.value)}
+                        placeholder="Резервный URL потока (https://...)"
+                        className="flex-1 h-9 px-3 rounded-lg bg-[#0F1115] border border-white/10 text-xs text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await api.patchTvChannel(ch.channel_id, {
+                              fallback_url_upstream: editingFallbackVal,
+                            });
+                            setEditingFallbackId(null);
+                            notify('Резервный поток сохранён');
+                            void loadTabData();
+                          } catch (err) {
+                            notify(err instanceof Error ? err.message : 'Некорректный URL');
+                          }
+                        }}
+                        className="h-9 px-3 rounded-lg bg-[#E8A838] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                      >
+                        Ок
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* TAB 4: SOURCES & DIAGNOSTICS LOGS */}
+      {tab === 'sources' && (
+        <section className="space-y-5">
+          {/* Metadata Catalog Sync (TMDB / Shikimori) */}
+          <form
+            onSubmit={handleSyncMetadata}
+            className="bg-[#181C23] border border-white/[0.08] rounded-2xl p-4 sm:p-5 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  Синхронизация каталогов (TMDB / Shikimori)
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Пополнение базы фильмов, сериалов и календаря онгоингов без нагрузки на сервер видеопотоками
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <select
+                aria-label="Каталог метаданных"
+                value={syncCatalogKind}
+                onChange={(e) =>
+                  setSyncCatalogKind(e.target.value as 'all' | 'tmdb' | 'shikimori')
+                }
+                className="h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-xs text-white"
+              >
+                <option value="all">Все (TMDB + Shikimori)</option>
+                <option value="tmdb">Только TMDB API</option>
+                <option value="shikimori">Только Shikimori API</option>
+              </select>
+              <input
+                type="text"
+                value={syncQuery}
+                onChange={(e) => setSyncQuery(e.target.value)}
+                placeholder="Поиск тайтла (пусто = популярные и онгоинги)"
+                aria-label="Запрос поиска для синхронизации"
+                className="h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-xs text-white placeholder:text-slate-500"
+              />
+              <button
+                type="submit"
+                disabled={syncingMeta}
+                className="h-10 px-4 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingMeta ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>{syncingMeta ? 'Загрузка...' : 'Синхронизировать'}</span>
+              </button>
+            </div>
+            {syncMetaReport && (
+              <div className="text-xs text-slate-300 flex flex-wrap items-center gap-2 pt-1">
+                <span className="text-emerald-400">
+                  Обновлено: TMDB ({syncMetaReport.tmdb_synced}), Shikimori ({syncMetaReport.shikimori_synced})
+                </span>
+                {syncMetaReport.errors.length > 0 && (
+                  <span className="text-amber-300">· {syncMetaReport.errors.join(' | ')}</span>
+                )}
+              </div>
+            )}
+          </form>
+
+          {/* Offline Cache & SD Card Settings */}
+          <div className="bg-[#181C23] border border-white/[0.08] rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-[#E8A838]" aria-hidden="true" />
+                  <span>Оффлайн-кэш серий и накопитель (SD / диск)</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Ручное скачивание по 1 серии (атомарный .part) и автоматическая очистка через 24 часа после просмотра (85%)
+                </p>
+              </div>
+              {cacheSettings && (
+                <div className="text-xs font-mono text-slate-300">
+                  Свободно: <span className="text-white font-semibold">{cacheSettings.disk_free_gb} ГБ</span>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+              <div className="md:col-span-2 space-y-1">
+                <label className="block text-[11px] text-slate-400">Путь к папке кэша (media_cache_dir)</label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={cacheDirInput}
+                    onChange={(e) => setCacheDirInput(e.target.value)}
+                    placeholder="/mnt/sdcard/beacon_cache"
+                    className="flex-1 h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-xs font-mono text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await api.checkCacheDir(cacheDirInput);
+                      setCacheCheckResult(res);
+                      notify(
+                        res.ok
+                          ? `Папка доступна для записи (${res.free_gb} ГБ свободно)`
+                          : res.error || 'Папка недоступна',
+                      );
+                    }}
+                    className="h-10 px-3 rounded-xl bg-white/[0.06] hover:bg-white/10 text-xs text-slate-200 whitespace-nowrap cursor-pointer"
+                  >
+                    Проверить права
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] text-slate-400">Минимальный резерв (ГБ)</label>
+                <input
+                  type="number"
+                  min={0.1}
+                  max={500}
+                  step={0.1}
+                  value={cacheMinFreeGb}
+                  onChange={(e) => setCacheMinFreeGb(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl bg-[#0F1115] border border-white/10 text-xs font-mono text-white"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cacheAutoCleanup24h}
+                  onChange={(e) => setCacheAutoCleanup24h(e.target.checked)}
+                  className="accent-[#E8A838]"
+                />
+                <span>Автоочистка: удалять серию через 24 часа после просмотра (85%)</span>
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={scanningCache}
+                  onClick={async () => {
+                    setScanningCache(true);
+                    try {
+                      const scan = await api.scanCacheDir();
+                      notify(
+                        `Скан завершён: файлов ${scan.scanned_files}, привязано ${scan.adopted}, готово ${scan.ready_count}`,
+                      );
+                      void loadTabData();
+                    } catch (err) {
+                      notify(err instanceof Error ? err.message : 'Ошибка сканирования папки');
+                    } finally {
+                      setScanningCache(false);
+                    }
+                  }}
+                  className="h-9 px-3.5 rounded-xl bg-white/[0.06] hover:bg-white/12 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FolderSearch className="w-3.5 h-3.5 text-[#E8A838]" aria-hidden="true" />
+                  <span>{scanningCache ? 'Сканирование...' : 'Пересканировать папку кэша'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={savingCacheCfg}
+                  onClick={async () => {
+                    setSavingCacheCfg(true);
+                    try {
+                      const saved = await api.updateCacheSettings({
+                        media_cache_dir: cacheDirInput,
+                        min_free_gb: Number(cacheMinFreeGb) || 1.5,
+                        auto_cleanup_24h: cacheAutoCleanup24h,
+                      });
+                      setCacheSettings(saved);
+                      setCacheCheckResult(null);
+                      notify('Настройки кэша сохранены');
+                    } catch (err) {
+                      notify(err instanceof Error ? err.message : 'Ошибка сохранения настроек кэша');
+                    } finally {
+                      setSavingCacheCfg(false);
+                    }
+                  }}
+                  className="h-9 px-4 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                >
+                  {savingCacheCfg ? 'Сохранение...' : 'Сохранить'}
+                </button>
+              </div>
+            </div>
+
+            {cacheCheckResult && (
+              <div
+                className={`text-xs px-3 py-2 rounded-lg border ${
+                  cacheCheckResult.ok
+                    ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                    : 'bg-red-500/10 border-red-500/20 text-red-300'
+                }`}
+              >
+                {cacheCheckResult.ok
+                  ? `Доступ на запись подтверждён (${cacheCheckResult.path} · свободно ${cacheCheckResult.free_gb} ГБ)`
+                  : cacheCheckResult.error}
+              </div>
+            )}
+
+            {cacheQueue.length > 0 && (
+              <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+                <div className="text-[11px] font-medium text-slate-400">
+                  Локальный кэш и очередь скачивания ({cacheQueue.length})
+                </div>
+                <div className="max-h-40 overflow-y-auto divide-y divide-white/[0.05] rounded-xl bg-[#0F1115] border border-white/[0.06]">
+                  {cacheQueue.map((item) => (
+                    <div
+                      key={item.cache_id}
+                      className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <span className="text-white font-medium truncate">
+                          {item.title_name || item.title_id} · С{item.season_number}Е{item.episode_number}
+                        </span>
+                        <span className="ml-2 font-mono text-[11px] text-slate-400">
+                          {item.status === 'READY'
+                            ? `Готово (${Math.round(item.size_bytes / (1024 * 1024))} МБ)`
+                            : item.status === 'DOWNLOADING'
+                            ? `Загрузка ${item.progress_percent || 0}%`
+                            : item.status === 'QUEUED'
+                            ? 'В очереди'
+                            : `Ошибка: ${item.error_message || 'сбой'}`}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.deleteCachedEpisode(item.episode_id);
+                          void loadTabData();
+                        }}
+                        aria-label={`Удалить кэш ${item.file_name}`}
+                        className="p-1.5 rounded-lg hover:bg-red-500/20 text-slate-400 hover:text-red-300 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Video & Metadata Sources */}
+          <div className="bg-[#181C23] border border-white/[0.08] rounded-2xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-white">Источники контента</h3>
+                <p className="text-[11px] text-slate-400">
+                  Резолвятся водопадом по возрастанию приоритета (прямые ссылки на ТВ)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddingSource((prev) => !prev)}
+                className="h-9 px-3 rounded-xl bg-white/[0.06] hover:bg-white/10 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Добавить источник</span>
+              </button>
+            </div>
+
+            {addingSource && (
+              <form
+                onSubmit={handleCreateSource}
+                className="p-4 bg-[#0F1115]/70 border-b border-white/[0.08] space-y-3"
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Тип провайдера</label>
+                    <select
+                      value={newSrcType}
+                      onChange={(e) =>
+                        setNewSrcType(
+                          e.target.value as 'online_extractors' | 'stremio_addon' | 'lampac_bridge',
+                        )
+                      }
+                      className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                    >
+                      <option value="stremio_addon">Stremio Addon (manifest.json)</option>
+                      <option value="online_extractors">Онлайн-экстракторы (AniLiberty / Kodik / HDRezka)</option>
+                      <option value="lampac_bridge">Lampac NextGen Bridge</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Название</label>
+                    <input
+                      type="text"
+                      value={newSrcName}
+                      onChange={(e) => setNewSrcName(e.target.value)}
+                      placeholder={
+                        newSrcType === 'stremio_addon'
+                          ? 'Stremio Cinema'
+                          : newSrcType === 'lampac_bridge'
+                          ? 'Домашний Lampac'
+                          : 'HDRezka Зеркало'
+                      }
+                      className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Приоритет (1 = первый)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={999}
+                      value={newSrcPriority}
+                      onChange={(e) => setNewSrcPriority(Number(e.target.value) || 30)}
+                      className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      {newSrcType === 'stremio_addon'
+                        ? 'URL manifest.json'
+                        : newSrcType === 'lampac_bridge'
+                        ? 'Адрес сервера Lampac (base_url)'
+                        : 'Зеркало HDRezka (base_url, опционально)'}
+                    </label>
+                    <input
+                      type="url"
+                      value={newSrcBaseUrl}
+                      onChange={(e) => setNewSrcBaseUrl(e.target.value)}
+                      placeholder={
+                        newSrcType === 'stremio_addon'
+                          ? 'https://addon.example.com/manifest.json'
+                          : newSrcType === 'lampac_bridge'
+                          ? 'http://192.168.100.10:9118'
+                          : 'https://hdrezka.ag'
+                      }
+                      className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                    />
+                  </div>
+
+                  {newSrcType === 'online_extractors' && (
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">AniLiberty API v1</label>
+                      <input
+                        type="url"
+                        value={newSrcAniLibertyUrl}
+                        onChange={(e) => setNewSrcAniLibertyUrl(e.target.value)}
+                        className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                      />
+                    </div>
+                  )}
+
+                  {newSrcType === 'lampac_bridge' && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">Эндпоинт</label>
+                        <input
+                          type="text"
+                          value={newSrcEndpoint}
+                          onChange={(e) => setNewSrcEndpoint(e.target.value)}
+                          placeholder="/lite/rezka"
+                          className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">Token (опц.)</label>
+                        <input
+                          type="text"
+                          value={newSrcToken}
+                          onChange={(e) => setNewSrcToken(e.target.value)}
+                          className="w-full h-10 px-3 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={submittingSrc}
+                    className="h-9 px-4 rounded-lg bg-[#E8A838] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                  >
+                    {submittingSrc ? 'Сохранение...' : 'Сохранить источник'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAddingSource(false)}
+                    className="h-9 px-3 rounded-lg bg-white/[0.06] text-xs text-slate-300 cursor-pointer"
+                  >
+                    Отмена
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <div className="divide-y divide-white/[0.06]">
+              {sources
+                .filter((src) => !(src.provider_key === 'seed_demo' && !src.enabled))
+                .map((src) => {
+                const testRes = sourceTestResults[src.source_id];
+                const isEditing = editingSourceId === src.source_id;
+                return (
+                  <div key={src.source_id} className="p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-white flex flex-wrap items-center gap-2">
+                          <span>{src.name}</span>
+                          <span className="px-2 py-0.5 rounded bg-white/[0.06] font-mono text-[10px] text-slate-300">
+                            {src.provider_key}
+                          </span>
+                          {src.is_metadata_only && (
+                            <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[10px]">
+                              Метаданные
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2">
+                          <span>Тайтлов: {src.titles_count}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>Приоритет: {src.priority}</span>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className={
+                              src.cookies_status === 'OK'
+                                ? 'text-emerald-400'
+                                : src.cookies_status === 'EXPIRED'
+                                ? 'text-red-400'
+                                : 'text-amber-400'
+                            }
+                          >
+                            Cookies: {src.cookies_status}
+                          </span>
+                          {src.base_url && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono text-[11px] text-slate-400 truncate max-w-[260px]">
+                                {src.base_url}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        {testRes && (
+                          <div
+                            className={`text-xs mt-1 ${
+                              testRes.ok ? 'text-emerald-400' : 'text-red-400'
+                            }`}
+                          >
+                            {testRes.ok ? '✓ ' : '✗ '}
+                            {testRes.message}
+                          </div>
+                        )}
+                        {!testRes && src.last_error && (
+                          <div className="text-xs text-amber-300 mt-1">
+                            Последняя ошибка: {src.last_error}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {src.provider_key !== 'seed_demo' && (
+                          <button
+                            type="button"
+                            onClick={() => handleSyncSourceCatalog(src)}
+                            disabled={syncingSourceId === src.source_id}
+                            className="h-9 px-3 rounded-lg bg-[#E8A838]/15 hover:bg-[#E8A838]/25 border border-[#E8A838]/40 text-xs font-medium text-[#F2B84B] inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${syncingSourceId === src.source_id ? 'animate-spin' : ''}`}
+                              aria-hidden="true"
+                            />
+                            <span>
+                              {syncingSourceId === src.source_id ? 'Обновление...' : 'Обновить каталог'}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleTestSource(src)}
+                          disabled={testingSourceId === src.source_id}
+                          className="h-9 px-3 rounded-lg bg-white/[0.06] hover:bg-white/10 text-xs text-slate-200 cursor-pointer"
+                        >
+                          {testingSourceId === src.source_id ? 'Проверка...' : 'Проверить связь'}
+                        </button>
+                        {src.source_id !== 'src_seed_demo' && !src.is_metadata_only && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditing) {
+                                setEditingSourceId(null);
+                              } else {
+                                setEditingSourceId(src.source_id);
+                                setEditSrcName(src.name);
+                                setEditSrcBaseUrl(src.base_url || '');
+                                setEditSrcEndpoint(String(src.config?.endpoint || '/lite/rezka'));
+                                setEditSrcAniUrl(
+                                  String(src.config?.aniliberty_url || 'https://aniliberty.top/api/v1'),
+                                );
+                              }
+                            }}
+                            aria-label={`Настроить ${src.name}`}
+                            className="h-9 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/10 text-xs text-slate-200 cursor-pointer"
+                          >
+                            <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                        <input
+                          type="number"
+                          min={1}
+                          max={999}
+                          aria-label={`Приоритет ${src.name}`}
+                          defaultValue={src.priority}
+                          onBlur={async (e) => {
+                            const val = Number(e.target.value);
+                            if (val >= 1 && val !== src.priority) {
+                              await api.patchSource(src.source_id, { priority: val });
+                              void loadTabData();
+                            }
+                          }}
+                          className="w-16 h-9 px-2 rounded-lg bg-[#0F1115] border border-white/10 text-xs font-mono tabular-nums text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.patchSource(src.source_id, { enabled: !src.enabled });
+                            void loadTabData();
+                          }}
+                          className={`h-9 px-3 rounded-lg text-xs font-medium cursor-pointer ${
+                            src.enabled
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-white/[0.06] text-slate-400'
+                          }`}
+                        >
+                          {src.enabled ? 'Включён' : 'Отключён'}
+                        </button>
+                        {src.source_id !== 'src_seed_demo' && src.titles_count === 0 && (
+                          <button
+                            type="button"
+                            aria-label={`Удалить ${src.name}`}
+                            onClick={async () => {
+                              try {
+                                await api.deleteSource(src.source_id);
+                                notify(`Источник «${src.name}» удалён`);
+                                void loadTabData();
+                              } catch (err) {
+                                notify(err instanceof Error ? err.message : 'Не удалось удалить источник');
+                              }
+                            }}
+                            className="w-9 h-9 rounded-lg bg-white/[0.06] hover:bg-red-500/20 text-slate-300 hover:text-red-300 flex items-center justify-center cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isEditing && (
+                      <div className="p-3 rounded-xl bg-[#0F1115] border border-white/10 grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Название</label>
+                          <input
+                            type="text"
+                            value={editSrcName}
+                            onChange={(e) => setEditSrcName(e.target.value)}
+                            className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            {src.provider_key === 'stremio_addon'
+                              ? 'URL manifest.json'
+                              : 'Зеркало / Base URL'}
+                          </label>
+                          <input
+                            type="url"
+                            value={editSrcBaseUrl}
+                            onChange={(e) => setEditSrcBaseUrl(e.target.value)}
+                            className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                          />
+                        </div>
+                        {src.provider_key === 'lampac_bridge' && (
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">Эндпоинт Lampac</label>
+                            <input
+                              type="text"
+                              value={editSrcEndpoint}
+                              onChange={(e) => setEditSrcEndpoint(e.target.value)}
+                              className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                            />
+                          </div>
+                        )}
+                        {src.provider_key === 'online_extractors' && (
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">AniLiberty API</label>
+                            <input
+                              type="url"
+                              value={editSrcAniUrl}
+                              onChange={(e) => setEditSrcAniUrl(e.target.value)}
+                              className="w-full h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white"
+                            />
+                          </div>
+                        )}
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleSaveSourceEdit(src)}
+                            className="h-9 px-3.5 rounded-lg bg-[#E8A838] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                          >
+                            Сохранить
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingSourceId(null)}
+                            className="h-9 px-3 rounded-lg bg-white/[0.06] text-xs text-slate-300 cursor-pointer"
+                          >
+                            Отмена
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="bg-[#181C23] border border-white/[0.08] rounded-2xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white">Журнал воспроизведения ТВ</h3>
+              <select
+                aria-label="Фильтр журнала по устройству"
+                value={diagDeviceFilter}
+                onChange={(e) => setDiagDeviceFilter(e.target.value)}
+                className="h-9 px-2.5 rounded-lg bg-[#0F1115] border border-white/10 text-xs text-slate-200"
+              >
+                <option value="">Все устройства</option>
+                {devices.map((d) => (
+                  <option key={d.device_id} value={d.device_id}>
+                    {d.device_name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {diagnostics.length === 0 ? (
+              <div className="p-6 text-center text-sm text-slate-400">
+                Ошибок воспроизведения и восстановлений потока не зафиксировано.
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {diagnostics.map((d) => (
+                  <div key={d.id} className="p-3.5 flex items-start justify-between gap-3 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-medium text-white flex items-center gap-2">
+                        <span
+                          className={
+                            d.event_type === 'PLAYBACK_ERROR' ? 'text-red-400' : 'text-amber-400'
+                          }
+                        >
+                          {d.event_type === 'PLAYBACK_ERROR' ? 'Ошибка' : 'Восстановление'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="truncate">{d.title_name || d.title_id || 'Поток'}</span>
+                      </div>
+                      <div className="text-slate-400 mt-1 font-mono">
+                        {d.device_id} · {d.reason_or_code || '—'}
+                        {d.http_status ? ` · HTTP ${d.http_status}` : ''}
+                        {d.resolution_height ? ` · ${d.resolution_height}p` : ''}
+                      </div>
+                    </div>
+                    <span className="font-mono tabular-nums text-slate-500 shrink-0">
+                      {formatShortDate(d.created_at)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Mobile Fixed Bottom Thumb Navigation (<= 60px -> strictly under 15% mobile sticky cap) */}
+      <nav
+        aria-label="Нижняя навигация пульта"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#0F1115]/95 backdrop-blur-md border-t border-white/[0.08] grid grid-cols-4 h-[60px]"
+      >
+        {(
+          [
+            { id: 'remote', label: 'Пульт', icon: Play },
+            { id: 'profile', label: 'Профиль', icon: History },
+            { id: 'tv', label: 'ТВ', icon: Radio },
+            { id: 'sources', label: 'Источники', icon: Server },
+          ] as const
+        ).map(({ id, label, icon: Icon }) => {
+          const active = tab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setTab(id)}
+              className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] cursor-pointer ${
+                active ? 'text-[#E8A838]' : 'text-slate-400'
+              }`}
+            >
+              <Icon className="w-5 h-5" aria-hidden="true" />
+              <span className="text-[11px] font-medium leading-none">{label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Mark Watched Modal */}
+      {markTarget && (
+        <MarkWatchedModal
+          title={markTarget}
+          profileId={activeDevice?.profile_id || selectedProfileId}
+          profileName={activeProfile?.display_name || 'ТВ'}
+          onClose={() => setMarkTarget(null)}
+          onSaved={(msg) => {
+            notify(msg);
+            void loadTabData();
+          }}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,12 @@
+name: Beacon-Media
+type: web
+runtime: python
+cmd: ".venv/bin/python run.py"
+port: 8085
+ram_limit_mb: 1024
+restart_policy: always
+min_uptime_sec: 10
+max_restarts: 10
+restart_delay_sec: 5
+healthcheck_url: "/health"
+secrets: []

@@ -1,0 +1,1398 @@
+import { ChangeEvent, MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Hls from 'hls.js';
+import {
+  Check,
+  Download,
+  FastForward,
+  HardDrive,
+  Maximize,
+  Minimize,
+  Pause,
+  PictureInPicture2,
+  Play,
+  Settings,
+  SkipForward,
+  Subtitles,
+  Tv,
+  Volume1,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import { api, formatDuration } from '../lib/api';
+import type { DeviceInfo, ResolvedPlayback, SubtitleTrack } from '../types';
+
+interface VideoPlayerModalProps {
+  /** Either VOD playback request (titleId + episodeId) or direct live TV stream */
+  mode: 'vod' | 'live';
+  titleId?: string;
+  episodeId?: string;
+  initialStudio?: string;
+  initialAudioType?: 'DUB' | 'SUB' | 'ORIGINAL';
+  profileId?: string;
+  liveChannel?: {
+    channel_id: string;
+    name: string;
+    stream_url: string;
+    current_program?: string | null;
+  };
+  onClose: () => void;
+  onProgressSaved?: () => void;
+}
+
+interface ParsedCue {
+  start: number;
+  end: number;
+  text: string;
+}
+
+const SPEEDS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+const QUALITIES = [1080, 720, 480];
+const FRAME_STEP_SEC = 1 / 24;
+
+function parseTimestampSec(raw: string): number | null {
+  const cleaned = raw.trim().replace(',', '.');
+  const parts = cleaned.split(':');
+  if (parts.length < 2 || parts.length > 3) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  if (nums.length === 3) {
+    return nums[0] * 3600 + nums[1] * 60 + nums[2];
+  }
+  return nums[0] * 60 + nums[1];
+}
+
+function parseSubtitleText(content: string): ParsedCue[] {
+  const normalized = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/^\uFEFF/, '');
+  const blocks = normalized.split(/\n{2,}/);
+  const cues: ParsedCue[] = [];
+  for (const block of blocks) {
+    const lines = block
+      .split('\n')
+      .map((l) => l.trimEnd())
+      .filter((l) => l.length > 0);
+    if (lines.length === 0) continue;
+    let timeIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeIdx === -1) continue;
+    const timingLine = lines[timeIdx];
+    const [left, rightFull] = timingLine.split('-->');
+    if (!left || !rightFull) continue;
+    const right = rightFull.trim().split(/\s+/)[0];
+    const start = parseTimestampSec(left);
+    const end = parseTimestampSec(right);
+    if (start == null || end == null || end <= start) continue;
+    const bodyLines = lines.slice(timeIdx + 1);
+    if (bodyLines.length === 0) continue;
+    const cleanText = bodyLines
+      .join('\n')
+      .replace(/<[^>]+>/g, '')
+      .trim();
+    if (cleanText) {
+      cues.push({ start, end, text: cleanText });
+    }
+  }
+  return cues;
+}
+
+function formatTimecodeDetailed(sec: number): string {
+  const clamped = Math.max(0, sec);
+  const totalMs = Math.round(clamped * 1000);
+  const ms = totalMs % 1000;
+  const whole = Math.floor(totalMs / 1000);
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const s = whole % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  const mmm = String(ms).padStart(3, '0');
+  return h > 0 ? `${h}:${mm}:${ss}.${mmm}` : `${mm}:${ss}.${mmm}`;
+}
+
+export function VideoPlayerModal({
+  mode,
+  titleId,
+  episodeId,
+  initialStudio,
+  initialAudioType,
+  profileId = 'prof_main_web',
+  liveChannel,
+  onClose,
+  onProgressSaved,
+}: VideoPlayerModalProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const progressBarRef = useRef<HTMLDivElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const lastSavedSecRef = useRef<number>(0);
+  const completed85Ref = useRef<string | null>(null);
+  const hudTimerRef = useRef<number | null>(null);
+
+  // Gesture refs (2x hold & single-vs-double-click isolation)
+  const holdTimerRef = useRef<number | null>(null);
+  const isHolding2xRef = useRef<boolean>(false);
+  const prevSpeedBeforeHoldRef = useRef<number>(1.0);
+  const spacePressedAtRef = useRef<number | null>(null);
+  const pointerDownAtRef = useRef<number | null>(null);
+  const singleClickTimerRef = useRef<number | null>(null);
+
+  const [currentEpId, setCurrentEpId] = useState<string>(episodeId || '');
+  const [selectedStudio, setSelectedStudio] = useState<string | undefined>(initialStudio);
+  const [selectedAudioType, setSelectedAudioType] = useState<'DUB' | 'SUB' | 'ORIGINAL' | undefined>(
+    initialAudioType,
+  );
+  const [quality, setQuality] = useState<number>(1080);
+  const [playback, setPlayback] = useState<ResolvedPlayback | null>(null);
+  const [loading, setLoading] = useState<boolean>(mode === 'vod');
+  const [streamError, setStreamError] = useState<string | null>(null);
+
+  const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(1.0);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [speed, setSpeed] = useState(1.0);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [hudVisible, setHudVisible] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [tvMenuOpen, setTvMenuOpen] = useState(false);
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [sendingTv, setSendingTv] = useState(false);
+
+  const [autoSkipCredits, setAutoSkipCredits] = useState(true);
+  const [autoNextEpisode, setAutoNextEpisode] = useState(true);
+  const [toastText, setToastText] = useState<string | null>(null);
+  const [holdBadgeActive, setHoldBadgeActive] = useState(false);
+
+  // Progress bar hover timestamp preview
+  const [hoverSec, setHoverSec] = useState<number | null>(null);
+  const [hoverPct, setHoverPct] = useState<number>(0);
+
+  // Subtitles state (server tracks + local VTT/SRT upload)
+  const [localSubTrack, setLocalSubTrack] = useState<SubtitleTrack | null>(null);
+  const [selectedSubId, setSelectedSubId] = useState<string>('off');
+  const [parsedCues, setParsedCues] = useState<ParsedCue[]>([]);
+  const [subFontSize, setSubFontSize] = useState<number>(20);
+  const [subBgOpacity, setSubBgOpacity] = useState<number>(0.65);
+  const [subOffsetSec, setSubOffsetSec] = useState<number>(0);
+
+  // Manual offline cache action state
+  const [cacheBusy, setCacheBusy] = useState(false);
+
+  const showToast = useCallback((msg: string, ms = 2200) => {
+    setToastText(msg);
+    window.setTimeout(() => {
+      setToastText((prev) => (prev === msg ? null : prev));
+    }, ms);
+  }, []);
+
+  const bumpHud = useCallback(() => {
+    setHudVisible(true);
+    if (hudTimerRef.current !== null) {
+      window.clearTimeout(hudTimerRef.current);
+      hudTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (hudTimerRef.current !== null) {
+      window.clearTimeout(hudTimerRef.current);
+      hudTimerRef.current = null;
+    }
+    if (!playing || settingsOpen || tvMenuOpen || !hudVisible) {
+      return;
+    }
+    hudTimerRef.current = window.setTimeout(() => {
+      setHudVisible(false);
+    }, 2500);
+    return () => {
+      if (hudTimerRef.current !== null) {
+        window.clearTimeout(hudTimerRef.current);
+        hudTimerRef.current = null;
+      }
+    };
+  }, [playing, settingsOpen, tvMenuOpen, hudVisible, currentTime]);
+
+  const persistProgress = useCallback(
+    async (forceCompleted = false) => {
+      if (mode !== 'vod' || !titleId || !currentEpId) return;
+      const vid = videoRef.current;
+      const pos = Math.floor(vid ? vid.currentTime : currentTime);
+      const dur = Math.floor(
+        (vid && Number.isFinite(vid.duration) ? vid.duration : duration) || playback?.duration_sec || 0,
+      );
+      if (!forceCompleted && Math.abs(pos - lastSavedSecRef.current) < 5 && pos < 5) return;
+      lastSavedSecRef.current = pos;
+      try {
+        await api.saveCinemaProgress({
+          title_id: titleId,
+          episode_id: currentEpId,
+          position_sec: Math.max(0, pos),
+          duration_sec: Math.max(0, dur),
+          is_completed: forceCompleted,
+          profile_id: profileId,
+        });
+        onProgressSaved?.();
+      } catch {
+        // non-blocking progress save
+      }
+    },
+    [mode, titleId, currentEpId, currentTime, duration, playback?.duration_sec, profileId, onProgressSaved],
+  );
+
+  // Load paired TV devices list for "Перекинуть на ТВ"
+  useEffect(() => {
+    if (mode !== 'vod') return;
+    api
+      .getDevices()
+      .then((res) => setDevices(res.devices || []))
+      .catch(() => setDevices([]));
+  }, [mode]);
+
+  // Resolve VOD stream whenever episode / studio / quality changes
+  useEffect(() => {
+    if (mode !== 'vod' || !titleId || !currentEpId) return;
+    let active = true;
+    setLoading(true);
+    setStreamError(null);
+    completed85Ref.current = null;
+    api
+      .resolveCinemaPlayback({
+        title_id: titleId,
+        episode_id: currentEpId,
+        studio_name: selectedStudio,
+        audio_type: selectedAudioType,
+        max_height: quality,
+        profile_id: profileId,
+      })
+      .then((res) => {
+        if (!active) return;
+        setPlayback(res);
+        setSelectedStudio(res.selected_studio);
+        setSelectedAudioType(res.selected_audio_type);
+        setDuration(res.duration_sec || 0);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setStreamError(err instanceof Error ? err.message : 'Не удалось получить поток');
+        setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mode, titleId, currentEpId, selectedStudio, selectedAudioType, quality, profileId]);
+
+  const activeStreamUrl =
+    mode === 'live' ? liveChannel?.stream_url || '' : playback?.stream_url || '';
+
+  // Mount hls.js or native playback on <video>
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !activeStreamUrl) return;
+
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+
+    const isHls = activeStreamUrl.includes('.m3u8') || playback?.format === 'HLS' || mode === 'live';
+
+    const seekResume = () => {
+      if (mode === 'vod' && playback && playback.resume_position_sec > 5) {
+        try {
+          video.currentTime = playback.resume_position_sec;
+        } catch {
+          // ignore
+        }
+      }
+      video.playbackRate = speed;
+      video.volume = volume;
+      video.muted = muted;
+      video.play().catch(() => {
+        // autoplay policy
+      });
+    };
+
+    if (isHls && Hls.isSupported()) {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: mode === 'live',
+        backBufferLength: 30,
+      });
+      hlsRef.current = hls;
+      hls.loadSource(activeStreamUrl);
+      hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, seekResume);
+      hls.on(Hls.Events.ERROR, (_ev, data) => {
+        if (data.fatal) {
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && playback?.fallback_url) {
+            hls.loadSource(playback.fallback_url);
+          } else {
+            setStreamError('Поток недоступен в текущем окружении.');
+          }
+        }
+      });
+    } else {
+      video.src = activeStreamUrl;
+      video.addEventListener('loadedmetadata', seekResume, { once: true });
+    }
+
+    return () => {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+  }, [activeStreamUrl, mode, playback?.format, playback?.fallback_url]);
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = speed;
+    }
+  }, [speed]);
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.volume = volume;
+      videoRef.current.muted = muted;
+    }
+  }, [volume, muted]);
+
+  // All subtitle tracks available (server + user loaded)
+  const subtitleTracks = useMemo(() => {
+    const list: SubtitleTrack[] = [...(playback?.subtitles || [])];
+    if (localSubTrack) list.push(localSubTrack);
+    return list;
+  }, [playback?.subtitles, localSubTrack]);
+
+  // Fetch & parse selected subtitle track into custom timed cues
+  useEffect(() => {
+    if (selectedSubId === 'off') {
+      setParsedCues([]);
+      return;
+    }
+    const track = subtitleTracks.find((t) => t.id === selectedSubId);
+    if (!track) {
+      setParsedCues([]);
+      return;
+    }
+    let cancelled = false;
+    fetch(track.url)
+      .then((r) => r.text())
+      .then((txt) => {
+        if (!cancelled) {
+          setParsedCues(parseSubtitleText(txt));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setParsedCues([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSubId, subtitleTracks]);
+
+  const activeSubtitleCue = useMemo(() => {
+    if (selectedSubId === 'off' || parsedCues.length === 0) return null;
+    const t = currentTime - subOffsetSec;
+    return parsedCues.find((c) => t >= c.start && t <= c.end) || null;
+  }, [selectedSubId, parsedCues, currentTime, subOffsetSec]);
+
+  // Periodic progress save every 10s + instant 85% auto-completion trigger
+  useEffect(() => {
+    if (mode !== 'vod') return;
+    const id = window.setInterval(() => {
+      void persistProgress(false);
+    }, 10000);
+    return () => window.clearInterval(id);
+  }, [mode, persistProgress]);
+
+  useEffect(() => {
+    if (mode !== 'vod' || !playback || !currentEpId) return;
+    const effDur = duration || playback.duration_sec || 0;
+    if (effDur <= 0) return;
+    if (currentTime / effDur >= 0.85 && completed85Ref.current !== currentEpId) {
+      completed85Ref.current = currentEpId;
+      void persistProgress(true);
+      showToast('Серия отмечена просмотренной (85%)');
+    }
+  }, [mode, playback, currentEpId, currentTime, duration, persistProgress, showToast]);
+
+  const handleClose = useCallback(() => {
+    void persistProgress(false);
+    onClose();
+  }, [persistProgress, onClose]);
+
+  const togglePlay = useCallback(() => {
+    const v = videoRef.current;
+    bumpHud();
+    if (!v) return;
+    if (v.paused) {
+      v.play().catch(() => {});
+    } else {
+      v.pause();
+      void persistProgress(false);
+    }
+  }, [bumpHud, persistProgress]);
+
+  const seekBy = useCallback(
+    (delta: number, toastLabel?: string) => {
+      const v = videoRef.current;
+      const maxDur = (v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration) || 3600;
+      const base = v && Number.isFinite(v.currentTime) ? v.currentTime : currentTime;
+      const next = Math.max(0, Math.min(maxDur, base + delta));
+      if (v) {
+        try {
+          v.currentTime = next;
+        } catch {
+          // ignore
+        }
+      }
+      setCurrentTime(next);
+      bumpHud();
+      if (toastLabel) showToast(toastLabel);
+    },
+    [currentTime, duration, bumpHud, showToast],
+  );
+
+  const stepFrame = useCallback(
+    (direction: -1 | 1) => {
+      const v = videoRef.current;
+      if (v && !v.paused) {
+        v.pause();
+      }
+      const maxDur = (v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration) || 3600;
+      const base = v && Number.isFinite(v.currentTime) ? v.currentTime : currentTime;
+      const next = Math.max(0, Math.min(maxDur, base + direction * FRAME_STEP_SEC));
+      if (v) {
+        try {
+          v.currentTime = next;
+        } catch {
+          // ignore
+        }
+      }
+      setCurrentTime(next);
+      bumpHud();
+      showToast(`${direction > 0 ? '+1 кадр' : '−1 кадр'} · ${formatTimecodeDetailed(next)}`, 1600);
+    },
+    [currentTime, duration, bumpHud, showToast],
+  );
+
+  const goToNextEpisode = useCallback(() => {
+    if (!playback?.next_episode) return;
+    void persistProgress(true);
+    setCurrentEpId(playback.next_episode.episode_id);
+    setCurrentTime(0);
+    showToast(`Сезон ${playback.next_episode.season_number} · Серия ${playback.next_episode.episode_number}`);
+  }, [playback?.next_episode, persistProgress, showToast]);
+
+  const handleSkipOpeningOrCredits = useCallback(() => {
+    const v = videoRef.current;
+    const nowSec = v && Number.isFinite(v.currentTime) ? v.currentTime : currentTime;
+    if (
+      playback?.credits_start_sec != null &&
+      nowSec >= playback.credits_start_sec &&
+      playback.next_episode
+    ) {
+      goToNextEpisode();
+      return;
+    }
+    if (
+      playback?.intro_start_sec != null &&
+      playback?.intro_end_sec != null &&
+      nowSec >= playback.intro_start_sec &&
+      nowSec < playback.intro_end_sec
+    ) {
+      const target = playback.intro_end_sec;
+      if (v) {
+        try {
+          v.currentTime = target;
+        } catch {
+          // ignore
+        }
+      }
+      setCurrentTime(target);
+      showToast('Опенинг пропущен');
+      return;
+    }
+    seekBy(85, '+85 сек');
+  }, [
+    currentTime,
+    playback?.intro_start_sec,
+    playback?.intro_end_sec,
+    playback?.credits_start_sec,
+    playback?.next_episode,
+    goToNextEpisode,
+    seekBy,
+    showToast,
+  ]);
+
+  const toggleFullscreen = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    if (!document.fullscreenElement) {
+      el.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }, []);
+
+  const togglePiP = useCallback(async () => {
+    const v = videoRef.current;
+    if (!v || !document.pictureInPictureEnabled) {
+      showToast('Режим PiP не поддерживается браузером');
+      return;
+    }
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else {
+        await v.requestPictureInPicture();
+      }
+    } catch {
+      showToast('Не удалось включить PiP');
+    }
+  }, [showToast]);
+
+  const start2xHold = useCallback(() => {
+    if (isHolding2xRef.current) return;
+    isHolding2xRef.current = true;
+    prevSpeedBeforeHoldRef.current = speed;
+    setSpeed(2.0);
+    setHoldBadgeActive(true);
+    const v = videoRef.current;
+    if (v && v.paused) {
+      v.play().catch(() => {});
+    }
+  }, [speed]);
+
+  const end2xHold = useCallback((): boolean => {
+    if (!isHolding2xRef.current) return false;
+    isHolding2xRef.current = false;
+    setSpeed(prevSpeedBeforeHoldRef.current || 1.0);
+    setHoldBadgeActive(false);
+    return true;
+  }, []);
+
+  // Keyboard shortcuts: hold Space (>250ms = 2x speed), tap Space (play/pause), ','/'.' (frame step), Arrows, F, N, Escape
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+
+      bumpHud();
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (e.repeat) return;
+        spacePressedAtRef.current = performance.now();
+        holdTimerRef.current = window.setTimeout(() => {
+          start2xHold();
+        }, 250);
+      } else if (e.key === ',' || e.key === '<' || e.code === 'Comma') {
+        e.preventDefault();
+        stepFrame(-1);
+      } else if (e.key === '.' || e.key === '>' || e.code === 'Period') {
+        e.preventDefault();
+        stepFrame(1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        seekBy(10, '+10 сек');
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        seekBy(-10, '−10 сек');
+      } else if (e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        toggleFullscreen();
+      } else if (e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        goToNextEpisode();
+      } else if (e.key === 'Escape') {
+        if (settingsOpen) {
+          setSettingsOpen(false);
+        } else if (tvMenuOpen) {
+          setTvMenuOpen(false);
+        } else if (!document.fullscreenElement) {
+          handleClose();
+        }
+      }
+    }
+
+    function onKeyUp(e: KeyboardEvent) {
+      if (e.code !== 'Space') return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      e.preventDefault();
+      if (holdTimerRef.current !== null) {
+        window.clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+      const wasHold = end2xHold();
+      const heldMs = spacePressedAtRef.current != null ? performance.now() - spacePressedAtRef.current : 0;
+      spacePressedAtRef.current = null;
+      if (!wasHold && heldMs < 250) {
+        togglePlay();
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [
+    bumpHud,
+    start2xHold,
+    end2xHold,
+    togglePlay,
+    stepFrame,
+    seekBy,
+    toggleFullscreen,
+    goToNextEpisode,
+    handleClose,
+    settingsOpen,
+    tvMenuOpen,
+  ]);
+
+  useEffect(() => {
+    function onFsChange() {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    }
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  // Video pointer gestures: hold LMB (>250ms -> 2x speed), double click left/right half (±10s), tap (play/pause)
+  const handleStagePointerDown = () => {
+    bumpHud();
+    if (settingsOpen) {
+      setSettingsOpen(false);
+      return;
+    }
+    if (tvMenuOpen) {
+      setTvMenuOpen(false);
+      return;
+    }
+    pointerDownAtRef.current = performance.now();
+    holdTimerRef.current = window.setTimeout(() => {
+      start2xHold();
+    }, 250);
+  };
+
+  const handleStagePointerUp = (e: MouseEvent<HTMLDivElement>) => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    const wasHold = end2xHold();
+    const downAt = pointerDownAtRef.current;
+    pointerDownAtRef.current = null;
+    if (wasHold || downAt == null || performance.now() - downAt >= 250) {
+      return;
+    }
+    if (e.detail >= 2) {
+      if (singleClickTimerRef.current !== null) {
+        window.clearTimeout(singleClickTimerRef.current);
+        singleClickTimerRef.current = null;
+      }
+      const rect = e.currentTarget.getBoundingClientRect();
+      const relX = e.clientX - rect.left;
+      if (relX < rect.width * 0.5) {
+        seekBy(-10, '−10 сек');
+      } else {
+        seekBy(10, '+10 сек');
+      }
+      return;
+    }
+    if (singleClickTimerRef.current !== null) {
+      window.clearTimeout(singleClickTimerRef.current);
+    }
+    singleClickTimerRef.current = window.setTimeout(() => {
+      singleClickTimerRef.current = null;
+      togglePlay();
+    }, 210);
+  };
+
+  // Auto-skip intro & credits only when toggle enabled
+  const introHandledRef = useRef<string | null>(null);
+  const creditsHandledRef = useRef<string | null>(null);
+  const effDur = duration || playback?.duration_sec || 0;
+
+  const inIntroWindow =
+    mode === 'vod' &&
+    playback?.intro_start_sec != null &&
+    playback?.intro_end_sec != null &&
+    currentTime >= playback.intro_start_sec &&
+    currentTime < playback.intro_end_sec;
+
+  const inCreditsWindow =
+    mode === 'vod' &&
+    playback?.credits_start_sec != null &&
+    effDur > 0 &&
+    currentTime >= playback.credits_start_sec;
+
+  useEffect(() => {
+    if (mode !== 'vod' || !playback || !autoSkipCredits) return;
+    if (
+      inIntroWindow &&
+      playback.intro_end_sec != null &&
+      introHandledRef.current !== playback.episode_id
+    ) {
+      introHandledRef.current = playback.episode_id;
+      const v = videoRef.current;
+      if (v) v.currentTime = playback.intro_end_sec;
+      setCurrentTime(playback.intro_end_sec);
+      showToast('Опенинг пропущен автоматически');
+    }
+  }, [mode, playback, autoSkipCredits, inIntroWindow, showToast]);
+
+  useEffect(() => {
+    if (
+      mode === 'vod' &&
+      autoSkipCredits &&
+      autoNextEpisode &&
+      playback?.credits_start_sec != null &&
+      playback.next_episode &&
+      currentTime >= playback.credits_start_sec &&
+      creditsHandledRef.current !== playback.episode_id
+    ) {
+      creditsHandledRef.current = playback.episode_id;
+      goToNextEpisode();
+    }
+  }, [mode, autoSkipCredits, autoNextEpisode, playback, currentTime, goToNextEpisode]);
+
+  async function handleCastToTv(targetDevice: DeviceInfo) {
+    if (!titleId || !currentEpId) return;
+    setSendingTv(true);
+    try {
+      const pos = Math.floor(videoRef.current?.currentTime || currentTime);
+      await api.remotePlay(targetDevice.device_id, {
+        title_id: titleId,
+        episode_id: currentEpId,
+        position_sec: pos,
+        force_interrupt: true,
+      });
+      videoRef.current?.pause();
+      setTvMenuOpen(false);
+      showToast(`Отправлено на «${targetDevice.device_name}» (${formatDuration(pos)})`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Не удалось отправить на ТВ');
+    } finally {
+      setSendingTv(false);
+    }
+  }
+
+  async function handleQueueCurrentEpisodeCache() {
+    if (!titleId || !currentEpId) return;
+    setCacheBusy(true);
+    try {
+      await api.queueEpisodeCache({
+        title_id: titleId,
+        episode_id: currentEpId,
+        voiceover: selectedStudio,
+        profile_id: profileId,
+      });
+      showToast('Серия добавлена в очередь кэширования на диск');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Ошибка постановки в кэш');
+    } finally {
+      setCacheBusy(false);
+    }
+  }
+
+  function handleLocalSubUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const id = `local_${Date.now()}`;
+    setLocalSubTrack({
+      id,
+      label: file.name,
+      lang: 'ru',
+      url,
+      format: file.name.toLowerCase().endsWith('.srt') ? 'srt' : 'vtt',
+    });
+    setSelectedSubId(id);
+    showToast(`Субтитры: ${file.name}`);
+  }
+
+  const progressPct = effDur > 0 ? Math.min(100, (currentTime / effDur) * 100) : 0;
+  const introStartPct =
+    effDur > 0 && playback?.intro_start_sec != null
+      ? Math.max(0, Math.min(100, (playback.intro_start_sec / effDur) * 100))
+      : null;
+  const introWidthPct =
+    effDur > 0 && playback?.intro_start_sec != null && playback?.intro_end_sec != null
+      ? Math.max(0, Math.min(100, ((playback.intro_end_sec - playback.intro_start_sec) / effDur) * 100))
+      : null;
+  const creditsStartPct =
+    effDur > 0 && playback?.credits_start_sec != null
+      ? Math.max(0, Math.min(100, (playback.credits_start_sec / effDur) * 100))
+      : null;
+
+  return (
+    <div
+      ref={containerRef}
+      onMouseMove={bumpHud}
+      className={`fixed inset-0 z-50 bg-black text-white select-none overflow-hidden ${
+        !hudVisible && playing && !settingsOpen && !tvMenuOpen ? 'cursor-none' : ''
+      }`}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Видеоплеер"
+    >
+      {/* Fullscreen Video Canvas */}
+      <div
+        className="absolute inset-0 flex items-center justify-center bg-black"
+        onPointerDown={handleStagePointerDown}
+        onPointerUp={handleStagePointerUp}
+      >
+        <video
+          ref={videoRef}
+          className="w-full h-full object-contain pointer-events-none"
+          playsInline
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onTimeUpdate={() => {
+            const v = videoRef.current;
+            if (v) setCurrentTime(v.currentTime);
+          }}
+          onLoadedMetadata={() => {
+            const v = videoRef.current;
+            if (v && Number.isFinite(v.duration) && v.duration > 0) {
+              setDuration(v.duration);
+            }
+          }}
+          onEnded={() => {
+            void persistProgress(true);
+            if (mode === 'vod' && autoNextEpisode && playback?.next_episode) {
+              goToNextEpisode();
+            }
+          }}
+        />
+
+        {loading && (
+          <div className="absolute inset-0 flex items-center justify-center bg-black/50 backdrop-blur-sm pointer-events-none">
+            <div className="px-4 py-2 rounded-full bg-black/60 border border-white/10 text-xs text-slate-200">
+              Загрузка потока...
+            </div>
+          </div>
+        )}
+
+        {streamError && !loading && (
+          <div className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none">
+            <div className="max-w-md bg-black/75 backdrop-blur-md border border-white/10 rounded-2xl p-5 text-center space-y-2">
+              <p className="text-sm font-medium text-amber-300">{streamError}</p>
+            </div>
+          </div>
+        )}
+
+        {/* Custom synchronized subtitle overlay */}
+        {activeSubtitleCue && (
+          <div
+            className="absolute inset-x-4 flex justify-center pointer-events-none transition-all duration-150"
+            style={{ bottom: hudVisible ? '108px' : '40px' }}
+          >
+            <div
+              className="max-w-3xl text-center px-3.5 py-1.5 rounded-lg leading-snug whitespace-pre-line text-white shadow-lg"
+              style={{
+                fontSize: `${subFontSize}px`,
+                backgroundColor: `rgba(8, 10, 14, ${subBgOpacity})`,
+              }}
+            >
+              {activeSubtitleCue.text}
+            </div>
+          </div>
+        )}
+
+        {/* 2x hold speed badge at top center */}
+        {holdBadgeActive && (
+          <div className="absolute top-16 left-1/2 -translate-x-1/2 px-4 py-1.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-sm font-mono font-semibold text-[#F2B84B] flex items-center gap-1.5 pointer-events-none shadow-xl">
+            <span>2x</span>
+            <FastForward className="w-4 h-4 fill-current" aria-hidden="true" />
+          </div>
+        )}
+
+        {/* Transient status toast */}
+        {toastText && (
+          <div className="absolute top-28 left-1/2 -translate-x-1/2 px-4 py-2 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-xs font-medium text-white pointer-events-none shadow-lg">
+            {toastText}
+          </div>
+        )}
+      </div>
+
+      {/* Top Translucent Gradient HUD */}
+      <div
+        className={`absolute top-0 inset-x-0 z-20 flex items-center justify-between gap-4 px-5 sm:px-7 py-4 bg-gradient-to-b from-black/80 via-black/35 to-transparent transition-opacity duration-200 ${
+          hudVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        }`}
+      >
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm sm:text-base font-semibold text-white truncate drop-shadow">
+              {mode === 'live' ? liveChannel?.name : playback?.display_title || 'Загрузка...'}
+            </h2>
+            {playback?.is_cached && (
+              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/30 text-[10px] font-medium text-emerald-300 shrink-0 flex items-center gap-1">
+                <HardDrive className="w-3 h-3" aria-hidden="true" />
+                <span>Кэш</span>
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-slate-300/90 truncate drop-shadow">
+            {mode === 'live'
+              ? liveChannel?.current_program || 'Прямой эфир'
+              : `${playback?.display_subtitle || ''}${playback?.audio_label ? ` · ${playback.audio_label}` : ''}`}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleClose}
+          aria-label="Закрыть плеер"
+          className="w-9 h-9 rounded-full bg-black/45 backdrop-blur-md border border-white/10 hover:bg-white/15 flex items-center justify-center text-slate-100 cursor-pointer transition-colors"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      {/* Floating Contextual Skip Pill — visible ONLY inside OP or ED window */}
+      {(inIntroWindow || inCreditsWindow) && mode === 'vod' && (
+        <button
+          type="button"
+          onClick={handleSkipOpeningOrCredits}
+          className="absolute right-6 z-30 h-9 px-4 rounded-full bg-black/65 backdrop-blur-md border border-white/15 hover:bg-[#E8A838] hover:text-[#0F1115] hover:border-[#E8A838] text-xs font-semibold text-white inline-flex items-center gap-1.5 shadow-xl cursor-pointer transition-all"
+          style={{ bottom: hudVisible ? '96px' : '28px' }}
+        >
+          <FastForward className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>{inCreditsWindow && playback?.next_episode ? 'Следующая серия' : 'Пропустить (+85с)'}</span>
+        </button>
+      )}
+
+      {/* Bottom Translucent Gradient HUD */}
+      <div
+        className={`absolute bottom-0 inset-x-0 z-20 px-5 sm:px-7 pt-10 pb-4 bg-gradient-to-t from-black/85 via-black/45 to-transparent transition-opacity duration-200 ${
+          hudVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        }`}
+      >
+        {/* Slim Progress Bar with Hover Timestamp Preview + OP/ED ticks */}
+        {mode === 'vod' && (
+          <div
+            ref={progressBarRef}
+            className="relative group/bar py-2 cursor-pointer"
+            onMouseMove={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              setHoverPct(ratio * 100);
+              setHoverSec(effDur > 0 ? ratio * effDur : 0);
+            }}
+            onMouseLeave={() => setHoverSec(null)}
+            onClick={(e) => {
+              if (!effDur) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              const nextSec = ratio * effDur;
+              if (videoRef.current) videoRef.current.currentTime = nextSec;
+              setCurrentTime(nextSec);
+            }}
+          >
+            {hoverSec !== null && (
+              <div
+                className="absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-black/80 backdrop-blur-md border border-white/15 text-[11px] font-mono tabular-nums text-white pointer-events-none"
+                style={{ left: `${hoverPct}%` }}
+              >
+                {formatDuration(Math.floor(hoverSec))}
+              </div>
+            )}
+
+            <div className="relative h-1.5 group-hover/bar:h-2 transition-all w-full rounded-full bg-white/20 overflow-hidden">
+              {introStartPct != null && introWidthPct != null && introWidthPct > 0 && (
+                <div
+                  className="absolute inset-y-0 bg-sky-400/55"
+                  style={{ left: `${introStartPct}%`, width: `${introWidthPct}%` }}
+                />
+              )}
+              {creditsStartPct != null && (
+                <div
+                  className="absolute inset-y-0 right-0 bg-amber-300/45"
+                  style={{ left: `${creditsStartPct}%` }}
+                />
+              )}
+              <div
+                className="relative h-full bg-[#E8A838] rounded-full transition-[width] duration-75"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Compact Controls Row */}
+        <div className="flex items-center justify-between gap-3 pt-1">
+          <div className="flex items-center gap-2 sm:gap-3">
+            <button
+              type="button"
+              onClick={togglePlay}
+              aria-label={playing ? 'Пауза' : 'Воспроизвести'}
+              className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md flex items-center justify-center text-white cursor-pointer transition-colors"
+            >
+              {playing ? (
+                <Pause className="w-4 h-4 fill-current" />
+              ) : (
+                <Play className="w-4 h-4 fill-current ml-0.5" />
+              )}
+            </button>
+
+            {/* Hover-expandable volume control */}
+            <div className="group/vol flex items-center">
+              <button
+                type="button"
+                onClick={() => setMuted((m) => !m)}
+                aria-label={muted || volume === 0 ? 'Включить звук' : 'Выключить звук'}
+                className="w-9 h-9 rounded-full hover:bg-white/15 flex items-center justify-center text-slate-200 cursor-pointer"
+              >
+                {muted || volume === 0 ? (
+                  <VolumeX className="w-4 h-4" />
+                ) : volume < 0.5 ? (
+                  <Volume1 className="w-4 h-4" />
+                ) : (
+                  <Volume2 className="w-4 h-4" />
+                )}
+              </button>
+              <div className="w-0 overflow-hidden group-hover/vol:w-20 transition-all duration-200 flex items-center">
+                <input
+                  type="range"
+                  aria-label="Громкость"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={muted ? 0 : volume}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    setVolume(val);
+                    setMuted(val === 0);
+                  }}
+                  className="w-18 ml-1 accent-[#E8A838] cursor-pointer"
+                />
+              </div>
+            </div>
+
+            {mode === 'vod' && (
+              <span className="text-xs font-mono tabular-nums text-slate-200/90">
+                {formatDuration(Math.floor(currentTime))} / {formatDuration(Math.floor(effDur))}
+              </span>
+            )}
+
+            {mode === 'vod' && playback?.next_episode && (
+              <button
+                type="button"
+                onClick={goToNextEpisode}
+                aria-label="Следующая серия"
+                title="Следующая серия"
+                className="h-8 px-2.5 rounded-full hover:bg-white/15 flex items-center gap-1 text-xs text-slate-200 cursor-pointer"
+              >
+                <SkipForward className="w-4 h-4" />
+                <span className="hidden md:inline">Следующая</span>
+              </button>
+            )}
+          </div>
+
+          {/* Right compact icons: Cast to TV, Gear Settings, PiP, Fullscreen */}
+          <div className="relative flex items-center gap-1.5">
+            {mode === 'vod' && devices.length > 0 && (
+              <div className="relative">
+                <button
+                  type="button"
+                  disabled={sendingTv}
+                  onClick={() => {
+                    if (devices.length === 1) {
+                      void handleCastToTv(devices[0]);
+                    } else {
+                      setTvMenuOpen((o) => !o);
+                      setSettingsOpen(false);
+                    }
+                  }}
+                  className="h-8 px-3 rounded-full bg-black/45 backdrop-blur-md border border-white/10 hover:bg-white/15 text-xs font-medium text-slate-100 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Tv className="w-3.5 h-3.5 text-[#E8A838]" aria-hidden="true" />
+                  <span className="hidden sm:inline">Перекинуть на ТВ</span>
+                </button>
+
+                {tvMenuOpen && devices.length > 1 && (
+                  <div className="absolute right-0 bottom-11 w-60 p-2 rounded-2xl bg-[#12161E]/90 backdrop-blur-xl border border-white/12 shadow-2xl space-y-1 z-30">
+                    <div className="px-2 py-1 text-[11px] font-medium text-slate-400">
+                      Выберите телевизор
+                    </div>
+                    {devices.map((dev) => (
+                      <button
+                        key={dev.device_id}
+                        type="button"
+                        onClick={() => void handleCastToTv(dev)}
+                        className="w-full px-2.5 py-2 rounded-xl hover:bg-white/10 text-left flex items-center justify-between text-xs text-white cursor-pointer"
+                      >
+                        <span className="truncate">{dev.device_name}</span>
+                        <span
+                          className={`text-[10px] ${
+                            dev.ws_connected ? 'text-emerald-400' : 'text-slate-500'
+                          }`}
+                        >
+                          {dev.ws_connected ? 'онлайн' : 'офлайн'}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {mode === 'vod' && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsOpen((o) => !o);
+                    setTvMenuOpen(false);
+                  }}
+                  aria-label="Настройки плеера"
+                  className={`w-9 h-9 rounded-full backdrop-blur-md border flex items-center justify-center cursor-pointer transition-colors ${
+                    settingsOpen
+                      ? 'bg-[#E8A838] text-[#0F1115] border-[#E8A838]'
+                      : 'bg-black/45 border-white/10 hover:bg-white/15 text-slate-100'
+                  }`}
+                >
+                  <Settings className="w-4 h-4" />
+                </button>
+
+                {settingsOpen && (
+                  <div className="absolute right-0 bottom-11 w-80 max-h-[75vh] overflow-y-auto p-3.5 rounded-2xl bg-[#12161E]/90 backdrop-blur-xl border border-white/12 shadow-2xl space-y-3.5 text-xs z-30">
+                    {/* Audio / Voiceover */}
+                    {playback && playback.available_audio.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-medium text-slate-400">Озвучка / источник</div>
+                        <select
+                          aria-label="Выбор озвучки"
+                          value={`${selectedStudio || ''}::${selectedAudioType || 'DUB'}`}
+                          onChange={(e) => {
+                            const [st, at] = e.target.value.split('::');
+                            setSelectedStudio(st);
+                            setSelectedAudioType((at as 'DUB' | 'SUB' | 'ORIGINAL') || 'DUB');
+                            showToast(`Озвучка: ${st}`);
+                          }}
+                          className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/10 text-xs text-white"
+                        >
+                          {playback.available_audio.map((tr) => (
+                            <option
+                              key={`${tr.studio_name}-${tr.audio_type}`}
+                              value={`${tr.studio_name}::${tr.audio_type}`}
+                              className="bg-[#12161E]"
+                            >
+                              {tr.audio_label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {/* Quality & Speed */}
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-medium text-slate-400">Качество</div>
+                        <div className="flex gap-1">
+                          {QUALITIES.map((q) => (
+                            <button
+                              key={q}
+                              type="button"
+                              onClick={() => setQuality(q)}
+                              className={`flex-1 h-7 rounded-lg font-mono text-[11px] cursor-pointer ${
+                                quality === q
+                                  ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                                  : 'bg-white/[0.06] text-slate-300 hover:bg-white/10'
+                              }`}
+                            >
+                              {q}p
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-medium text-slate-400">Скорость</div>
+                        <select
+                          aria-label="Скорость воспроизведения"
+                          value={speed}
+                          onChange={(e) => setSpeed(Number(e.target.value))}
+                          className="w-full h-7 px-2 rounded-lg bg-white/[0.06] border border-white/10 font-mono text-[11px] text-white"
+                        >
+                          {SPEEDS.map((sp) => (
+                            <option key={sp} value={sp} className="bg-[#12161E]">
+                              {sp}x
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* Subtitles */}
+                    <div className="space-y-2 pt-2 border-t border-white/10">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-slate-400 flex items-center gap-1">
+                          <Subtitles className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Субтитры (VTT / SRT)</span>
+                        </span>
+                        <label className="text-[11px] text-[#F2B84B] hover:underline cursor-pointer">
+                          Загрузить файл
+                          <input
+                            type="file"
+                            accept=".vtt,.srt,text/vtt"
+                            onChange={handleLocalSubUpload}
+                            className="hidden"
+                          />
+                        </label>
+                      </div>
+
+                      <select
+                        aria-label="Дорожка субтитров"
+                        value={selectedSubId}
+                        onChange={(e) => setSelectedSubId(e.target.value)}
+                        className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/10 text-xs text-white"
+                      >
+                        <option value="off" className="bg-[#12161E]">
+                          Выключены
+                        </option>
+                        {subtitleTracks.map((st) => (
+                          <option key={st.id} value={st.id} className="bg-[#12161E]">
+                            {st.label} ({st.format.toUpperCase()})
+                          </option>
+                        ))}
+                      </select>
+
+                      {selectedSubId !== 'off' && (
+                        <div className="space-y-2 pt-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] text-slate-400">Размер: {subFontSize}px</span>
+                            <input
+                              type="range"
+                              min={14}
+                              max={32}
+                              step={1}
+                              value={subFontSize}
+                              onChange={(e) => setSubFontSize(Number(e.target.value))}
+                              className="w-28 accent-[#E8A838]"
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] text-slate-400">
+                              Фон: {Math.round(subBgOpacity * 100)}%
+                            </span>
+                            <input
+                              type="range"
+                              min={0}
+                              max={0.9}
+                              step={0.05}
+                              value={subBgOpacity}
+                              onChange={(e) => setSubBgOpacity(Number(e.target.value))}
+                              className="w-28 accent-[#E8A838]"
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] text-slate-400">
+                              Сдвиг: {subOffsetSec >= 0 ? `+${subOffsetSec.toFixed(1)}` : subOffsetSec.toFixed(1)}с
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setSubOffsetSec((v) => Math.round((v - 0.5) * 10) / 10)}
+                                className="px-2 h-6 rounded bg-white/[0.08] hover:bg-white/15 font-mono cursor-pointer"
+                              >
+                                −0.5с
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSubOffsetSec(0)}
+                                className="px-1.5 h-6 rounded bg-white/[0.06] hover:bg-white/15 text-[10px] cursor-pointer"
+                              >
+                                0
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSubOffsetSec((v) => Math.round((v + 0.5) * 10) / 10)}
+                                className="px-2 h-6 rounded bg-white/[0.08] hover:bg-white/15 font-mono cursor-pointer"
+                              >
+                                +0.5с
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Automation toggles */}
+                    <div className="space-y-2 pt-2 border-t border-white/10">
+                      <label className="flex items-center justify-between gap-2 cursor-pointer">
+                        <span className="text-slate-200">Автопропуск опенинга/концовки</span>
+                        <input
+                          type="checkbox"
+                          checked={autoSkipCredits}
+                          onChange={(e) => setAutoSkipCredits(e.target.checked)}
+                          className="accent-[#E8A838]"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between gap-2 cursor-pointer">
+                        <span className="text-slate-200">Автопереход следующей серии</span>
+                        <input
+                          type="checkbox"
+                          checked={autoNextEpisode}
+                          onChange={(e) => setAutoNextEpisode(e.target.checked)}
+                          className="accent-[#E8A838]"
+                        />
+                      </label>
+                    </div>
+
+                    {/* Offline Cache Button */}
+                    <div className="pt-2 border-t border-white/10">
+                      <button
+                        type="button"
+                        disabled={cacheBusy || Boolean(playback?.is_cached)}
+                        onClick={() => void handleQueueCurrentEpisodeCache()}
+                        className="w-full h-8 px-3 rounded-lg bg-white/[0.08] hover:bg-white/15 disabled:opacity-60 text-white font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        {playback?.is_cached ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>Серия уже в кэше</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="w-3.5 h-3.5 text-[#E8A838]" />
+                            <span>{cacheBusy ? 'Добавление...' : 'Скачать серию в кэш'}</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={togglePiP}
+              aria-label="Картинка в картинке"
+              className="w-9 h-9 rounded-full hover:bg-white/15 flex items-center justify-center text-slate-200 cursor-pointer"
+            >
+              <PictureInPicture2 className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              aria-label={isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'}
+              className="w-9 h-9 rounded-full hover:bg-white/15 flex items-center justify-center text-slate-200 cursor-pointer"
+            >
+              {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

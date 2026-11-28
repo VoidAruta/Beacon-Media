@@ -1,0 +1,777 @@
+"""Playback resolution service: direct-link default, mixed-codec proxy fallback, multi-source waterfall & prefetch cache."""
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+from app.core.config import Settings
+from app.core.errors import ApiError
+from app.core.time_utils import to_iso_utc, utc_now
+from app.db.connection import Database
+from app.media.stream_proxy import (
+    _is_variant_ms_omx_compatible,
+    ATTR_PAIR_RE,
+    HlsVariant,
+    is_master_playlist,
+)
+from app.providers.base import (
+    IncompatibleCodecError,
+    PlaybackContextDTO,
+    ProviderError,
+    ResolvedStreamDTO,
+    is_tv_incompatible_release,
+)
+from app.providers.metadata_catalog import (
+    get_title_external_ids,
+    upsert_title_external_ids,
+)
+from app.providers.registry import ProviderRegistry
+from app.schemas.tv_v1 import (
+    NextEpisodeInfo,
+    PlaybackResolveRequest,
+    PlaybackResolveResponse,
+)
+
+logger = logging.getLogger("beacon.playback")
+
+
+def _clamp_height(requested: int, cap_max_h: str | None) -> int:
+    cap = requested
+    if cap_max_h:
+        try:
+            cap = min(cap, int(cap_max_h))
+        except ValueError:
+            pass
+    if cap <= 480:
+        return 480
+    if cap <= 720:
+        return 720
+    return 1080
+
+
+async def _ordered_voiceovers_for_profile(
+    db: Database,
+    profile_id: str,
+    content_kind: str,
+    available_audio_json: str,
+) -> list[str]:
+    """Order available studios by profile preference, pushing BAD_VOICEOVER-penalized ones last."""
+    try:
+        tracks = json.loads(available_audio_json)
+    except Exception:
+        tracks = []
+
+    pref_rows = await db.fetchall(
+        """
+        SELECT studio_name, priority_score
+        FROM profile_voiceover_prefs
+        WHERE profile_id = ? AND content_kind IN (?, 'ALL')
+        ORDER BY priority_score DESC, updated_at DESC
+        """,
+        (profile_id, content_kind),
+    )
+    scores: dict[str, float] = {}
+    for pr in pref_rows:
+        sname = str(pr["studio_name"])
+        scores[sname] = scores.get(sname, 0.0) + float(pr["priority_score"])
+
+    if not isinstance(tracks, list) or not tracks:
+        return [s for s, _sc in sorted(scores.items(), key=lambda x: -x[1])]
+
+    scored_studios: list[tuple[float, int, str]] = []
+    for idx, track in enumerate(tracks):
+        sname = str(track.get("studio_name") or "")
+        if not sname:
+            continue
+        audio_type = str(track.get("audio_type") or "DUB")
+        type_bonus = 0.2 if audio_type in ("DUB", "ORIGINAL") else -0.5
+        scored_studios.append((scores.get(sname, 0.0) + type_bonus, -idx, sname))
+
+    scored_studios.sort(key=lambda x: (-x[0], -x[1]))
+    ordered = [s for _sc, _neg_idx, s in scored_studios]
+    for sname in scores:
+        if sname not in ordered and scores[sname] > 0:
+            ordered.insert(0, sname)
+    return ordered
+
+
+def _parse_config_json(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _inspect_master_variants(master_text: str) -> list[HlsVariant]:
+    lines = [line.strip() for line in master_text.splitlines()]
+    variants: list[HlsVariant] = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            attrs: dict[str, str] = {}
+            for m in ATTR_PAIR_RE.finditer(line[len("#EXT-X-STREAM-INF:") :]):
+                attrs[m.group(1).upper()] = (
+                    m.group(3) if m.group(3) is not None else m.group(4)
+                ).strip()
+            width = height = None
+            res = attrs.get("RESOLUTION", "")
+            if "x" in res.lower():
+                try:
+                    w_s, h_s = res.lower().split("x", 1)
+                    width, height = int(w_s), int(h_s)
+                except ValueError:
+                    pass
+            variants.append(
+                HlsVariant(
+                    url="",
+                    bandwidth=int(attrs.get("BANDWIDTH", "0") or 0)
+                    if str(attrs.get("BANDWIDTH", "0")).isdigit()
+                    else 0,
+                    width=width,
+                    height=height,
+                    codecs=attrs.get("CODECS", ""),
+                    frame_rate=None,
+                    video_range=attrs.get("VIDEO-RANGE", ""),
+                )
+            )
+        idx += 1
+    return variants
+
+
+async def _evaluate_hls_codec_need(
+    http_client: httpx.AsyncClient | None,
+    candidate: ResolvedStreamDTO,
+    *,
+    require_tv_compat: bool,
+    max_height: int,
+) -> ResolvedStreamDTO:
+    """Only engage /proxy/hls/... if upstream is a mixed-codec master playlist (HEVC/4K + AVC).
+
+    If the master contains ONLY incompatible HEVC/AV1/4K streams for TV, raise IncompatibleCodecError
+    so the waterfall advances to the next provider.
+    """
+    if candidate.needs_codec_filter:
+        candidate.use_proxy = True
+        return candidate
+    if not require_tv_compat or candidate.use_proxy or candidate.format != "HLS":
+        return candidate
+    if http_client is None:
+        return candidate
+
+    path_low = urlparse(candidate.upstream_url).path.lower()
+    if "master" not in path_low:
+        return candidate
+
+    try:
+        resp = await http_client.get(
+            candidate.upstream_url,
+            headers=candidate.http_headers,
+            timeout=2.5,
+        )
+        if resp.status_code != 200 or not is_master_playlist(resp.text):
+            return candidate
+        variants = _inspect_master_variants(resp.text)
+        if not variants:
+            return candidate
+        compat = [v for v in variants if _is_variant_ms_omx_compatible(v)]
+        if not compat:
+            raise IncompatibleCodecError(
+                "Master playlist contains only HEVC/4K/HDR variants incompatible with TV"
+            )
+        has_forbidden = len(compat) < len(variants)
+        exceeds_height = any(
+            v.height is not None and v.height > max_height for v in compat
+        )
+        if has_forbidden or exceeds_height:
+            candidate.needs_codec_filter = True
+            candidate.use_proxy = True
+        else:
+            candidate.use_proxy = False
+    except IncompatibleCodecError:
+        raise
+    except Exception:
+        # Non-fatal when CDN manifest isn't directly reachable from resolver host
+        return candidate
+    return candidate
+
+
+def _format_playback_urls(
+    stream_id: str,
+    *,
+    use_proxy: bool,
+    resolution_height: int,
+    upstream_url: str,
+    fallback_upstream_url: str | None,
+    upstream_headers: dict[str, str],
+) -> tuple[str, str | None, dict[str, str]]:
+    if use_proxy:
+        stream_url = f"/proxy/hls/{stream_id}/{resolution_height}p.m3u8"
+        fallback_h = 720 if resolution_height > 720 else 480
+        fallback_url = (
+            f"/proxy/hls/{stream_id}/{fallback_h}p.m3u8"
+            if fallback_upstream_url
+            else None
+        )
+        client_headers = {"User-Agent": "BeaconTV/1.0"}
+        return stream_url, fallback_url, client_headers
+
+    client_headers = dict(upstream_headers or {})
+    client_headers.setdefault("User-Agent", "BeaconMedia/1.0")
+    return upstream_url, fallback_upstream_url, client_headers
+
+
+class PlaybackService:
+    """Resolves media streams directly with mixed-codec proxy fallback, multi-source waterfall & cache prefetch."""
+
+    @staticmethod
+    async def resolve_stream_chain(
+        db: Database,
+        registry: ProviderRegistry,
+        settings: Settings,
+        *,
+        profile_id: str,
+        title_id: str,
+        episode_id: str,
+        max_height: int,
+        capabilities: dict[str, str] | None = None,
+        preferred_voiceovers: list[str] | None = None,
+        force_refresh: bool = False,
+        bypass_offline_cache: bool = False,
+    ) -> dict[str, Any]:
+        caps = capabilities or {}
+        title_row = await db.fetchone(
+            """
+            SELECT t.*, s.provider_key AS owner_provider_key
+            FROM titles t
+            JOIN sources s ON s.source_id = t.source_id
+            WHERE t.title_id = ?
+            """,
+            (title_id,),
+        )
+        if title_row is None:
+            raise ApiError(404, "TITLE_NOT_FOUND", f"Title '{title_id}' not found")
+
+        ep_row = await db.fetchone(
+            "SELECT * FROM episodes WHERE title_id = ? AND episode_id = ?",
+            (title_id, episode_id),
+        )
+        if ep_row is None:
+            raise ApiError(
+                404,
+                "EPISODE_NOT_FOUND",
+                f"Episode '{episode_id}' not found for title '{title_id}'",
+            )
+
+        prof_row = await db.fetchone(
+            "SELECT ui_mode FROM profiles WHERE profile_id = ?", (profile_id,)
+        )
+        ui_mode = (
+            str(prof_row["ui_mode"])
+            if prof_row is not None and prof_row["ui_mode"] in ("senior_tv", "web_full")
+            else "senior_tv"
+        )
+
+        effective_height = _clamp_height(max_height, caps.get("max_h"))
+        require_tv_compat = (ui_mode == "senior_tv") or (
+            "avc" in str(caps.get("codec", "")).lower()
+        )
+        studios = (
+            list(preferred_voiceovers)
+            if preferred_voiceovers is not None
+            else await _ordered_voiceovers_for_profile(
+                db,
+                profile_id,
+                str(title_row["content_kind"]),
+                str(ep_row["available_audio_json"]),
+            )
+        )
+
+        now = utc_now()
+        now_str = to_iso_utc(now)
+        safe_cache_cutoff = to_iso_utc(now + timedelta(seconds=60))
+        assert now_str is not None and safe_cache_cutoff is not None
+
+        # 0. Priority #1: ready episode cached on local disk / SD card
+        if not bypass_offline_cache:
+            try:
+                disk_row = await db.fetchone(
+                    "SELECT * FROM cached_episodes WHERE episode_id = ? AND status = 'READY' LIMIT 1",
+                    (episode_id,),
+                )
+            except Exception:
+                disk_row = None
+            if disk_row is not None and os.path.isfile(str(disk_row["file_path"])):
+                from app.api.web_v1.auth import sign_media_access_token
+
+                file_ext = Path(str(disk_row["file_path"])).suffix.lower()
+                fmt = "HLS" if file_ext == ".ts" and ui_mode == "senior_tv" else "MP4"
+                token = sign_media_access_token(episode_id)
+                local_url = f"/api/web/v1/cached-media/{episode_id}?token={token}"
+                expires_str = to_iso_utc(now + timedelta(hours=12)) or now_str
+                studio = str(disk_row["voiceover"] or "Локальный кэш")
+                dto_cached = ResolvedStreamDTO(
+                    upstream_url=local_url,
+                    fallback_upstream_url=None,
+                    format=fmt,  # type: ignore[arg-type]
+                    resolution_height=effective_height,
+                    audio_label=studio,
+                    studio_name=studio,
+                    audio_type="DUB",
+                    http_headers={},
+                    use_proxy=False,
+                )
+                return {
+                    "stream_id": f"disk_{episode_id[:12]}",
+                    "title_row": title_row,
+                    "ep_row": ep_row,
+                    "resolved": dto_cached,
+                    "winning_source_id": "offline_cache",
+                    "stream_url": local_url,
+                    "fallback_url": None,
+                    "client_headers": {},
+                    "expires_str": expires_str,
+                    "cache_hit": True,
+                    "is_cached": True,
+                }
+
+        # 1. Fast, idempotent stream_cache check (supports background TV prefetch & restarts)
+        if not force_refresh:
+            cached_rows = await db.fetchall(
+                """
+                SELECT sc.*, s.provider_key
+                FROM stream_cache sc
+                JOIN sources s ON s.source_id = sc.source_id
+                WHERE sc.title_id = ?
+                  AND sc.episode_id = ?
+                  AND sc.resolution_height = ?
+                  AND s.enabled = 1
+                  AND sc.expires_at > ?
+                  AND (sc.profile_id = ? OR sc.profile_id IS NULL)
+                ORDER BY CASE WHEN sc.profile_id = ? THEN 0 ELSE 1 END,
+                         sc.updated_at DESC
+                LIMIT 5
+                """,
+                (
+                    title_id,
+                    episode_id,
+                    effective_height,
+                    safe_cache_cutoff,
+                    profile_id,
+                    profile_id,
+                ),
+            )
+            for sc in cached_rows:
+                cached_studio = str(sc["studio_name"] or "")
+                if studios and cached_studio != studios[0]:
+                    continue
+                up_url = str(sc["upstream_url"])
+                if require_tv_compat and is_tv_incompatible_release(
+                    up_url, max_height=effective_height
+                ):
+                    continue
+                try:
+                    hdrs = json.loads(str(sc["upstream_headers_json"] or "{}"))
+                    if not isinstance(hdrs, dict):
+                        hdrs = {}
+                except Exception:
+                    hdrs = {}
+
+                use_proxy_val = (
+                    bool(sc["use_proxy"])
+                    if "use_proxy" in sc.keys()
+                    else (str(sc["provider_key"]) == "seed_demo")
+                )
+                stream_id = str(sc["stream_id"])
+                stream_url, fallback_url, client_headers = _format_playback_urls(
+                    stream_id,
+                    use_proxy=use_proxy_val,
+                    resolution_height=int(sc["resolution_height"]),
+                    upstream_url=up_url,
+                    fallback_upstream_url=sc["fallback_upstream_url"],
+                    upstream_headers={str(k): str(v) for k, v in hdrs.items()},
+                )
+                cached_dto = ResolvedStreamDTO(
+                    upstream_url=up_url,
+                    fallback_upstream_url=sc["fallback_upstream_url"],
+                    format=str(sc["format"]),  # type: ignore[arg-type]
+                    resolution_height=int(sc["resolution_height"]),
+                    audio_label=str(sc["audio_label"]),
+                    studio_name=cached_studio,
+                    audio_type=str(sc["audio_type"]),  # type: ignore[arg-type]
+                    http_headers={str(k): str(v) for k, v in hdrs.items()},
+                    use_proxy=use_proxy_val,
+                )
+                return {
+                    "stream_id": stream_id,
+                    "title_row": title_row,
+                    "ep_row": ep_row,
+                    "resolved": cached_dto,
+                    "winning_source_id": str(sc["source_id"]),
+                    "stream_url": stream_url,
+                    "fallback_url": fallback_url,
+                    "client_headers": client_headers,
+                    "expires_str": str(sc["expires_at"]),
+                    "cache_hit": True,
+                }
+
+        # 2. Multi-source priority waterfall (sources.priority ASC)
+        ext_ids = await get_title_external_ids(db, title_id)
+        source_rows = await db.fetchall(
+            """
+            SELECT * FROM sources
+            WHERE enabled = 1
+            ORDER BY priority ASC, source_id ASC
+            """
+        )
+
+        attempts_errors: list[str] = []
+        resolved: ResolvedStreamDTO | None = None
+        winning_source_id: str | None = None
+        per_source_timeout = float(getattr(settings, "provider_resolve_timeout_sec", 6.5))
+
+        for src in source_rows:
+            src_id = str(src["source_id"])
+            pkey = str(src["provider_key"])
+            provider = registry.get(pkey)
+            if provider is None or provider.is_metadata_only:
+                continue
+
+            src_cfg = _parse_config_json(src["config_json"])
+            ctx = PlaybackContextDTO(
+                title_id=title_id,
+                episode_id=episode_id,
+                title=str(title_row["title"]),
+                original_title=title_row["original_title"],
+                romaji_title=title_row["romaji_title"],
+                year=int(title_row["year"] or 0),
+                content_type=str(title_row["type"]),  # type: ignore[arg-type]
+                content_kind=str(title_row["content_kind"]),
+                season_number=int(ep_row["season_number"] or 0),
+                episode_number=int(ep_row["episode_number"] or 0),
+                title_source_id=str(title_row["source_id"]),
+                external_id=str(title_row["external_id"]),
+                external_episode_id=str(ep_row["external_episode_id"]),
+                ui_mode=ui_mode,  # type: ignore[arg-type]
+                require_tv_compatible=require_tv_compat,
+                max_height=effective_height,
+                preferred_voiceovers=studios,
+                external_ids=ext_ids,
+                source_id=src_id,
+                source_base_url=src["base_url"],
+                source_config=src_cfg,
+            )
+
+            try:
+                candidate = await asyncio.wait_for(
+                    provider.resolve_for_title(ctx),
+                    timeout=per_source_timeout,
+                )
+            except asyncio.TimeoutError:
+                msg = f"{src_id}: timeout ({per_source_timeout:.1f}s)"
+                logger.warning("Playback waterfall timeout: %s", msg)
+                attempts_errors.append(msg)
+                continue
+            except ProviderError as exc:
+                if exc.status_code in (401, 403):
+                    secret_name = str(
+                        src_cfg.get("secret_name") or f"SOURCE_{src_id.upper()}"
+                    )
+                    await provider.handle_http_auth_error(
+                        db,
+                        source_id=src_id,
+                        secret_name=secret_name,
+                        status_code=exc.status_code,
+                        detail=exc.message,
+                    )
+                logger.warning("Playback waterfall %s skipped: %s", src_id, exc.message)
+                attempts_errors.append(f"{src_id}: {exc.message}")
+                continue
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                if code in (401, 403):
+                    secret_name = str(
+                        src_cfg.get("secret_name") or f"SOURCE_{src_id.upper()}"
+                    )
+                    await provider.handle_http_auth_error(
+                        db,
+                        source_id=src_id,
+                        secret_name=secret_name,
+                        status_code=code,
+                        detail=f"HTTP {code}",
+                    )
+                logger.warning("Playback waterfall %s HTTP %s", src_id, code)
+                attempts_errors.append(f"{src_id}: HTTP {code}")
+                continue
+            except Exception as exc:
+                logger.warning("Playback waterfall %s failed: %s", src_id, exc)
+                attempts_errors.append(f"{src_id}: {exc}")
+                continue
+
+            if not candidate or not candidate.upstream_url:
+                attempts_errors.append(f"{src_id}: пустой URL")
+                continue
+
+            if require_tv_compat and is_tv_incompatible_release(
+                candidate.upstream_url, max_height=effective_height
+            ):
+                attempts_errors.append(f"{src_id}: поток несовместим с ТВ (HEVC/4K)")
+                continue
+
+            try:
+                candidate = await _evaluate_hls_codec_need(
+                    getattr(provider, "http_client", None),
+                    candidate,
+                    require_tv_compat=require_tv_compat,
+                    max_height=effective_height,
+                )
+            except IncompatibleCodecError as exc:
+                attempts_errors.append(f"{src_id}: {exc.message}")
+                continue
+
+            resolved = candidate
+            winning_source_id = src_id
+            break
+
+        if resolved is None or winning_source_id is None:
+            detail = (
+                "; ".join(attempts_errors[-3:])
+                if attempts_errors
+                else "нет активных источников"
+            )
+            raise ApiError(
+                503,
+                "PROVIDER_UNAVAILABLE",
+                f"Не удалось получить рабочий поток ({detail})",
+                retryable=True,
+                retry_after_sec=5,
+            )
+
+        expires_str = to_iso_utc(now + timedelta(seconds=settings.stream_ttl_seconds))
+        assert expires_str is not None
+
+        if resolved.external_id_updates:
+            await upsert_title_external_ids(
+                db, title_id, **resolved.external_id_updates
+            )
+
+        if (
+            resolved.intro_start_sec is not None
+            or resolved.intro_end_sec is not None
+            or resolved.credits_start_sec is not None
+        ):
+            await db.execute(
+                """
+                UPDATE episodes
+                SET intro_start_sec = COALESCE(?, intro_start_sec),
+                    intro_end_sec = COALESCE(?, intro_end_sec),
+                    credits_start_sec = COALESCE(?, credits_start_sec),
+                    updated_at = ?
+                WHERE title_id = ? AND episode_id = ?
+                """,
+                (
+                    resolved.intro_start_sec,
+                    resolved.intro_end_sec,
+                    resolved.credits_start_sec,
+                    now_str,
+                    title_id,
+                    episode_id,
+                ),
+            )
+            ep_row_refreshed = await db.fetchone(
+                "SELECT * FROM episodes WHERE title_id = ? AND episode_id = ?",
+                (title_id, episode_id),
+            )
+            if ep_row_refreshed is not None:
+                ep_row = ep_row_refreshed
+
+        stream_id = f"str_{secrets.token_hex(6)}"
+        await db.execute(
+            """
+            INSERT INTO stream_cache (
+                stream_id, title_id, episode_id, profile_id, source_id, external_episode_id,
+                audio_label, studio_name, audio_type, format, resolution_height,
+                upstream_url, fallback_upstream_url, upstream_headers_json, use_proxy,
+                expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                stream_id,
+                title_id,
+                episode_id,
+                profile_id,
+                winning_source_id,
+                str(ep_row["external_episode_id"]),
+                resolved.audio_label,
+                resolved.studio_name,
+                resolved.audio_type,
+                resolved.format,
+                resolved.resolution_height,
+                resolved.upstream_url,
+                resolved.fallback_upstream_url,
+                json.dumps(resolved.http_headers, ensure_ascii=False),
+                1 if resolved.use_proxy else 0,
+                expires_str,
+                now_str,
+                now_str,
+            ),
+        )
+
+        stream_url, fallback_url, client_headers = _format_playback_urls(
+            stream_id,
+            use_proxy=resolved.use_proxy,
+            resolution_height=resolved.resolution_height,
+            upstream_url=resolved.upstream_url,
+            fallback_upstream_url=resolved.fallback_upstream_url,
+            upstream_headers=resolved.http_headers,
+        )
+
+        return {
+            "stream_id": stream_id,
+            "title_row": title_row,
+            "ep_row": ep_row,
+            "resolved": resolved,
+            "winning_source_id": winning_source_id,
+            "stream_url": stream_url,
+            "fallback_url": fallback_url,
+            "client_headers": client_headers,
+            "expires_str": expires_str,
+            "cache_hit": False,
+        }
+
+    @staticmethod
+    async def resolve(
+        db: Database,
+        registry: ProviderRegistry,
+        settings: Settings,
+        profile_id: str,
+        capabilities: dict[str, str],
+        req: PlaybackResolveRequest,
+    ) -> PlaybackResolveResponse:
+        bundle = await PlaybackService.resolve_stream_chain(
+            db,
+            registry,
+            settings,
+            profile_id=profile_id,
+            title_id=req.title_id,
+            episode_id=req.episode_id,
+            max_height=req.max_height,
+            capabilities=capabilities,
+            force_refresh=req.force_refresh,
+        )
+        title_row = bundle["title_row"]
+        ep_row = bundle["ep_row"]
+        resolved: ResolvedStreamDTO = bundle["resolved"]
+
+        resume_sec = 0
+        if not req.is_rewatch:
+            prog_row = await db.fetchone(
+                """
+                SELECT position_sec, is_completed
+                FROM watch_progress
+                WHERE profile_id = ? AND title_id = ? AND episode_id = ?
+                """,
+                (profile_id, req.title_id, req.episode_id),
+            )
+            if prog_row is not None and int(prog_row["is_completed"]) == 0:
+                resume_sec = max(0, int(prog_row["position_sec"]))
+
+        is_movie = str(title_row["type"]) == "MOVIE"
+        season_num = int(ep_row["season_number"])
+        ep_num = int(ep_row["episode_number"])
+
+        if is_movie:
+            display_subtitle = str(title_row["year"])
+            is_season_finale = False
+            is_series_finale = True
+            next_episode = None
+        else:
+            display_subtitle = f"Сезон {season_num} • Серия {ep_num}"
+            next_row = await db.fetchone(
+                """
+                SELECT episode_id, season_number, episode_number
+                FROM episodes
+                WHERE title_id = ?
+                  AND (
+                      (season_number = ? AND episode_number > ?)
+                      OR season_number > ?
+                  )
+                ORDER BY season_number ASC, episode_number ASC
+                LIMIT 1
+                """,
+                (req.title_id, season_num, ep_num, season_num),
+            )
+            if next_row is None:
+                is_season_finale = True
+                is_series_finale = True
+                next_episode = None
+            else:
+                nxt_season = int(next_row["season_number"])
+                nxt_ep = int(next_row["episode_number"])
+                is_new_season = nxt_season > season_num
+                is_season_finale = is_new_season
+                is_series_finale = False
+                next_episode = NextEpisodeInfo(
+                    episode_id=str(next_row["episode_id"]),
+                    season_number=nxt_season,
+                    episode_number=nxt_ep,
+                    display_subtitle=f"Сезон {nxt_season} • Серия {nxt_ep}",
+                    is_new_season_transition=is_new_season,
+                )
+
+        return PlaybackResolveResponse(
+            stream_id=bundle["stream_id"],
+            title_id=req.title_id,
+            episode_id=req.episode_id,
+            display_title=str(title_row["title"]),
+            display_subtitle=display_subtitle,
+            stream_url=bundle["stream_url"],
+            fallback_url=bundle["fallback_url"],
+            format=resolved.format,
+            resolution_height=resolved.resolution_height,
+            audio_label=resolved.audio_label,
+            http_headers=bundle["client_headers"],
+            expires_at=bundle["expires_str"],
+            duration_sec=int(ep_row["duration_sec"] or 0),
+            resume_position_sec=resume_sec,
+            credits_start_sec=(
+                int(ep_row["credits_start_sec"])
+                if ep_row["credits_start_sec"] is not None
+                else None
+            ),
+            is_season_finale=is_season_finale,
+            is_series_finale=is_series_finale,
+            next_episode=next_episode,
+        )
+
+
+async def resolve_playback(
+    db: Database,
+    registry: ProviderRegistry,
+    settings: Settings,
+    profile_id: str,
+    capabilities: dict[str, str],
+    req: PlaybackResolveRequest,
+) -> PlaybackResolveResponse:
+    return await PlaybackService.resolve(
+        db=db,
+        registry=registry,
+        settings=settings,
+        profile_id=profile_id,
+        capabilities=capabilities,
+        req=req,
+    )
