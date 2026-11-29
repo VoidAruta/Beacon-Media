@@ -85,6 +85,10 @@ export default function App() {
   } | null>(null);
   const [cinemaRefreshToken, setCinemaRefreshToken] = useState(0);
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
+  // Set when the player actually persisted progress; consumed once on player close
+  // so the hidden CinemaView is NOT reloaded every 10s during playback.
+  const vodProgressDirtyRef = useRef(false);
+  const vodCloseCheckRef = useRef<number | null>(null);
 
   const activeProfile = profiles.find((p) => p.profile_id === activeProfileId) || profiles[0] || null;
 
@@ -280,6 +284,51 @@ export default function App() {
     setProfileMenuOpen(false);
     setCinemaRefreshToken((n) => n + 1);
   }, []);
+
+  // Refresh the (hidden) catalog exactly once, after the player is closed,
+  // and only when playback progress was actually written during the session.
+  const bumpCinemaRefreshIfDirty = useCallback(() => {
+    if (!vodProgressDirtyRef.current) return false;
+    vodProgressDirtyRef.current = false;
+    setCinemaRefreshToken((n) => n + 1);
+    return true;
+  }, []);
+
+  const handleVodClose = useCallback(() => {
+    setVodPlay(null);
+    if (bumpCinemaRefreshIfDirty()) return;
+    // The player persists the final position right before closing; catch that in-flight write.
+    if (vodCloseCheckRef.current !== null) window.clearTimeout(vodCloseCheckRef.current);
+    vodCloseCheckRef.current = window.setTimeout(() => {
+      vodCloseCheckRef.current = null;
+      bumpCinemaRefreshIfDirty();
+    }, 1500);
+  }, [bumpCinemaRefreshIfDirty]);
+
+  const handleVodOpen = useCallback(
+    (opts: {
+      titleId: string;
+      episodeId: string;
+      studioName?: string;
+      audioType?: 'DUB' | 'SUB' | 'ORIGINAL';
+    }) => {
+      // A fresh session cancels a pending post-close refresh from the previous one.
+      if (vodCloseCheckRef.current !== null) {
+        window.clearTimeout(vodCloseCheckRef.current);
+        vodCloseCheckRef.current = null;
+      }
+      vodProgressDirtyRef.current = false;
+      setVodPlay(opts);
+    },
+    [],
+  );
+
+  useEffect(
+    () => () => {
+      if (vodCloseCheckRef.current !== null) window.clearTimeout(vodCloseCheckRef.current);
+    },
+    [],
+  );
 
   // Live telemetry polling (SQLite size, ARM64 RAM budget, Harvester status)
   useEffect(() => {
@@ -600,7 +649,7 @@ export default function App() {
                 onBack={handleBackFromTitle}
                 onOpenRelated={openTitlePage}
                 onListChanged={() => setCinemaRefreshToken((n) => n + 1)}
-                onPlayEpisode={(opts) => setVodPlay(opts)}
+                onPlayEpisode={(opts) => handleVodOpen(opts)}
                 onPlayTorrent={(opts) => setTorrentPlay(opts)}
               />
             )}
@@ -617,8 +666,11 @@ export default function App() {
           initialStudio={vodPlay.studioName}
           initialAudioType={vodPlay.audioType}
           profileId={activeProfileId}
-          onClose={() => setVodPlay(null)}
-          onProgressSaved={() => setCinemaRefreshToken((n) => n + 1)}
+          onClose={handleVodClose}
+          onProgressSaved={() => {
+            // Never bump the refresh token here: the hidden catalog would reload every 10s.
+            vodProgressDirtyRef.current = true;
+          }}
         />
       )}
 

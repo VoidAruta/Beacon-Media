@@ -25,7 +25,9 @@ import {
 } from 'lucide-react';
 import { api, formatDuration } from '../lib/api';
 import type {
+  AudioTrack,
   DeviceInfo,
+  QualityVariantItem,
   ResolvedPlayback,
   SubtitleTrack,
   TitleDetail,
@@ -70,7 +72,7 @@ interface ParsedCue {
 }
 
 const SPEEDS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-const QUALITIES = [1080, 720, 480];
+const QUALITIES = [2160, 1080, 720, 480];
 const FRAME_STEP_SEC = 1 / 24;
 
 function parseTimestampSec(raw: string): number | null {
@@ -150,6 +152,19 @@ export function VideoPlayerModal({
   const lastSavedSecRef = useRef<number>(0);
   const completed85Ref = useRef<string | null>(null);
   const hudTimerRef = useRef<number | null>(null);
+
+  // Stable mirrors so interval/keydown/media listeners never re-create on every tick
+  const currentTimeRef = useRef<number>(0);
+  const durationRef = useRef<number>(0);
+  const playbackRef = useRef<ResolvedPlayback | null>(null);
+  const speedRef = useRef<number>(1.0);
+  const volumeRef = useRef<number>(1.0);
+  const mutedRef = useRef<boolean>(false);
+  const localSubUrlRef = useRef<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  // Decode fallback bookkeeping (per variant / per remux attempt)
+  const triedRemuxRef = useRef<Set<string>>(new Set());
+  const triedVariantRef = useRef<Set<string>>(new Set());
 
   // Gesture refs (2x hold & single-vs-double-click isolation)
   const holdTimerRef = useRef<number | null>(null);
@@ -238,6 +253,8 @@ export function VideoPlayerModal({
   const [torrentSwitching, setTorrentSwitching] = useState<boolean>(false);
   const [torrentFilesDrawerOpen, setTorrentFilesDrawerOpen] = useState<boolean>(false);
   const [externalMenuOpen, setExternalMenuOpen] = useState<boolean>(false);
+  // Unified VOD player: TorrServer re-resolve when the user picks another file from a pack
+  const [vodTorrentOverride, setVodTorrentOverride] = useState<TorrentResolveResult | null>(null);
 
   useEffect(() => {
     if (mode !== 'torrent' || !torrentData) return;
@@ -249,18 +266,27 @@ export function VideoPlayerModal({
   }, [mode, torrentData]);
 
   const torrentVideoFiles: TorrServerFile[] = useMemo(() => {
-    const allFiles = torrentResolved?.files || [];
+    const allFiles =
+      mode === 'torrent'
+        ? torrentResolved?.files || []
+        : vodTorrentOverride?.files || playback?.torrent_meta?.files || [];
     const vids = allFiles.filter((f) => f.is_video);
     return vids.length > 0 ? vids : allFiles;
-  }, [torrentResolved]);
+  }, [mode, torrentResolved, vodTorrentOverride, playback?.torrent_meta]);
 
-  const activeTorrentFile = useMemo(
-    () =>
-      torrentResolved?.files.find((f) => f.id === torrentFileId) ||
-      torrentResolved?.selected_file ||
-      null,
-    [torrentResolved, torrentFileId],
-  );
+  const activeTorrentFile = useMemo(() => {
+    const source =
+      mode === 'torrent' ? torrentResolved : vodTorrentOverride || playback?.torrent_meta || null;
+    const currentId =
+      mode === 'torrent'
+        ? torrentFileId
+        : vodTorrentOverride?.selected_file_id ?? playback?.torrent_meta?.selected_file_id;
+    return (
+      source?.files.find((f) => f.id === currentId) ||
+      source?.selected_file ||
+      null
+    );
+  }, [mode, torrentResolved, torrentFileId, vodTorrentOverride, playback?.torrent_meta]);
 
   useEffect(() => {
     const td = Number(torrentResolved?.duration_sec || 0);
@@ -279,6 +305,12 @@ export function VideoPlayerModal({
   settingsOpenRef.current = settingsOpen;
   episodesDrawerOpenRef.current = episodesDrawerOpen;
   isScrubbingRef.current = isScrubbing;
+  currentTimeRef.current = currentTime;
+  durationRef.current = duration;
+  playbackRef.current = playback;
+  speedRef.current = speed;
+  volumeRef.current = volume;
+  mutedRef.current = muted;
 
   // Persist per-profile per-title voiceover and quality preference locally
   useEffect(() => {
@@ -299,7 +331,11 @@ export function VideoPlayerModal({
 
   const showToast = useCallback((msg: string, ms = 2200) => {
     setToastText(msg);
-    window.setTimeout(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
       setToastText((prev) => (prev === msg ? null : prev));
     }, ms);
   }, []);
@@ -355,9 +391,13 @@ export function VideoPlayerModal({
     async (forceCompleted = false) => {
       if (mode !== 'vod' || !activeTitleId || !currentEpId) return;
       const vid = videoRef.current;
-      const pos = Math.floor(vid ? vid.currentTime : currentTime);
+      // currentTime / duration live in refs so this callback never re-creates
+      // (otherwise the 10s interval and keydown listener churn on every tick).
+      const pos = Math.floor(vid && Number.isFinite(vid.currentTime) ? vid.currentTime : currentTimeRef.current);
       const dur = Math.floor(
-        (vid && Number.isFinite(vid.duration) ? vid.duration : duration) || playback?.duration_sec || 0,
+        (vid && Number.isFinite(vid.duration) && vid.duration > 0
+          ? vid.duration
+          : durationRef.current || playbackRef.current?.duration_sec || 0) || 0,
       );
       if (!forceCompleted && Math.abs(pos - lastSavedSecRef.current) < 5 && pos < 5) return;
       lastSavedSecRef.current = pos;
@@ -375,7 +415,7 @@ export function VideoPlayerModal({
         // non-blocking progress save
       }
     },
-    [mode, activeTitleId, currentEpId, currentTime, duration, playback?.duration_sec, profileId, onProgressSaved],
+    [mode, activeTitleId, currentEpId, profileId, onProgressSaved],
   );
 
   // Load ONLY cast-enabled devices for Settings -> "Передать на устройство"
@@ -433,7 +473,76 @@ export function VideoPlayerModal({
     return () => window.cancelAnimationFrame(raf);
   }, [episodesDrawerOpen, currentEpId, titleDetail]);
 
-  // Resolve VOD stream whenever title / episode / studio / quality changes
+  // Apply a resolved playback payload (initial load, explicit switches, auto-fallback)
+  const applyPlayback = useCallback(
+    (res: ResolvedPlayback) => {
+      setPlayback(res);
+      setSelectedStudio(res.selected_studio);
+      setSelectedAudioType(res.selected_audio_type);
+      if (res.disable_subtitles_default && !localSubTrack) {
+        setSelectedSubId('off');
+      }
+      setDuration(res.duration_sec || 0);
+      // A fresh resolve invalidates the manual TorrServer file override
+      setVodTorrentOverride(null);
+      setUseAudioRemux(false);
+      setTorrentFilesDrawerOpen(false);
+      if (res.selected_variant_id) triedVariantRef.current.add(res.selected_variant_id);
+      setLoading(false);
+    },
+    [localSubTrack],
+  );
+
+  // Explicit single-shot variant switch (voiceover / quality / remux).
+  // Called only from a user click or an auto-fallback — never from an effect,
+  // so it cannot produce duplicate POST requests.
+  const switchVariant = useCallback(
+    async (opts: {
+      variant_id?: string;
+      studio_key?: string;
+      max_height?: number;
+      prefer_remux?: boolean;
+      studio_name?: string;
+      audio_type?: 'DUB' | 'SUB' | 'ORIGINAL';
+    }): Promise<ResolvedPlayback | null> => {
+      if (mode !== 'vod' || !activeTitleId || !currentEpId) return null;
+      setLoading(true);
+      setStreamError(null);
+      try {
+        const res = await api.resolveCinemaPlayback({
+          title_id: activeTitleId,
+          episode_id: currentEpId,
+          studio_name:
+            opts.variant_id || opts.studio_key ? undefined : opts.studio_name ?? selectedStudio,
+          studio_key: opts.studio_key,
+          variant_id: opts.variant_id,
+          audio_type: opts.audio_type ?? selectedAudioType,
+          max_height: opts.max_height ?? quality,
+          prefer_remux: opts.prefer_remux,
+          profile_id: profileId,
+        });
+        applyPlayback(res);
+        return res;
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Не удалось переключить вариант');
+        setLoading(false);
+        return null;
+      }
+    },
+    [
+      mode,
+      activeTitleId,
+      currentEpId,
+      selectedStudio,
+      selectedAudioType,
+      quality,
+      profileId,
+      applyPlayback,
+    ],
+  );
+
+  // Initial resolve: only title / episode / profile changes trigger it.
+  // Voiceover and quality now go through `switchVariant` (single explicit request).
   useEffect(() => {
     if (mode !== 'vod' || !activeTitleId || !currentEpId) return;
     let active = true;
@@ -451,14 +560,7 @@ export function VideoPlayerModal({
       })
       .then((res) => {
         if (!active) return;
-        setPlayback(res);
-        setSelectedStudio(res.selected_studio);
-        setSelectedAudioType(res.selected_audio_type);
-        if (res.disable_subtitles_default && !localSubTrack) {
-          setSelectedSubId('off');
-        }
-        setDuration(res.duration_sec || 0);
-        setLoading(false);
+        applyPlayback(res);
       })
       .catch((err) => {
         if (!active) return;
@@ -468,7 +570,92 @@ export function VideoPlayerModal({
     return () => {
       active = false;
     };
-  }, [mode, activeTitleId, currentEpId, selectedStudio, selectedAudioType, quality, profileId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, activeTitleId, currentEpId, profileId]);
+
+  // Unified torrent context: works for the expert TorrServer modal (mode="torrent")
+  // and for the single VOD player that resolved a torrent variant (transport="torrent").
+  const torrentCtx = useMemo(() => {
+    if (mode === 'torrent') {
+      if (!torrentResolved) return null;
+      return {
+        infoHash: torrentResolved.info_hash,
+        files: torrentVideoFiles,
+        selectedFileId: torrentResolved.selected_file_id,
+        remuxUrl: torrentResolved.remux_url || null,
+        ffmpegAvailable: torrentResolved.ffmpeg_available,
+        isMkv: torrentResolved.is_mkv,
+        externalLinks: (torrentResolved.external_links || {}) as Record<string, string>,
+        remuxActive: useAudioRemux,
+        isOverride: false,
+      };
+    }
+    if (mode !== 'vod') return null;
+    if (vodTorrentOverride) {
+      return {
+        infoHash: vodTorrentOverride.info_hash,
+        files: torrentVideoFiles,
+        selectedFileId: vodTorrentOverride.selected_file_id,
+        remuxUrl: vodTorrentOverride.remux_url || null,
+        ffmpegAvailable: vodTorrentOverride.ffmpeg_available,
+        isMkv: vodTorrentOverride.is_mkv,
+        externalLinks: (vodTorrentOverride.external_links || {}) as Record<string, string>,
+        remuxActive: useAudioRemux,
+        isOverride: true,
+      };
+    }
+    if (playback?.transport !== 'torrent' || !playback.torrent_meta) return null;
+    const tm = playback.torrent_meta;
+    const streamIsRemux = /\/torrents\/remux/.test(playback.stream_url || '');
+    return {
+      infoHash: tm.info_hash,
+      files: torrentVideoFiles,
+      selectedFileId: tm.selected_file_id,
+      remuxUrl: playback.remux_url || tm.remux_url || null,
+      ffmpegAvailable: Boolean(tm.ffmpeg_available),
+      isMkv: Boolean(tm.is_mkv),
+      externalLinks: (tm.external_links || {}) as Record<string, string>,
+      remuxActive: streamIsRemux || Boolean(tm.remux_active),
+      isOverride: false,
+    };
+  }, [mode, torrentResolved, torrentVideoFiles, vodTorrentOverride, playback, useAudioRemux]);
+
+  const isTorrentStream = mode === 'torrent' || playback?.transport === 'torrent';
+  const torrentRemuxAvailable = Boolean(
+    torrentCtx && torrentCtx.remuxUrl && (torrentCtx.isMkv || Boolean(torrentCtx.remuxUrl)),
+  );
+
+  const audioTracks: AudioTrack[] = useMemo(
+    () => playback?.available_audio || [],
+    [playback?.available_audio],
+  );
+
+  // Quality matrix of the currently selected voiceover (falls back to the full matrix)
+  const studioQualityVariants: QualityVariantItem[] = useMemo(() => {
+    const all = playback?.quality_variants || [];
+    const key = playback?.selected_studio_key || '';
+    const name = playback?.selected_studio || selectedStudio || '';
+    const filtered = all.filter((v) =>
+      key ? v.studio_key === key : Boolean(v.studio_name && v.studio_name === name),
+    );
+    const list = filtered.length > 0 ? filtered : all;
+    return [...list].sort(
+      (a, b) => Number(b.resolution_height || 0) - Number(a.resolution_height || 0),
+    );
+  }, [
+    playback?.quality_variants,
+    playback?.selected_studio_key,
+    playback?.selected_studio,
+    selectedStudio,
+  ]);
+
+  const currentEpisodeMeta = useMemo(
+    () =>
+      titleDetail?.seasons
+        .flatMap((s) => s.episodes)
+        .find((e) => e.episode_id === currentEpId) || null,
+    [titleDetail, currentEpId],
+  );
 
   const activeStreamUrl =
     mode === 'live'
@@ -477,7 +664,11 @@ export function VideoPlayerModal({
         ? useAudioRemux && torrentResolved?.remux_url
           ? torrentResolved.remux_url
           : torrentResolved?.stream_url || torrentResolved?.proxy_stream_url || ''
-        : playback?.stream_url || '';
+        : vodTorrentOverride
+          ? useAudioRemux && vodTorrentOverride.remux_url
+            ? vodTorrentOverride.remux_url
+            : vodTorrentOverride.proxy_stream_url || vodTorrentOverride.stream_url || ''
+          : playback?.stream_url || '';
 
   const handleSwitchTorrentFile = useCallback(
     async (file: TorrServerFile) => {
@@ -514,7 +705,7 @@ export function VideoPlayerModal({
 
   const handleCopyTorrentLink = useCallback(async () => {
     const rawLink =
-      torrentResolved?.external_links?.http ||
+      torrentCtx?.externalLinks?.http ||
       (typeof window !== 'undefined' && activeStreamUrl.startsWith('/')
         ? `${window.location.origin}${activeStreamUrl}`
         : activeStreamUrl);
@@ -525,7 +716,141 @@ export function VideoPlayerModal({
     } catch {
       showToast(rawLink);
     }
-  }, [torrentResolved?.external_links?.http, activeStreamUrl, showToast]);
+  }, [torrentCtx?.externalLinks, activeStreamUrl, showToast]);
+
+  // AAC remux toggle that keeps the current second (pendingSeek survives the stream restart)
+  const handleToggleRemux = useCallback(async () => {
+    if (!torrentCtx) return;
+    const sec = videoRef.current?.currentTime || currentTimeRef.current || 0;
+    if (sec > 0) pendingSeekSecRef.current = sec;
+    setStreamError(null);
+    if (mode === 'torrent' || torrentCtx.isOverride) {
+      const next = !useAudioRemux;
+      setUseAudioRemux(next);
+      showToast(next ? 'Включён AAC-ремукс (AC3/DTS → AAC)' : 'Оригинальный торрент-поток');
+      return;
+    }
+    const next = !torrentCtx.remuxActive;
+    const res = await switchVariant({
+      variant_id: playback?.selected_variant_id,
+      studio_key: playback?.selected_studio_key,
+      max_height: quality,
+      prefer_remux: next,
+    });
+    // The server may force the remux for AC3/DTS audio — report what actually plays.
+    const actualRemux = res
+      ? /\/torrents\/remux/.test(res.stream_url || '')
+      : next;
+    if (next && res && !actualRemux) {
+      showToast('Ремукс недоступен, играет оригинальный поток');
+      return;
+    }
+    showToast(
+      actualRemux ? 'Включён AAC-ремукс (AC3/DTS → AAC)' : 'Оригинальный торрент-поток',
+    );
+  }, [
+    torrentCtx,
+    mode,
+    useAudioRemux,
+    switchVariant,
+    playback?.selected_variant_id,
+    playback?.selected_studio_key,
+    quality,
+    showToast,
+  ]);
+
+  // Unified torrent file picker (expert TorrServer modal + unified VOD torrent transport)
+  const handleSelectTorrentFile = useCallback(
+    async (file: TorrServerFile) => {
+      if (!torrentCtx) return;
+      const sec = videoRef.current?.currentTime || currentTimeRef.current || 0;
+      if (sec > 0) pendingSeekSecRef.current = sec;
+      setTorrentFilesDrawerOpen(false);
+      if (mode === 'torrent') {
+        await handleSwitchTorrentFile(file);
+        return;
+      }
+      setTorrentSwitching(true);
+      setStreamError(null);
+      try {
+        const res = await api.resolveTorrentPlayback({
+          link: torrentCtx.infoHash,
+          title_id: activeTitleId || undefined,
+          title: playbackRef.current?.display_title || titleDetail?.title,
+          season: currentEpisodeMeta?.season_number,
+          episode: currentEpisodeMeta?.episode_number,
+          selected_file_id: file.id,
+        });
+        setVodTorrentOverride(res);
+        setUseAudioRemux(Boolean(res.remux_url) && res.stream_url === res.remux_url);
+        showToast(`Файл: ${file.name}`);
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'Не удалось переключить файл в торренте');
+      } finally {
+        setTorrentSwitching(false);
+      }
+    },
+    [
+      torrentCtx,
+      mode,
+      handleSwitchTorrentFile,
+      activeTitleId,
+      titleDetail?.title,
+      currentEpisodeMeta,
+      showToast,
+    ],
+  );
+
+  const handleSelectAudioTrack = useCallback(
+    (track: AudioTrack) => {
+      const sec = videoRef.current?.currentTime || currentTimeRef.current || 0;
+      if (sec > 0) pendingSeekSecRef.current = sec;
+      setSelectedStudio(track.studio_name);
+      setSelectedAudioType(track.audio_type);
+      showToast(`Озвучка: ${track.audio_label}`);
+      if (activeTitleId) {
+        void api
+          .saveTitlePref(profileId, activeTitleId, {
+            studio_name: track.studio_name,
+            audio_type: track.audio_type,
+            max_height: quality,
+          })
+          .catch(() => {});
+      }
+      void switchVariant({
+        variant_id: track.best_variant_id,
+        studio_key: track.studio_key,
+        studio_name: track.studio_name,
+        audio_type: track.audio_type,
+        max_height: quality,
+      });
+    },
+    [activeTitleId, profileId, quality, showToast, switchVariant],
+  );
+
+  const handleSelectQualityVariant = useCallback(
+    (variant: QualityVariantItem) => {
+      const sec = videoRef.current?.currentTime || currentTimeRef.current || 0;
+      if (sec > 0) pendingSeekSecRef.current = sec;
+      const height = Number(variant.resolution_height || 0);
+      if (height > 0) setQuality(height);
+      if (activeTitleId) {
+        void api
+          .saveTitlePref(profileId, activeTitleId, {
+            studio_name: selectedStudio || null,
+            audio_type: selectedAudioType || 'DUB',
+            max_height: height || quality,
+          })
+          .catch(() => {});
+      }
+      showToast(`Качество: ${height > 0 ? `${height}p` : variant.quality}`);
+      void switchVariant({
+        variant_id: variant.variant_id,
+        max_height: height || quality,
+      });
+    },
+    [activeTitleId, profileId, selectedStudio, selectedAudioType, quality, showToast, switchVariant],
+  );
 
   // Mount hls.js or native playback on <video>
   useEffect(() => {
@@ -537,42 +862,66 @@ export function VideoPlayerModal({
       hlsRef.current = null;
     }
 
-    const isHls = activeStreamUrl.includes('.m3u8') || playback?.format === 'HLS' || mode === 'live';
+    const isHls =
+      activeStreamUrl.includes('.m3u8') || playbackRef.current?.format === 'HLS' || mode === 'live';
+    const fallbackUrl = playbackRef.current?.fallback_url || null;
 
     const seekResume = () => {
-      if (mode === 'vod' && playback && playback.resume_position_sec > 5) {
+      // pendingSeekSecRef (explicit user switch) always wins over the server resume position
+      const pending = pendingSeekSecRef.current;
+      const resume = mode === 'vod' ? playbackRef.current?.resume_position_sec || 0 : 0;
+      let target = 0;
+      if (pending !== null && pending > 0) {
+        target = pending;
+        pendingSeekSecRef.current = null;
+      } else if (resume > 5) {
+        target = resume;
+      }
+      if (target > 0) {
         try {
-          video.currentTime = playback.resume_position_sec;
+          video.currentTime = target;
         } catch {
           // ignore
         }
       }
-      video.playbackRate = speed;
-      video.volume = volume;
-      video.muted = muted;
+      video.playbackRate = speedRef.current;
+      video.volume = volumeRef.current;
+      video.muted = mutedRef.current;
       video.play().catch(() => {
         // autoplay policy
       });
     };
 
+    let mediaRecoveries = 0;
+
     if (isHls && Hls.isSupported()) {
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: mode === 'live',
-        backBufferLength: 30,
+        maxBufferLength: 20,
+        maxMaxBufferLength: 40,
+        backBufferLength: 15,
       });
       hlsRef.current = hls;
       hls.loadSource(activeStreamUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, seekResume);
       hls.on(Hls.Events.ERROR, (_ev: unknown, data: { fatal?: boolean; type?: unknown }) => {
-        if (data.fatal) {
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && playback?.fallback_url) {
-            hls.loadSource(playback.fallback_url);
-          } else {
-            setStreamError('Поток недоступен в текущем окружении.');
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
+          mediaRecoveries += 1;
+          try {
+            hls.recoverMediaError();
+          } catch {
+            // ignore recovery failure
           }
+          return;
         }
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && fallbackUrl) {
+          hls.loadSource(fallbackUrl);
+          return;
+        }
+        setStreamError('Поток недоступен в текущем окружении.');
       });
     } else {
       video.src = activeStreamUrl;
@@ -580,12 +929,43 @@ export function VideoPlayerModal({
     }
 
     return () => {
+      video.removeEventListener('loadedmetadata', seekResume);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
+      try {
+        video.pause();
+      } catch {
+        // ignore
+      }
+      video.removeAttribute('src');
+      try {
+        video.load();
+      } catch {
+        // ignore
+      }
     };
-  }, [activeStreamUrl, mode, playback?.format, playback?.fallback_url]);
+  }, [activeStreamUrl, mode]);
+
+  // Release every timer / object URL created by the player on unmount
+  useEffect(
+    () => () => {
+      if (hudTimerRef.current !== null) window.clearTimeout(hudTimerRef.current);
+      if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
+      if (singleClickTimerRef.current !== null) window.clearTimeout(singleClickTimerRef.current);
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      hudTimerRef.current = null;
+      holdTimerRef.current = null;
+      singleClickTimerRef.current = null;
+      toastTimerRef.current = null;
+      if (localSubUrlRef.current) {
+        URL.revokeObjectURL(localSubUrlRef.current);
+        localSubUrlRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (videoRef.current) {
@@ -1100,6 +1480,10 @@ export function VideoPlayerModal({
     const file = e.target.files?.[0];
     if (!file) return;
     const url = URL.createObjectURL(file);
+    if (localSubUrlRef.current) {
+      URL.revokeObjectURL(localSubUrlRef.current);
+    }
+    localSubUrlRef.current = url;
     const id = `local_${Date.now()}`;
     setLocalSubTrack({
       id,
@@ -1214,17 +1598,22 @@ export function VideoPlayerModal({
           }}
           onLoadedMetadata={() => {
             const v = videoRef.current;
-            const knownDur = Number(playback?.duration_sec || torrentResolved?.duration_sec || 0);
+            const knownDur = Number(
+              playbackRef.current?.duration_sec ||
+                torrentResolved?.duration_sec ||
+                vodTorrentOverride?.duration_sec ||
+                0,
+            );
             if (v && Number.isFinite(v.duration) && v.duration > 15) {
               setDuration(v.duration);
             } else if (knownDur > 0) {
               setDuration(knownDur);
             }
+            // pendingSeekSecRef is intentionally NOT cleared here — seekResume() owns the
+            // "pending seek wins over resume_position_sec" priority.
             if (v && pendingSeekSecRef.current !== null && pendingSeekSecRef.current > 1) {
-              const target = pendingSeekSecRef.current;
-              pendingSeekSecRef.current = null;
               try {
-                v.currentTime = target;
+                v.currentTime = pendingSeekSecRef.current;
               } catch {
                 // ignore seek before buffer ready
               }
@@ -1232,7 +1621,12 @@ export function VideoPlayerModal({
           }}
           onDurationChange={() => {
             const v = videoRef.current;
-            const knownDur = Number(playback?.duration_sec || torrentResolved?.duration_sec || 0);
+            const knownDur = Number(
+              playbackRef.current?.duration_sec ||
+                torrentResolved?.duration_sec ||
+                vodTorrentOverride?.duration_sec ||
+                0,
+            );
             if (v && Number.isFinite(v.duration) && v.duration > 15) {
               setDuration(v.duration);
             } else if (knownDur > 0) {
@@ -1240,13 +1634,77 @@ export function VideoPlayerModal({
             }
           }}
           onError={() => {
+            const v = videoRef.current;
+            // Ignore the intentional teardown (cleanup removes src and calls load()).
+            if (!v || (!v.getAttribute('src') && !v.src)) return;
+            const code = v.error?.code;
+            const decodeIssue = code === 3 || code === 4; // MEDIA_ERR_DECODE / MEDIA_ERR_SRC_NOT_SUPPORTED
+            const curSec =
+              v && Number.isFinite(v.currentTime) ? v.currentTime : currentTimeRef.current;
+
             if (mode === 'torrent') {
+              if (!useAudioRemux && torrentResolved?.remux_url && torrentResolved.ffmpeg_available) {
+                if (curSec > 0) pendingSeekSecRef.current = curSec;
+                setStreamError(null);
+                setUseAudioRemux(true);
+                showToast('Включён AAC-ремукс для совместимости с браузером');
+                return;
+              }
               setStreamError(
                 useAudioRemux
                   ? 'Браузер не смог воспроизвести этот торрент-поток. Откройте его во внешнем плеере (VLC / MX).'
                   : 'MKV или аудиокодек (AC3/DTS) не поддерживается браузером. Включите «Ремукс аудио (AAC)» или откройте поток во внешнем плеере.',
               );
+              return;
             }
+
+            if (mode !== 'vod') {
+              setStreamError('Поток недоступен в текущем окружении.');
+              return;
+            }
+
+            const current = playbackRef.current;
+            if (decodeIssue && current) {
+              const variantKey = current.selected_variant_id || 'default';
+              const remuxUrl = current.remux_url || current.torrent_meta?.remux_url || null;
+              // Step 1: try the AAC remux once per variant
+              if (remuxUrl && !triedRemuxRef.current.has(variantKey)) {
+                triedRemuxRef.current.add(variantKey);
+                if (curSec > 0) pendingSeekSecRef.current = curSec;
+                showToast('Включён AAC-ремукс — совместимость с браузером');
+                void switchVariant({
+                  variant_id: current.selected_variant_id,
+                  studio_key: current.selected_studio_key,
+                  max_height: quality,
+                  prefer_remux: true,
+                });
+                return;
+              }
+              // Step 2: hop to the next untried variant (HTTP or torrent)
+              const nextVariant = (current.quality_variants || []).find(
+                (item) =>
+                  Boolean(item.variant_id) &&
+                  item.variant_id !== current.selected_variant_id &&
+                  !triedVariantRef.current.has(String(item.variant_id)),
+              );
+              if (nextVariant?.variant_id) {
+                triedVariantRef.current.add(nextVariant.variant_id);
+                if (curSec > 0) pendingSeekSecRef.current = curSec;
+                showToast(
+                  `Переключение на ${nextVariant.resolution_height || '—'}p · ${
+                    nextVariant.transport === 'torrent' ? 'торрент' : 'HTTP'
+                  }`,
+                );
+                void switchVariant({
+                  variant_id: nextVariant.variant_id,
+                  max_height: nextVariant.resolution_height,
+                });
+                return;
+              }
+            }
+            setStreamError(
+              'Браузер не смог декодировать поток. Попробуйте другое качество или озвучку.',
+            );
           }}
           onEnded={() => {
             void persistProgress(true);
@@ -1274,28 +1732,38 @@ export function VideoPlayerModal({
               className="pointer-events-auto max-w-md bg-black/85 backdrop-blur-md border border-white/15 rounded-2xl p-5 text-center space-y-3"
             >
               <p className="text-sm font-medium text-amber-300">{streamError}</p>
-              {mode === 'torrent' && torrentResolved && (
+              {torrentCtx && (
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  {torrentResolved.ffmpeg_available && torrentResolved.remux_url && !useAudioRemux && (
+                  {torrentRemuxAvailable && !torrentCtx.remuxActive && (
                     <button
                       type="button"
                       onClick={() => {
                         setStreamError(null);
-                        setUseAudioRemux(true);
-                        showToast('Включён ремукс аудио в AAC');
+                        handleToggleRemux();
                       }}
                       className="h-8 px-3 rounded-lg bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] text-xs font-semibold cursor-pointer"
                     >
                       Ремукс аудио (AAC)
                     </button>
                   )}
-                  <a
-                    href={torrentResolved.external_links.vlc}
-                    className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Открыть в VLC</span>
-                  </a>
+                  {torrentCtx.externalLinks?.vlc && (
+                    <a
+                      href={torrentCtx.externalLinks.vlc}
+                      className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Открыть в VLC</span>
+                    </a>
+                  )}
+                  {torrentCtx.externalLinks?.intent && (
+                    <a
+                      href={torrentCtx.externalLinks.intent}
+                      className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>MX Player</span>
+                    </a>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleCopyTorrentLink()}
@@ -1365,9 +1833,9 @@ export function VideoPlayerModal({
                 <span>Кэш</span>
               </span>
             )}
-            {mode === 'torrent' && (
+            {isTorrentStream && (
               <span className="px-2 py-0.5 rounded-full bg-[#E8A838]/20 border border-[#E8A838]/40 text-[10px] font-medium text-[#F2B84B] shrink-0">
-                {useAudioRemux ? 'TorrServer · AAC Remux' : 'TorrServer'}
+                {torrentCtx?.remuxActive ? 'TorrServer · AAC Remux' : 'TorrServer'}
               </span>
             )}
           </div>
@@ -1376,7 +1844,9 @@ export function VideoPlayerModal({
               ? liveChannel?.current_program || 'Прямой эфир'
               : mode === 'torrent'
                 ? `${torrentData?.displaySubtitle || ''} · ${activeTorrentFile?.name || torrentData?.candidate.title || ''}`
-                : `${playback?.display_subtitle || ''}${playback?.audio_label ? ` · ${playback.audio_label}` : ''}`}
+                : `${playback?.display_subtitle || ''}${
+                    playback?.audio_label ? ` · ${playback.audio_label}` : ''
+                  }${isTorrentStream && activeTorrentFile ? ` · ${activeTorrentFile.name}` : ''}`}
           </p>
         </div>
 
@@ -1540,27 +2010,23 @@ export function VideoPlayerModal({
 
           {/* Right compact icons: Seasons & Episodes drawer / Torrent Pack files / External Player / Remux / Gear Settings / PiP / Fullscreen */}
           <div className="relative flex items-center gap-1.5">
-            {mode === 'torrent' && torrentResolved && (
+            {torrentCtx && (
               <>
-                {torrentResolved.ffmpeg_available && torrentResolved.remux_url && (
+                {torrentRemuxAvailable && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setStreamError(null);
-                      setUseAudioRemux((v) => !v);
-                      showToast(!useAudioRemux ? 'Ремукс аудио в AAC включён' : 'Оригинальный торрент-поток');
-                    }}
+                    onClick={handleToggleRemux}
                     className={`h-9 px-3 rounded-full backdrop-blur-md border text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                      useAudioRemux
+                      torrentCtx.remuxActive
                         ? 'bg-[#E8A838] text-[#0F1115] border-[#E8A838] font-semibold'
                         : 'bg-black/45 border-white/10 hover:bg-white/15 text-slate-100'
                     }`}
                   >
-                    {useAudioRemux ? 'AAC Ремукс' : 'Оригинал'}
+                    {torrentCtx.remuxActive ? 'AAC Ремукс' : 'Оригинал'}
                   </button>
                 )}
 
-                {torrentVideoFiles.length > 1 && (
+                {torrentCtx.files.length > 1 && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1575,7 +2041,7 @@ export function VideoPlayerModal({
                     }`}
                   >
                     <ListVideo className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span className="hidden sm:inline">Файлы ({torrentVideoFiles.length})</span>
+                    <span className="hidden sm:inline">Файлы ({torrentCtx.files.length})</span>
                   </button>
                 )}
 
@@ -1602,20 +2068,24 @@ export function VideoPlayerModal({
                       <div className="px-2 py-1 text-[11px] font-medium text-slate-400">
                         Открыть во внешнем плеере
                       </div>
-                      <a
-                        href={torrentResolved.external_links.vlc}
-                        className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white flex items-center justify-between"
-                      >
-                        <span>VLC (vlc://)</span>
-                        <ExternalLink className="w-3.5 h-3.5 text-[#E8A838]" />
-                      </a>
-                      <a
-                        href={torrentResolved.external_links.intent}
-                        className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white flex items-center justify-between"
-                      >
-                        <span>Android (VLC / MX Player)</span>
-                        <ExternalLink className="w-3.5 h-3.5 text-[#E8A838]" />
-                      </a>
+                      {torrentCtx.externalLinks?.vlc && (
+                        <a
+                          href={torrentCtx.externalLinks.vlc}
+                          className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white flex items-center justify-between"
+                        >
+                          <span>VLC (vlc://)</span>
+                          <ExternalLink className="w-3.5 h-3.5 text-[#E8A838]" />
+                        </a>
+                      )}
+                      {torrentCtx.externalLinks?.intent && (
+                        <a
+                          href={torrentCtx.externalLinks.intent}
+                          className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white flex items-center justify-between"
+                        >
+                          <span>MX Player / Android intent</span>
+                          <ExternalLink className="w-3.5 h-3.5 text-[#E8A838]" />
+                        </a>
+                      )}
                       <button
                         type="button"
                         onClick={() => void handleCopyTorrentLink()}
@@ -1672,38 +2142,53 @@ export function VideoPlayerModal({
                     {/* Audio / Voiceover */}
                     <div className="space-y-1.5">
                       <div className="text-[11px] font-medium text-slate-400">Озвучка / источник</div>
-                      {playback && playback.available_audio.length > 0 ? (
-                        <select
-                          aria-label="Выбор озвучки"
-                          value={`${selectedStudio || ''}::${selectedAudioType || 'DUB'}`}
-                          onChange={(e) => {
-                            const [st, at] = e.target.value.split('::');
-                            const nextAudio = (at as 'DUB' | 'SUB' | 'ORIGINAL') || 'DUB';
-                            setSelectedStudio(st);
-                            setSelectedAudioType(nextAudio);
-                            showToast(`Озвучка: ${st}`);
-                            if (activeTitleId) {
-                              void api
-                                .saveTitlePref(profileId, activeTitleId, {
-                                  studio_name: st,
-                                  audio_type: nextAudio,
-                                  max_height: quality,
-                                })
-                                .catch(() => {});
-                            }
-                          }}
-                          className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/10 text-xs text-white"
-                        >
-                          {playback.available_audio.map((tr) => (
-                            <option
-                              key={`${tr.studio_name}-${tr.audio_type}`}
-                              value={`${tr.studio_name}::${tr.audio_type}`}
-                              className="bg-[#12161E]"
-                            >
-                              {tr.audio_label}
-                            </option>
-                          ))}
-                        </select>
+                      {audioTracks.length > 0 ? (
+                        <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                          {audioTracks.map((tr) => {
+                            const active = playback?.selected_studio_key
+                              ? tr.studio_key === playback.selected_studio_key
+                              : tr.studio_name === selectedStudio &&
+                                tr.audio_type === selectedAudioType;
+                            const transports: Array<'http' | 'torrent'> =
+                              tr.transports && tr.transports.length > 0 ? tr.transports : ['http'];
+                            return (
+                              <button
+                                key={tr.audio_id || `${tr.studio_name}-${tr.audio_type}`}
+                                type="button"
+                                onClick={() => handleSelectAudioTrack(tr)}
+                                className={`w-full px-2.5 py-2 rounded-lg text-left flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                                  active
+                                    ? 'bg-[#E8A838]/15 border border-[#E8A838]/60 text-[#F2B84B]'
+                                    : 'bg-white/[0.05] border border-white/[0.07] hover:bg-white/12 text-slate-200'
+                                }`}
+                              >
+                                <span className="truncate">{tr.audio_label}</span>
+                                <span className="flex items-center gap-1 shrink-0">
+                                  {transports.map((tp) => (
+                                    <span
+                                      key={tp}
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                        tp === 'torrent'
+                                          ? 'bg-emerald-500/15 text-emerald-300'
+                                          : 'bg-sky-500/15 text-sky-300'
+                                      }`}
+                                    >
+                                      {tp === 'torrent' ? 'Торрент' : 'HTTP'}
+                                    </span>
+                                  ))}
+                                  {tr.qualities && tr.qualities.length > 0 && (
+                                    <span className="font-mono text-[10px] text-slate-400">
+                                      {tr.qualities
+                                        .slice(0, 3)
+                                        .map((q) => `${q}p`)
+                                        .join(' · ')}
+                                    </span>
+                                  )}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
                       ) : (
                         <div className="px-2.5 py-2 rounded-lg bg-white/[0.04] border border-white/[0.06] text-slate-400">
                           Нет доступных озвучек
@@ -1711,29 +2196,71 @@ export function VideoPlayerModal({
                       )}
                     </div>
 
-                    {/* Quality & Speed */}
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <div className="space-y-1.5">
-                        <div className="text-[11px] font-medium text-slate-400">Качество</div>
+                    {/* Quality variants of the selected voiceover (HTTP + torrent) */}
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-medium text-slate-400">
+                        Качество
+                        {playback?.selected_studio ? ` · ${playback.selected_studio}` : ''}
+                      </div>
+                      {studioQualityVariants.length > 0 ? (
+                        <div className="space-y-1 max-h-44 overflow-y-auto pr-0.5">
+                          {studioQualityVariants.map((variant, idx) => {
+                            const height = Number(variant.resolution_height || 0);
+                            const isTorrentVariant = variant.transport === 'torrent';
+                            return (
+                              <button
+                                key={variant.variant_id || `${height}-${idx}`}
+                                type="button"
+                                onClick={() => handleSelectQualityVariant(variant)}
+                                className={`w-full px-2.5 py-2 rounded-lg text-left flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                                  variant.is_active
+                                    ? 'bg-[#E8A838]/15 border border-[#E8A838]/60'
+                                    : 'bg-white/[0.05] border border-white/[0.07] hover:bg-white/12'
+                                }`}
+                              >
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`font-mono text-[11px] font-semibold ${
+                                      variant.is_active ? 'text-[#F2B84B]' : 'text-white'
+                                    }`}
+                                  >
+                                    {height > 0 ? `${height}p` : variant.quality}
+                                  </span>
+                                  {variant.video_codecs && variant.video_codecs.length > 0 && (
+                                    <span className="text-[10px] uppercase text-slate-400 truncate">
+                                      {variant.video_codecs.slice(0, 2).join('/')}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
+                                      isTorrentVariant
+                                        ? 'bg-emerald-500/15 text-emerald-300'
+                                        : 'bg-sky-500/15 text-sky-300'
+                                    }`}
+                                  >
+                                    {isTorrentVariant ? 'Торрент' : 'HTTP'}
+                                  </span>
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400 shrink-0 max-w-[45%] truncate text-right">
+                                  {isTorrentVariant
+                                    ? `▲ ${variant.seeders ?? 0}${
+                                        variant.size_label ? ` · ${variant.size_label}` : ''
+                                      }`
+                                    : variant.source_name || 'HTTP'}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
                         <div className="flex flex-wrap gap-1">
-                          {(playback?.quality_variants && playback.quality_variants.length > 0
-                            ? Array.from(
-                                new Set(
-                                  playback.quality_variants
-                                    .map((v) => Number((v as { resolution_height?: number }).resolution_height || 0))
-                                    .filter((h) => h > 0),
-                                ),
-                              ).sort((a, b) => b - a)
-                            : QUALITIES
-                          ).map((q) => (
+                          {QUALITIES.map((q) => (
                             <button
                               key={q}
                               type="button"
                               onClick={() => {
-                                const cur = videoRef.current?.currentTime || currentTime;
-                                if (cur > 1) {
-                                  pendingSeekSecRef.current = cur;
-                                }
+                                const cur = videoRef.current?.currentTime || currentTimeRef.current;
+                                if (cur > 1) pendingSeekSecRef.current = cur;
                                 setQuality(q);
                                 if (activeTitleId) {
                                   void api
@@ -1744,6 +2271,7 @@ export function VideoPlayerModal({
                                     })
                                     .catch(() => {});
                                 }
+                                void switchVariant({ max_height: q });
                               }}
                               className={`flex-1 h-7 rounded-lg font-mono text-[11px] cursor-pointer ${
                                 quality === q
@@ -1755,23 +2283,95 @@ export function VideoPlayerModal({
                             </button>
                           ))}
                         </div>
-                      </div>
+                      )}
+                    </div>
 
-                      <div className="space-y-1.5">
-                        <div className="text-[11px] font-medium text-slate-400">Скорость</div>
-                        <select
-                          aria-label="Скорость воспроизведения"
-                          value={speed}
-                          onChange={(e) => setSpeed(Number(e.target.value))}
-                          className="w-full h-7 px-2 rounded-lg bg-white/[0.06] border border-white/10 font-mono text-[11px] text-white"
-                        >
-                          {SPEEDS.map((sp) => (
-                            <option key={sp} value={sp} className="bg-[#12161E]">
-                              {sp}x
-                            </option>
-                          ))}
-                        </select>
+                    {/* Torrent transport controls (unified player) */}
+                    {torrentCtx && (
+                      <div className="space-y-2 pt-2 border-t border-white/10">
+                        <div className="text-[11px] font-medium text-slate-400">
+                          Торрент-поток
+                          {torrentCtx.isMkv ? ' · MKV' : ''}
+                        </div>
+
+                        {torrentRemuxAvailable && (
+                          <label className="flex items-center justify-between gap-2 cursor-pointer">
+                            <span className="text-slate-200">AAC Ремукс (AC3/DTS → AAC)</span>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(torrentCtx.remuxActive)}
+                              onChange={handleToggleRemux}
+                              className="accent-[#E8A838]"
+                            />
+                          </label>
+                        )}
+
+                        {torrentCtx.files.length > 1 && (
+                          <select
+                            aria-label="Файл раздачи"
+                            value={torrentCtx.selectedFileId}
+                            onChange={(e) => {
+                              const next = torrentCtx.files.find(
+                                (f) => f.id === Number(e.target.value),
+                              );
+                              if (next) void handleSelectTorrentFile(next);
+                            }}
+                            className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/10 text-xs text-white"
+                          >
+                            {torrentCtx.files.map((f) => (
+                              <option key={f.id} value={f.id} className="bg-[#12161E]">
+                                {f.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {torrentCtx.externalLinks?.vlc && (
+                            <a
+                              href={torrentCtx.externalLinks.vlc}
+                              className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white text-[11px] inline-flex items-center gap-1"
+                            >
+                              <ExternalLink className="w-3 h-3 text-[#E8A838]" aria-hidden="true" />
+                              <span>VLC</span>
+                            </a>
+                          )}
+                          {torrentCtx.externalLinks?.intent && (
+                            <a
+                              href={torrentCtx.externalLinks.intent}
+                              className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white text-[11px] inline-flex items-center gap-1"
+                            >
+                              <ExternalLink className="w-3 h-3 text-[#E8A838]" aria-hidden="true" />
+                              <span>MX Player</span>
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyTorrentLink()}
+                            className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Copy className="w-3 h-3 text-slate-300" aria-hidden="true" />
+                            <span>HTTP-ссылка</span>
+                          </button>
+                        </div>
                       </div>
+                    )}
+
+                    {/* Speed */}
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-medium text-slate-400">Скорость</div>
+                      <select
+                        aria-label="Скорость воспроизведения"
+                        value={speed}
+                        onChange={(e) => setSpeed(Number(e.target.value))}
+                        className="w-full h-7 px-2 rounded-lg bg-white/[0.06] border border-white/10 font-mono text-[11px] text-white"
+                      >
+                        {SPEEDS.map((sp) => (
+                          <option key={sp} value={sp} className="bg-[#12161E]">
+                            {sp}x
+                          </option>
+                        ))}
+                      </select>
                     </div>
 
                     {/* Subtitles */}
@@ -2099,7 +2699,7 @@ export function VideoPlayerModal({
       )}
 
       {/* Right Translucent Slide-Over Drawer: Torrent Pack File Picker */}
-      {mode === 'torrent' && torrentFilesDrawerOpen && torrentVideoFiles.length > 0 && (
+      {torrentCtx && torrentFilesDrawerOpen && torrentCtx.files.length > 0 && (
         <aside
           aria-label="Файлы торрент-раздачи"
           onPointerDown={(e) => e.stopPropagation()}
@@ -2109,7 +2709,7 @@ export function VideoPlayerModal({
             <div className="min-w-0">
               <h3 className="text-sm font-semibold text-white truncate">Файлы раздачи</h3>
               <p className="text-[11px] text-slate-400 truncate">
-                {torrentData?.candidate.title || 'TorrServer'}
+                {torrentData?.candidate.title || playback?.display_title || 'TorrServer'}
               </p>
             </div>
             <button
@@ -2122,14 +2722,14 @@ export function VideoPlayerModal({
             </button>
           </div>
           <div className="flex-1 overflow-y-auto p-3 space-y-2">
-            {torrentVideoFiles.map((f) => {
-              const isCurrent = f.id === torrentFileId;
+            {torrentCtx.files.map((f) => {
+              const isCurrent = f.id === torrentCtx.selectedFileId;
               return (
                 <button
                   key={f.id}
                   type="button"
                   disabled={torrentSwitching}
-                  onClick={() => void handleSwitchTorrentFile(f)}
+                  onClick={() => void handleSelectTorrentFile(f)}
                   className={`w-full p-3 rounded-xl border text-left transition-colors space-y-1 cursor-pointer disabled:opacity-60 ${
                     isCurrent
                       ? 'bg-[#E8A838]/15 border-[#E8A838]/70'

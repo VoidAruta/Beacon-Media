@@ -9,10 +9,19 @@ export interface AuthStatus {
 }
 
 export interface AudioTrack {
+  /** Stable identifier of the aggregated audio group (HTTP + torrent variants merged). */
+  audio_id?: string;
+  studio_key?: string;
   studio_name: string;
   audio_label: string;
   audio_type: 'DUB' | 'SUB' | 'ORIGINAL';
   lang?: string;
+  /** Transports that actually provide this voiceover in the current episode. */
+  transports?: Array<'http' | 'torrent'>;
+  /** Resolution heights (px) available for this voiceover, descending. */
+  qualities?: number[];
+  /** Variant that should be resolved when the user picks this voiceover. */
+  best_variant_id?: string;
 }
 
 export interface TitleCard {
@@ -222,22 +231,51 @@ export interface CinemaCalendarData {
 }
 
 export interface QualityVariantItem {
+  variant_id?: string;
   label: string;
   quality: string;
   resolution_height: number;
   height?: number;
+  studio_key?: string;
+  studio_name?: string;
+  audio_id?: string;
+  audio_type?: 'DUB' | 'SUB' | 'ORIGINAL';
+  video_codecs?: string[];
+  container?: string;
+  transport?: 'http' | 'torrent';
   info_hash?: string | null;
   magnet?: string | null;
-  link: string;
+  link?: string;
   file_idx?: number | null;
   seeders: number;
   size_label?: string;
   audio_label?: string;
   source_name?: string;
+  source_id?: string;
   title?: string;
   season?: number | null;
   episode?: number | null;
   is_active?: boolean;
+}
+
+export interface PlaybackTorrentMeta {
+  info_hash: string;
+  selected_file_id: number;
+  files: TorrServerFile[];
+  ffmpeg_available: boolean;
+  is_mkv: boolean;
+  external_links?: Record<string, string>;
+  /** Extended TorrServer payload (used by the unified player for instant stream switching). */
+  selected_file?: TorrServerFile | null;
+  remux_active?: boolean;
+  remux_url?: string | null;
+  proxy_stream_url?: string | null;
+  stream_url?: string | null;
+  audio_codecs?: string[];
+  video_codecs?: string[];
+  seeders?: number;
+  size_label?: string;
+  raw_title?: string;
 }
 
 export interface ResolvedPlayback {
@@ -253,6 +291,11 @@ export interface ResolvedPlayback {
   audio_label: string;
   selected_studio: string;
   selected_audio_type: 'DUB' | 'SUB' | 'ORIGINAL';
+  selected_variant_id?: string;
+  selected_studio_key?: string;
+  transport?: 'http' | 'torrent';
+  remux_url?: string | null;
+  torrent_meta?: PlaybackTorrentMeta | null;
   available_audio: AudioTrack[];
   subtitles?: SubtitleTrack[];
   prefer_anime_original_no_subs?: boolean;

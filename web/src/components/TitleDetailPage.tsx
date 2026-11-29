@@ -822,6 +822,11 @@ export function TitleDetailPage({
         {/* Torrents Tab */}
         {detailTab === 'torrents' && (
           <section className="space-y-4">
+            <div className="px-4 py-3 rounded-xl bg-white/[0.04] border border-white/[0.08] text-xs text-slate-300">
+              Ручной режим для экспертов. Кнопка <strong>«Смотреть»</strong> выше всегда запускает единый
+              плеер и сама подбирает HTTP- или торрент-поток. Здесь можно вручную выбрать конкретную
+              раздачу или файл.
+            </div>
             {!torrentsServerReady && (
               <div className="px-4 py-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
                 TorrServer не настроен — укажите адрес TorrServer в <strong>Настройки → Торрент-движок</strong>, чтобы запускать торренты прямо в плеере.

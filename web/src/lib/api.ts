@@ -706,8 +706,12 @@ export const api = {
     title_id: string;
     episode_id: string;
     studio_name?: string;
+    studio_key?: string;
+    variant_id?: string;
     audio_type?: 'DUB' | 'SUB' | 'ORIGINAL';
     max_height?: number;
+    prefer_remux?: boolean;
+    force_refresh?: boolean;
     profile_id?: string;
   }) =>
     requestJson<ResolvedPlayback>('/api/web/v1/cinema/playback/resolve', {
