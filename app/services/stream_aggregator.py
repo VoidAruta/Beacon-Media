@@ -753,7 +753,7 @@ class UnifiedStreamAggregator:
         # Build effective titles enriched from Phase 0 QuerySet
         eff_orig_title = (
             query_set.en_title
-            or query_set.original_title
+            or query_set.raw_original_title
             or (str(title_row.get("original_title") or "").strip() or None)
         )
         eff_romaji_title = (
