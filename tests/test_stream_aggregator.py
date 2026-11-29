@@ -1,0 +1,864 @@
+"""Unit tests for Stage 3: UnifiedStreamAggregator, scoring matrix, Tier-1 RAM cache & TorrServer failover."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from app.core.cache import TTLLRUCache
+from app.services.stream_aggregator import (
+    UnifiedStreamAggregator,
+    build_audio_groups,
+    deduplicate_and_cap_variants,
+    pool_cache_key,
+    score_variant,
+)
+from app.services.stream_models import StreamVariantDTO, make_variant_id
+
+
+# ---------------------------------------------------------------------------
+# Lightweight in-memory DB & Registry fakes (no real network / SQLite WAL)
+# ---------------------------------------------------------------------------
+
+
+class _FakeRow(dict):
+    """Dict with sqlite3.Row-compatible .keys() and item access."""
+
+
+class _FakeDB:
+    def __init__(
+        self,
+        sources: list[dict[str, Any]],
+        *,
+        torrserver_cfg: dict[str, Any] | None = None,
+    ) -> None:
+        self.sources = [_FakeRow(s) for s in sources]
+        self.torrserver_cfg = torrserver_cfg or {
+            "enabled": True,
+            "url": "http://127.0.0.1:8090",
+            "username": "",
+            "password": "",
+            "prefer_remux_for_mkv": False,
+        }
+        self.executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
+        low = sql.lower()
+        if "from sources" in low:
+            return [s for s in self.sources if int(s.get("enabled", 1)) == 1]
+        return []
+
+    async def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> Any | None:
+        low = sql.lower()
+        if "from sources" in low and params:
+            sid = str(params[0])
+            for s in self.sources:
+                if str(s["source_id"]) == sid:
+                    return s
+        if "from app_settings" in low:
+            return _FakeRow({"value_json": json.dumps(self.torrserver_cfg)})
+        if "from title_external_ids" in low:
+            return _FakeRow(
+                {
+                    "title_id": "ttl_1",
+                    "tmdb_id": 123,
+                    "tmdb_media_type": "tv",
+                    "imdb_id": "tt0944947",
+                    "kp_id": None,
+                    "shikimori_id": None,
+                    "mal_id": None,
+                    "anilist_id": None,
+                    "thetvdb_id": None,
+                    "tvmaze_id": None,
+                    "aniliberty_alias": None,
+                    "rezka_url": None,
+                    "match_source": None,
+                    "match_label": None,
+                    "match_confidence": None,
+                }
+            )
+        return None
+
+    async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        self.executed.append((sql, params))
+
+
+class _FakeRegistry:
+    def __init__(self, providers: dict[str, Any]) -> None:
+        self._providers = providers
+        self.http_client = object()
+        self.proxy_manager = None
+
+    def get(self, key: str) -> Any | None:
+        return self._providers.get(key)
+
+
+def _sample_title_and_ep() -> tuple[dict[str, Any], dict[str, Any]]:
+    title_row = {
+        "title_id": "ttl_1",
+        "source_id": "src_tmdb",
+        "external_id": "tmdb_123",
+        "type": "SERIES",
+        "content_kind": "SERIES",
+        "title": "Игра престолов",
+        "original_title": "Game of Thrones",
+        "romaji_title": None,
+        "year": 2011,
+        "poster_url": "https://img.example/got.jpg",
+        "episodes_count": 10,
+    }
+    ep_row = {
+        "episode_id": "ep_s01_e01",
+        "season_number": 1,
+        "episode_number": 1,
+        "external_episode_id": "tt0944947:1:1",
+        "duration_sec": 3600,
+    }
+    return title_row, ep_row
+
+
+def _make_variant(
+    *,
+    vid: str,
+    transport: str = "http",
+    source_id: str = "src_1",
+    source_name: str = "HDRezka",
+    provider_key: str = "online_extractors",
+    studio_key: str = "lostfilm",
+    studio_name: str = "LostFilm",
+    audio_type: str = "DUB",
+    language: str = "ru",
+    resolution_height: int = 1080,
+    container: str = "hls",
+    video_codecs: tuple[str, ...] = ("H264",),
+    stream_url: str | None = "https://cdn.example/stream.m3u8",
+    magnet_or_link: str | None = None,
+    info_hash: str | None = None,
+    seeders: int = 0,
+    size_bytes: int = 0,
+    lazy_resolve: dict[str, Any] | None = None,
+) -> StreamVariantDTO:
+    return StreamVariantDTO(
+        variant_id=vid,
+        transport=transport,  # type: ignore[arg-type]
+        source_id=source_id,
+        source_name=source_name,
+        provider_key=provider_key,
+        studio_key=studio_key,
+        studio_name=studio_name,
+        audio_type=audio_type,  # type: ignore[arg-type]
+        language=language,
+        resolution_height=resolution_height,
+        quality_label=f"{resolution_height}p",
+        video_codecs=video_codecs,
+        container=container,  # type: ignore[arg-type]
+        stream_url=stream_url if transport == "http" else None,
+        magnet_or_link=magnet_or_link if transport == "torrent" else None,
+        info_hash=info_hash if transport == "torrent" else None,
+        seeders=seeders,
+        size_bytes=size_bytes,
+        raw_title=f"Game of Thrones S01E01 {resolution_height}p {studio_name}",
+        lazy_resolve=lazy_resolve,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Scoring Matrix Tests (score_variant)
+# ---------------------------------------------------------------------------
+
+
+def test_score_variant_exact_studio_vs_language_and_http_vs_torrent() -> None:
+    priorities = {"src_http": 20, "src_tor": 20}
+
+    http_lostfilm_1080 = _make_variant(
+        vid="v_http_lf_1080",
+        transport="http",
+        source_id="src_http",
+        studio_key="lostfilm",
+        studio_name="LostFilm",
+        resolution_height=1080,
+        container="hls",
+    )
+    tor_lostfilm_1080 = _make_variant(
+        vid="v_tor_lf_1080",
+        transport="torrent",
+        source_id="src_tor",
+        studio_key="lostfilm",
+        studio_name="LostFilm",
+        resolution_height=1080,
+        container="mkv",
+        seeders=60,
+        size_bytes=2 * 1024**3,
+    )
+    http_other_1080 = _make_variant(
+        vid="v_http_other_1080",
+        transport="http",
+        source_id="src_http",
+        studio_key="hdrezka",
+        studio_name="HDRezka Studio",
+        resolution_height=1080,
+        container="hls",
+    )
+    http_lostfilm_480 = _make_variant(
+        vid="v_http_lf_480",
+        transport="http",
+        source_id="src_http",
+        studio_key="lostfilm",
+        studio_name="LostFilm",
+        resolution_height=480,
+        container="hls",
+    )
+    tor_dead_seeders = _make_variant(
+        vid="v_tor_dead",
+        transport="torrent",
+        source_id="src_tor",
+        studio_key="lostfilm",
+        studio_name="LostFilm",
+        resolution_height=1080,
+        container="mkv",
+        seeders=0,
+    )
+
+    s_http_lf = score_variant(
+        http_lostfilm_1080,
+        preferred_voiceovers=["LostFilm"],
+        target_height=1080,
+        ui_mode="web_full",
+        source_priorities=priorities,
+    )
+    s_tor_lf = score_variant(
+        tor_lostfilm_1080,
+        preferred_voiceovers=["LostFilm"],
+        target_height=1080,
+        ui_mode="web_full",
+        source_priorities=priorities,
+    )
+    s_http_other = score_variant(
+        http_other_1080,
+        preferred_voiceovers=["LostFilm"],
+        target_height=1080,
+        ui_mode="web_full",
+        source_priorities=priorities,
+    )
+    s_http_480 = score_variant(
+        http_lostfilm_480,
+        preferred_voiceovers=["LostFilm"],
+        target_height=1080,
+        ui_mode="web_full",
+        source_priorities=priorities,
+    )
+    s_tor_dead = score_variant(
+        tor_dead_seeders,
+        preferred_voiceovers=["LostFilm"],
+        target_height=1080,
+        ui_mode="web_full",
+        source_priorities=priorities,
+    )
+
+    # Equal voiceover + 1080p: instant HTTP beats torrent
+    assert s_http_lf > s_tor_lf
+    # Desired voiceover 1080p torrent beats wrong voiceover HTTP 1080p
+    assert s_tor_lf > s_http_other
+    # Desired voiceover 1080p torrent beats desired voiceover HTTP 480p
+    assert s_tor_lf > s_http_480
+    # Zero seeders gets -300 penalty and drops way below live torrent
+    assert s_tor_lf - s_tor_dead >= 350.0
+
+
+def test_score_variant_heavy_mkv_hevc_and_2160p_target_and_anime_original() -> None:
+    light_mp4 = _make_variant(
+        vid="v_mp4",
+        transport="torrent",
+        resolution_height=1080,
+        container="mp4",
+        video_codecs=("H264",),
+        seeders=30,
+        size_bytes=2 * 1024**3,
+    )
+    heavy_hevc_mkv = _make_variant(
+        vid="v_hevc_mkv",
+        transport="torrent",
+        resolution_height=1080,
+        container="mkv",
+        video_codecs=("HEVC",),
+        seeders=30,
+        size_bytes=6 * 1024**3,  # > 4GB episode limit
+    )
+    s_mp4 = score_variant(light_mp4, ui_mode="web_full", content_type="SERIES")
+    s_heavy = score_variant(heavy_hevc_mkv, ui_mode="web_full", content_type="SERIES")
+    # +30 mp4 vs -25 heavy mkv/HEVC = 55 pt difference
+    assert s_mp4 - s_heavy == pytest.approx(55.0, abs=0.5)
+
+    # 2160p target should prefer 2160p over 1080p
+    v_4k = _make_variant(vid="v4k", resolution_height=2160, container="hls")
+    v_1080 = _make_variant(vid="v1080", resolution_height=1080, container="hls")
+    assert score_variant(v_4k, target_height=2160) > score_variant(v_1080, target_height=2160)
+    assert score_variant(v_1080, target_height=1080) > score_variant(v_4k, target_height=1080)
+
+    # Anime prefer_anime_original_no_subs=True prefers ORIGINAL ja torrent over Russian DUB HTTP
+    anime_dub_http = _make_variant(
+        vid="v_anilib",
+        transport="http",
+        studio_key="anilibria",
+        studio_name="AniLibria",
+        audio_type="DUB",
+        language="ru",
+        resolution_height=1080,
+    )
+    anime_raw_tor = _make_variant(
+        vid="v_raw",
+        transport="torrent",
+        studio_key="original",
+        studio_name="Оригинал (Японский)",
+        audio_type="ORIGINAL",
+        language="ja",
+        resolution_height=1080,
+        seeders=25,
+    )
+    assert score_variant(
+        anime_raw_tor,
+        content_kind="ANIME",
+        prefer_anime_original_no_subs=True,
+    ) > score_variant(
+        anime_dub_http,
+        content_kind="ANIME",
+        prefer_anime_original_no_subs=True,
+    )
+
+
+def test_deduplicate_and_cap_variants_and_audio_groups() -> None:
+    many = [
+        _make_variant(
+            vid=f"v_{i}",
+            transport="torrent",
+            info_hash=f"{i:040x}",
+            magnet_or_link=f"magnet:?xt=urn:btih:{i:040x}",
+            seeders=100 - i,
+            studio_key="lostfilm" if i % 2 == 0 else "kubik_v_kube",
+            studio_name="LostFilm" if i % 2 == 0 else "Кубик в Кубе",
+        )
+        for i in range(85)
+    ]
+    # Add duplicate info_hash with lower seeders
+    many.append(
+        _make_variant(
+            vid="v_dup_low",
+            transport="torrent",
+            info_hash=f"{0:040x}",
+            magnet_or_link=f"magnet:?xt=urn:btih:{0:040x}",
+            seeders=1,
+            studio_key="lostfilm",
+            studio_name="LostFilm",
+        )
+    )
+    # Add an HTTP variant for LostFilm too
+    many.append(
+        _make_variant(
+            vid="v_http_lf",
+            transport="http",
+            studio_key="lostfilm",
+            studio_name="LostFilm",
+            resolution_height=720,
+            stream_url="https://cdn.example/lf_720.m3u8",
+        )
+    )
+    capped = deduplicate_and_cap_variants(many, max_variants=60)
+    assert len(capped) == 60
+    assert all(v.variant_id != "v_dup_low" for v in capped)
+
+    groups = build_audio_groups(capped)
+    lf_group = next(g for g in groups if g.studio_key == "lostfilm")
+    assert set(lf_group.transports) == {"http", "torrent"}
+    assert 1080 in lf_group.qualities and 720 in lf_group.qualities
+
+
+# ---------------------------------------------------------------------------
+# 2. Parallel Fan-Out + Single-Pass Stremio + Timeout Cancellation
+# ---------------------------------------------------------------------------
+
+
+def test_parallel_fanout_combines_http_and_torrents_and_cancels_slow_source() -> None:
+    async def _run() -> None:
+        stremio_calls = 0
+        slow_cancelled = False
+
+        class _MockOnline:
+            async def collect_variants(self, ctx: Any) -> list[StreamVariantDTO]:
+                await asyncio.sleep(0.02)
+                return [
+                    _make_variant(
+                        vid="v_rezka_1080",
+                        transport="http",
+                        source_id="src_online",
+                        source_name="HDRezka",
+                        studio_key="hdrezka",
+                        studio_name="HDRezka Studio",
+                        resolution_height=1080,
+                        stream_url="https://rezka.example/1080.m3u8",
+                    )
+                ]
+
+        class _MockStremio:
+            async def collect_variants(
+                self, ctx: Any, *, source_name: str | None = None, include_torrents: bool = True
+            ) -> list[StreamVariantDTO]:
+                nonlocal stremio_calls
+                stremio_calls += 1
+                await asyncio.sleep(0.02)
+                out = [
+                    _make_variant(
+                        vid="v_stremio_http",
+                        transport="http",
+                        source_id="src_stremio",
+                        source_name=source_name or "Stremio",
+                        provider_key="stremio_addon",
+                        studio_key="dub",
+                        studio_name="Дубляж",
+                        resolution_height=720,
+                        stream_url="https://stremio.example/720.m3u8",
+                    )
+                ]
+                if include_torrents:
+                    out.append(
+                        _make_variant(
+                            vid="v_stremio_tor",
+                            transport="torrent",
+                            source_id="src_stremio",
+                            source_name="Torrentio",
+                            provider_key="stremio_addon",
+                            studio_key="lostfilm",
+                            studio_name="LostFilm",
+                            resolution_height=1080,
+                            info_hash="a" * 40,
+                            magnet_or_link=f"magnet:?xt=urn:btih:{'a' * 40}",
+                            seeders=45,
+                        )
+                    )
+                return out
+
+        class _MockJacRed:
+            async def collect_variants(self, ctx: Any) -> list[StreamVariantDTO]:
+                await asyncio.sleep(0.02)
+                return [
+                    _make_variant(
+                        vid="v_jacred_2160",
+                        transport="torrent",
+                        source_id="src_jacred",
+                        source_name="JacRed (RuTracker)",
+                        provider_key="jacred",
+                        studio_key="kubik_v_kube",
+                        studio_name="Кубик в Кубе",
+                        resolution_height=2160,
+                        info_hash="b" * 40,
+                        magnet_or_link=f"magnet:?xt=urn:btih:{'b' * 40}",
+                        seeders=80,
+                    )
+                ]
+
+        class _MockSlowTorznab:
+            async def collect_variants(self, ctx: Any) -> list[StreamVariantDTO]:
+                nonlocal slow_cancelled
+                try:
+                    await asyncio.sleep(5.0)
+                    return []
+                except asyncio.CancelledError:
+                    slow_cancelled = True
+                    raise
+
+        sources = [
+            {"source_id": "src_online", "name": "Online", "provider_key": "online_extractors", "enabled": 1, "priority": 10, "stream_priority": 10},
+            {"source_id": "src_stremio", "name": "Torrentio", "provider_key": "stremio_addon", "enabled": 1, "priority": 20, "stream_priority": 20},
+            {"source_id": "src_jacred", "name": "JacRed", "provider_key": "jacred", "enabled": 1, "priority": 30, "stream_priority": 30},
+            {"source_id": "src_slow", "name": "SlowTorznab", "provider_key": "torznab", "enabled": 1, "priority": 40, "stream_priority": 40},
+        ]
+        db = _FakeDB(sources)
+        registry = _FakeRegistry(
+            {
+                "online_extractors": _MockOnline(),
+                "stremio_addon": _MockStremio(),
+                "jacred": _MockJacRed(),
+                "torznab": _MockSlowTorznab(),
+            }
+        )
+        cache = TTLLRUCache(max_size=128, ttl_sec=900.0, copy_values=False)
+        title_row, ep_row = _sample_title_and_ep()
+
+        pool, from_cache, _prios, _ext = await UnifiedStreamAggregator.collect_pool(
+            db,
+            registry,
+            title_row=title_row,
+            ep_row=ep_row,
+            variant_pool_cache=cache,
+            fanout_timeout_sec=0.25,
+            max_concurrency=4,
+        )
+
+        assert from_cache is False
+        assert stremio_calls == 1, "Stremio must be queried strictly once per pass"
+        assert slow_cancelled is True, "Pending slow tasks must be explicitly cancelled on deadline"
+        assert pool.source_stats["src_slow"]["status"] == "timeout"
+        vids = {v.variant_id for v in pool.variants}
+        assert {"v_rezka_1080", "v_stremio_http", "v_stremio_tor", "v_jacred_2160"}.issubset(vids)
+        # Pool must be stored in Tier-1 RAM cache
+        assert cache.get(pool_cache_key("ttl_1", "ep_s01_e01")) is pool
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 3. Tier-1 RAM Cache Hit on variant_id Switch & Cache Invalidation
+# ---------------------------------------------------------------------------
+
+
+def test_ram_cache_hit_on_variant_switch_avoids_requery() -> None:
+    async def _run() -> None:
+        calls = 0
+
+        class _CountingOnline:
+            async def collect_variants(self, ctx: Any) -> list[StreamVariantDTO]:
+                nonlocal calls
+                calls += 1
+                return [
+                    _make_variant(
+                        vid="v_lf_1080",
+                        transport="http",
+                        source_id="src_online",
+                        studio_key="lostfilm",
+                        studio_name="LostFilm",
+                        resolution_height=1080,
+                        stream_url="https://cdn.example/lf_1080.m3u8",
+                    ),
+                    _make_variant(
+                        vid="v_kvk_720",
+                        transport="http",
+                        source_id="src_online",
+                        studio_key="kubik_v_kube",
+                        studio_name="Кубик в Кубе",
+                        resolution_height=720,
+                        stream_url="https://cdn.example/kvk_720.m3u8",
+                    ),
+                ]
+
+        db = _FakeDB(
+            [{"source_id": "src_online", "name": "HDRezka", "provider_key": "online_extractors", "enabled": 1, "priority": 10, "stream_priority": 10}],
+            torrserver_cfg={"enabled": False, "url": ""},
+        )
+        registry = _FakeRegistry({"online_extractors": _CountingOnline()})
+        cache = TTLLRUCache(max_size=128, ttl_sec=900.0, copy_values=False)
+        title_row, ep_row = _sample_title_and_ep()
+
+        # 1st call: cold cache -> queries provider
+        r1 = await UnifiedStreamAggregator.resolve(
+            db,
+            registry,
+            title_row=title_row,
+            ep_row=ep_row,
+            variant_pool_cache=cache,
+        )
+        assert r1 is not None
+        assert r1.from_cache is False
+        assert r1.selected_variant.variant_id == "v_lf_1080"
+        assert calls == 1
+
+        # 2nd call: switch to v_kvk_720 -> RAM cache hit, NO provider re-query!
+        r2 = await UnifiedStreamAggregator.resolve(
+            db,
+            registry,
+            title_row=title_row,
+            ep_row=ep_row,
+            variant_id="v_kvk_720",
+            force_refresh=False,
+            variant_pool_cache=cache,
+        )
+        assert r2 is not None
+        assert r2.from_cache is True
+        assert r2.selected_variant.variant_id == "v_kvk_720"
+        assert r2.stream_url == "https://cdn.example/kvk_720.m3u8"
+        assert calls == 1
+
+        # 3rd call: force_refresh=True -> bypasses cache and re-queries
+        r3 = await UnifiedStreamAggregator.resolve(
+            db,
+            registry,
+            title_row=title_row,
+            ep_row=ep_row,
+            force_refresh=True,
+            variant_pool_cache=cache,
+        )
+        assert r3 is not None
+        assert r3.from_cache is False
+        assert calls == 2
+
+        # 4th call: prefix invalidation (e.g., match-override) -> triggers fresh query
+        cache.invalidate_prefix("pool:ttl_1:")
+        r4 = await UnifiedStreamAggregator.resolve(
+            db,
+            registry,
+            title_row=title_row,
+            ep_row=ep_row,
+            variant_pool_cache=cache,
+        )
+        assert r4 is not None
+        assert r4.from_cache is False
+        assert calls == 3
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 4. Lazy HDRezka Translator Materialization Mutates Cached Pool
+# ---------------------------------------------------------------------------
+
+
+def test_lazy_hdrezka_translator_materialized_on_demand_and_cached() -> None:
+    async def _run() -> None:
+        lazy_calls = 0
+
+        class _LazyOnline:
+            async def collect_variants(self, ctx: Any) -> list[StreamVariantDTO]:
+                return [
+                    _make_variant(
+                        vid="v_rezka_primary",
+                        transport="http",
+                        source_id="src_online",
+                        studio_key="dub",
+                        studio_name="Дубляж",
+                        resolution_height=1080,
+                        stream_url="https://rezka.example/dub_1080.m3u8",
+                    ),
+                    _make_variant(
+                        vid="v_rezka_lazy_kvk",
+                        transport="http",
+                        source_id="src_online",
+                        studio_key="kubik_v_kube",
+                        studio_name="Кубик в Кубе",
+                        resolution_height=1080,
+                        stream_url=None,
+                        lazy_resolve={
+                            "provider": "hdrezka",
+                            "rezka_url": "https://rezka.ag/series/got.html",
+                            "translator_id": "238",
+                            "translator_name": "Кубик в Кубе",
+                        },
+                    ),
+                ]
+
+            async def resolve_hdrezka_lazy_variant(
+                self, ctx: Any, lazy_info: dict[str, Any]
+            ) -> list[StreamVariantDTO]:
+                nonlocal lazy_calls
+                lazy_calls += 1
+                return [
+                    _make_variant(
+                        vid="v_kvk_mat_1080",
+                        transport="http",
+                        source_id="src_online",
+                        studio_key="kubik_v_kube",
+                        studio_name="Кубик в Кубе",
+                        resolution_height=1080,
+                        stream_url="https://rezka.example/kvk_1080.m3u8",
+                    ),
+                    _make_variant(
+                        vid="v_kvk_mat_720",
+                        transport="http",
+                        source_id="src_online",
+                        studio_key="kubik_v_kube",
+                        studio_name="Кубик в Кубе",
+                        resolution_height=720,
+                        stream_url="https://rezka.example/kvk_720.m3u8",
+                    ),
+                ]
+
+        db = _FakeDB(
+            [{"source_id": "src_online", "name": "HDRezka", "provider_key": "online_extractors", "enabled": 1, "priority": 10, "stream_priority": 10}],
+            torrserver_cfg={"enabled": False, "url": ""},
+        )
+        registry = _FakeRegistry({"online_extractors": _LazyOnline()})
+        cache = TTLLRUCache(max_size=128, ttl_sec=900.0, copy_values=False)
+        title_row, ep_row = _sample_title_and_ep()
+
+        # First call picks primary already-resolved Dub (lazy NOT called)
+        r1 = await UnifiedStreamAggregator.resolve(
+            db,
+            registry,
+            title_row=title_row,
+            ep_row=ep_row,
+            variant_pool_cache=cache,
+        )
+        assert r1 is not None
+        assert r1.selected_variant.variant_id == "v_rezka_primary"
+        assert lazy_calls == 0
+
+        # User switches to Кубик в Кубе -> materializes lazily once and updates cached pool
+        r2 = await UnifiedStreamAggregator.resolve(
+            db,
+            registry,
+            title_row=title_row,
+            ep_row=ep_row,
+            variant_id="v_rezka_lazy_kvk",
+            variant_pool_cache=cache,
+        )
+        assert r2 is not None
+        assert r2.selected_variant.variant_id == "v_kvk_mat_1080"
+        assert r2.stream_url == "https://rezka.example/kvk_1080.m3u8"
+        assert lazy_calls == 1
+
+        # Subsequent switch to 720p of Кубик в Кубе hits materialized variant in pool (0 extra calls)
+        r3 = await UnifiedStreamAggregator.resolve(
+            db,
+            registry,
+            title_row=title_row,
+            ep_row=ep_row,
+            variant_id="v_kvk_mat_720",
+            variant_pool_cache=cache,
+        )
+        assert r3 is not None
+        assert r3.stream_url == "https://rezka.example/kvk_720.m3u8"
+        assert lazy_calls == 1
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 5. TorrServer Failover (1st dead -> 2nd succeeds) & ARM64 MKV Remux Rule
+# ---------------------------------------------------------------------------
+
+
+def test_torrserver_failover_and_arm64_no_forced_mkv_remux() -> None:
+    async def _run() -> None:
+        h1 = "1" * 40
+        h2 = "2" * 40
+
+        class _MockJacRedTwoTorrents:
+            async def collect_variants(self, ctx: Any) -> list[StreamVariantDTO]:
+                return [
+                    _make_variant(
+                        vid="v_tor_1_dead",
+                        transport="torrent",
+                        source_id="src_jacred",
+                        source_name="JacRed",
+                        provider_key="jacred",
+                        studio_key="lostfilm",
+                        studio_name="LostFilm",
+                        resolution_height=1080,
+                        container="mkv",
+                        info_hash=h1,
+                        magnet_or_link=f"magnet:?xt=urn:btih:{h1}",
+                        seeders=120,
+                    ),
+                    _make_variant(
+                        vid="v_tor_2_ok",
+                        transport="torrent",
+                        source_id="src_jacred",
+                        source_name="JacRed",
+                        provider_key="jacred",
+                        studio_key="lostfilm",
+                        studio_name="LostFilm",
+                        resolution_height=1080,
+                        container="mkv",
+                        info_hash=h2,
+                        magnet_or_link=f"magnet:?xt=urn:btih:{h2}",
+                        seeders=60,
+                    ),
+                ]
+
+        attempted_links: list[str] = []
+
+        async def _fake_resolve_ts(db: Any, *, link: str, **kwargs: Any) -> dict[str, Any]:
+            attempted_links.append(link)
+            if h1 in link:
+                raise RuntimeError("TorrServer timeout / 0 peers")
+            return {
+                "ok": True,
+                "info_hash": h2,
+                "selected_file_id": 1,
+                "selected_file": {"id": 1, "name": "S01E01.mkv", "length": 1_800_000_000},
+                "files": [{"id": 1, "name": "S01E01.mkv", "length": 1_800_000_000, "is_video": True}],
+                "stream_url": f"http://127.0.0.1:8090/stream?link={h2}&index=1&play",
+                "torrserver_url": f"http://127.0.0.1:8090/stream?link={h2}&index=1&play",
+                "proxy_stream_url": f"/api/web/v1/torrents/stream?hash={h2}&index=1",
+                "remux_url": f"/api/web/v1/torrents/remux?hash={h2}&index=1",
+                "ffmpeg_available": True,
+                "is_mkv": True,
+                "duration_sec": 3540,
+                "external_links": {"vlc": "vlc://example"},
+            }
+
+        db = _FakeDB(
+            [{"source_id": "src_jacred", "name": "JacRed", "provider_key": "jacred", "enabled": 1, "priority": 20, "stream_priority": 20}],
+            torrserver_cfg={
+                "enabled": True,
+                "url": "http://127.0.0.1:8090",
+                "username": "",
+                "password": "",
+                "prefer_remux_for_mkv": False,
+            },
+        )
+        registry = _FakeRegistry({"jacred": _MockJacRedTwoTorrents()})
+        cache = TTLLRUCache(max_size=128, ttl_sec=900.0, copy_values=False)
+        title_row, ep_row = _sample_title_and_ep()
+
+        with patch(
+            "app.services.stream_aggregator.resolve_torrent_with_torrserver",
+            new=AsyncMock(side_effect=_fake_resolve_ts),
+        ):
+            # Case A: Default web_full MKV -> failover to 2nd torrent, direct /stream (NO forced remux!)
+            res_default = await UnifiedStreamAggregator.resolve(
+                db,
+                registry,
+                title_row=title_row,
+                ep_row=ep_row,
+                ui_mode="web_full",
+                prefer_remux=False,
+                variant_pool_cache=cache,
+            )
+            assert res_default is not None
+            assert len(attempted_links) == 2
+            assert h1 in attempted_links[0] and h2 in attempted_links[1]
+            assert res_default.selected_variant.variant_id == "v_tor_2_ok"
+            assert res_default.stream_url == f"/api/web/v1/torrents/stream?hash={h2}&index=1"
+            assert res_default.remux_url == f"/api/web/v1/torrents/remux?hash={h2}&index=1"
+            assert res_default.duration_sec == 3540
+            assert res_default.torrent_meta is not None
+            assert res_default.torrent_meta["remux_active"] is False
+            assert res_default.torrent_meta["is_mkv"] is True
+
+            # Case B: Explicit prefer_remux=True -> primary stream_url switches to /remux
+            res_remux = await UnifiedStreamAggregator.resolve(
+                db,
+                registry,
+                title_row=title_row,
+                ep_row=ep_row,
+                ui_mode="web_full",
+                variant_id="v_tor_2_ok",
+                prefer_remux=True,
+                variant_pool_cache=cache,
+            )
+            assert res_remux is not None
+            assert res_remux.from_cache is True
+            assert res_remux.stream_url == f"/api/web/v1/torrents/remux?hash={h2}&index=1"
+            assert res_remux.torrent_meta is not None
+            assert res_remux.torrent_meta["remux_active"] is True
+
+            # Case C: Global setting prefer_remux_for_mkv=True -> primary switches to /remux automatically
+            db.torrserver_cfg["prefer_remux_for_mkv"] = True
+            res_cfg_remux = await UnifiedStreamAggregator.resolve(
+                db,
+                registry,
+                title_row=title_row,
+                ep_row=ep_row,
+                ui_mode="web_full",
+                variant_id="v_tor_2_ok",
+                prefer_remux=False,
+                variant_pool_cache=cache,
+            )
+            assert res_cfg_remux is not None
+            assert res_cfg_remux.stream_url == f"/api/web/v1/torrents/remux?hash={h2}&index=1"
+            assert res_cfg_remux.torrent_meta is not None
+            assert res_cfg_remux.torrent_meta["remux_active"] is True
+
+    asyncio.run(_run())

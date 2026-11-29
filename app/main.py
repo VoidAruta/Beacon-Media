@@ -107,7 +107,7 @@ def create_app(
         owns_http = http_client is None
         client = http_client or create_http_client(
             timeout=httpx.Timeout(15.0, connect=3.0),
-            limits=httpx.Limits(max_connections=24, max_keepalive_connections=8),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=8),
             follow_redirects=True,
             headers={"User-Agent": "BeaconMedia/1.0"},
         )
@@ -138,6 +138,11 @@ def create_app(
             max_size=cfg.ram_cache_max_entries,
             ttl_sec=float(cfg.ram_cache_ttl_sec),
         )
+        variant_pool_cache = TTLLRUCache(
+            max_size=128,
+            ttl_sec=900.0,
+            copy_values=False,
+        )
         stream_tracker = ActiveStreamTracker(hold_sec=45.0)
         offline_cache = OfflineCacheService(db, registry, cfg, client)
         catalog_harvester = CatalogHarvester(
@@ -159,6 +164,7 @@ def create_app(
         app.state.ws_manager = ws_manager
         app.state.transient_catalog = transient_catalog
         app.state.ram_cache = ram_cache
+        app.state.variant_pool_cache = variant_pool_cache
         app.state.stream_tracker = stream_tracker
         app.state.offline_cache = offline_cache
         app.state.catalog_harvester = catalog_harvester

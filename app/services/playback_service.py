@@ -415,6 +415,7 @@ async def _try_auto_torrent_fallback(
                 season=season_num,
                 episode=ep_num,
                 file_idx=cand.get("file_idx"),
+                http_client=getattr(registry, "http_client", None),
                 probe_duration=True,
             )
             chosen_item = cand
@@ -431,14 +432,21 @@ async def _try_auto_torrent_fallback(
     is_local_ts = parsed_host in ("127.0.0.1", "localhost", "::1")
     is_mkv = bool(resolved_ts.get("is_mkv"))
     ffmpeg_ok = bool(resolved_ts.get("ffmpeg_available"))
+    cfg_prefer_remux = bool(ts_cfg.get("prefer_remux_for_mkv", False))
 
-    if is_mkv and ffmpeg_ok and ui_mode == "web_full" and resolved_ts.get("remux_url"):
+    # ARM64 rule: never force FFmpeg remux by default for MKV in web_full;
+    # primary URL is direct /api/web/v1/torrents/stream unless prefer_remux_for_mkv is enabled.
+    if is_mkv and ffmpeg_ok and cfg_prefer_remux and resolved_ts.get("remux_url"):
         play_url = str(resolved_ts["remux_url"])
         fallback_play_url = str(resolved_ts["proxy_stream_url"])
         fmt_out = "MP4"
+    elif ui_mode == "web_full" and resolved_ts.get("proxy_stream_url"):
+        play_url = str(resolved_ts["proxy_stream_url"])
+        fallback_play_url = None
+        fmt_out = "MP4"
     elif is_local_ts and resolved_ts.get("proxy_stream_url"):
         play_url = str(resolved_ts["proxy_stream_url"])
-        fallback_play_url = str(resolved_ts["remux_url"]) if (is_mkv and ffmpeg_ok and resolved_ts.get("remux_url")) else None
+        fallback_play_url = None
         fmt_out = "MP4"
     else:
         play_url = str(resolved_ts["stream_url"])
@@ -494,6 +502,11 @@ class PlaybackService:
         preferred_voiceovers: list[str] | None = None,
         force_refresh: bool = False,
         bypass_offline_cache: bool = False,
+        variant_pool_cache: Any = None,
+        variant_id: str | None = None,
+        studio_key: str | None = None,
+        audio_type: str | None = None,
+        prefer_remux: bool = False,
     ) -> dict[str, Any]:
         caps = capabilities or {}
         title_row = await db.fetchone(
@@ -604,8 +617,16 @@ class PlaybackService:
                     "is_cached": True,
                 }
 
-        # 1. Fast, idempotent stream_cache check (supports background TV prefetch & restarts)
-        if not force_refresh:
+        # 1. Fast, idempotent stream_cache check (only when legacy caller omits variant_pool_cache
+        #    and does not request a specific variant/studio/remux)
+        if (
+            not force_refresh
+            and variant_pool_cache is None
+            and not variant_id
+            and not studio_key
+            and not audio_type
+            and not prefer_remux
+        ):
             cached_rows = await db.fetchall(
                 """
                 SELECT sc.*, s.provider_key
@@ -684,13 +705,196 @@ class PlaybackService:
                     "cache_hit": True,
                 }
 
-        # 2. Multi-source priority waterfall (stream_priority ASC)
-        ext_ids = await get_title_external_ids(db, title_id)
+        # 1.5 UnifiedStreamAggregator (parallel HTTP + torrent fan-out + Tier-1 RAM pool cache)
+        from app.services.stream_aggregator import UnifiedStreamAggregator
+
         ep_count_row = await db.fetchone(
             "SELECT COUNT(*) AS cnt FROM episodes WHERE title_id = ?",
             (title_id,),
         )
         total_eps_count = int(ep_count_row["cnt"]) if ep_count_row else 0
+        title_dict = dict(title_row)
+        title_dict["episodes_count"] = total_eps_count
+
+        agg_result = await UnifiedStreamAggregator.resolve(
+            db,
+            registry,
+            title_row=title_dict,
+            ep_row=dict(ep_row),
+            ui_mode=ui_mode,
+            max_height=effective_height,
+            require_tv_compat=require_tv_compat,
+            preferred_voiceovers=studios,
+            prefer_anime_original_no_subs=prefer_anime_orig,
+            variant_id=variant_id,
+            studio_key=studio_key,
+            audio_type=audio_type,
+            prefer_remux=prefer_remux,
+            force_refresh=force_refresh,
+            variant_pool_cache=variant_pool_cache,
+        )
+        if agg_result is not None:
+            sel_v = agg_result.selected_variant
+            use_proxy_agg = bool(agg_result.use_proxy)
+            if (
+                sel_v.transport == "http"
+                and require_tv_compat
+                and agg_result.stream_format == "HLS"
+                and not use_proxy_agg
+                and agg_result.stream_url.startswith(("http://", "https://"))
+            ):
+                needs_filter = await _evaluate_hls_codec_need(
+                    registry.http_client,
+                    agg_result.stream_url,
+                    agg_result.headers,
+                    settings,
+                )
+                if needs_filter:
+                    use_proxy_agg = True
+
+            resolved_agg = ResolvedStreamDTO(
+                upstream_url=agg_result.stream_url,
+                fallback_upstream_url=agg_result.fallback_url,
+                format=agg_result.stream_format,  # type: ignore[arg-type]
+                resolution_height=agg_result.resolution_height,
+                audio_label=sel_v.studio_name,
+                studio_name=sel_v.studio_name,
+                audio_type=sel_v.audio_type,  # type: ignore[arg-type]
+                http_headers=dict(agg_result.headers),
+                use_proxy=use_proxy_agg,
+                needs_codec_filter=bool(agg_result.needs_codec_filter),
+                intro_start_sec=agg_result.intro_start_sec,
+                intro_end_sec=agg_result.intro_end_sec,
+                credits_start_sec=agg_result.credits_start_sec,
+                subtitles=list(agg_result.subtitles),
+            )
+            winning_src = sel_v.source_id or "stream_aggregator"
+
+            try:
+                await db.execute(
+                    "UPDATE titles SET playable_status = 'verified', playable_checked_at = ? WHERE title_id = ?",
+                    (now_str, title_id),
+                )
+            except Exception:
+                pass
+
+            if agg_result.duration_sec > 15 and int(ep_row["duration_sec"] or 0) <= 15:
+                try:
+                    await db.execute(
+                        "UPDATE episodes SET duration_sec = ?, updated_at = ? WHERE title_id = ? AND episode_id = ?",
+                        (agg_result.duration_sec, now_str, title_id, episode_id),
+                    )
+                except Exception:
+                    pass
+
+            if (
+                resolved_agg.intro_start_sec is not None
+                or resolved_agg.intro_end_sec is not None
+                or resolved_agg.credits_start_sec is not None
+            ):
+                await db.execute(
+                    """
+                    UPDATE episodes
+                    SET intro_start_sec = COALESCE(?, intro_start_sec),
+                        intro_end_sec = COALESCE(?, intro_end_sec),
+                        credits_start_sec = COALESCE(?, credits_start_sec),
+                        updated_at = ?
+                    WHERE title_id = ? AND episode_id = ?
+                    """,
+                    (
+                        resolved_agg.intro_start_sec,
+                        resolved_agg.intro_end_sec,
+                        resolved_agg.credits_start_sec,
+                        now_str,
+                        title_id,
+                        episode_id,
+                    ),
+                )
+                ep_row_refreshed = await db.fetchone(
+                    "SELECT * FROM episodes WHERE title_id = ? AND episode_id = ?",
+                    (title_id, episode_id),
+                )
+                if ep_row_refreshed is not None:
+                    ep_row = ep_row_refreshed
+
+            expires_str = to_iso_utc(now + timedelta(seconds=settings.stream_ttl_seconds))
+            assert expires_str is not None
+            stream_id = f"str_{secrets.token_hex(6)}"
+            # Store in stream_cache so /api/v1/stream/{stream_id} proxy routes work for proxied HTTP
+            try:
+                await db.execute(
+                    """
+                    INSERT INTO stream_cache (
+                        stream_id, title_id, episode_id, profile_id, source_id, external_episode_id,
+                        audio_label, studio_name, audio_type, format, resolution_height,
+                        upstream_url, fallback_upstream_url, upstream_headers_json, use_proxy,
+                        expires_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        stream_id,
+                        title_id,
+                        episode_id,
+                        profile_id,
+                        winning_src,
+                        str(ep_row["external_episode_id"]),
+                        resolved_agg.audio_label,
+                        resolved_agg.studio_name,
+                        resolved_agg.audio_type,
+                        resolved_agg.format,
+                        resolved_agg.resolution_height,
+                        resolved_agg.upstream_url,
+                        resolved_agg.fallback_upstream_url,
+                        json.dumps(resolved_agg.http_headers, ensure_ascii=False),
+                        1 if resolved_agg.use_proxy else 0,
+                        expires_str,
+                        now_str,
+                        now_str,
+                    ),
+                )
+            except Exception as exc:
+                logger.debug("stream_cache insert skipped for %s: %s", stream_id, exc)
+
+            if sel_v.transport == "torrent":
+                stream_url = resolved_agg.upstream_url
+                fallback_url = resolved_agg.fallback_upstream_url
+                client_headers: dict[str, str] = {}
+            else:
+                stream_url, fallback_url, client_headers = _format_playback_urls(
+                    stream_id,
+                    use_proxy=resolved_agg.use_proxy,
+                    resolution_height=resolved_agg.resolution_height,
+                    upstream_url=resolved_agg.upstream_url,
+                    fallback_upstream_url=resolved_agg.fallback_upstream_url,
+                    upstream_headers=resolved_agg.http_headers,
+                )
+
+            return {
+                "stream_id": stream_id,
+                "title_row": title_row,
+                "ep_row": ep_row,
+                "resolved": resolved_agg,
+                "winning_source_id": winning_src,
+                "stream_url": stream_url,
+                "fallback_url": fallback_url,
+                "remux_url": agg_result.remux_url,
+                "client_headers": client_headers,
+                "expires_str": expires_str,
+                "cache_hit": agg_result.from_cache,
+                "prefer_anime_original_no_subs": prefer_anime_orig,
+                "duration_sec": agg_result.duration_sec or int(ep_row["duration_sec"] or 0),
+                "selected_variant_id": sel_v.variant_id,
+                "selected_studio_key": sel_v.studio_key,
+                "transport": sel_v.transport,
+                "available_audio": agg_result.available_audio,
+                "quality_variants": agg_result.quality_variants,
+                "alternative_streams": agg_result.quality_variants,
+                "torrent_meta": agg_result.torrent_meta,
+                "source_stats": agg_result.source_stats,
+            }
+
+        # 2. Legacy multi-source priority waterfall fallback (stream_priority ASC)
+        ext_ids = await get_title_external_ids(db, title_id)
         source_rows = await db.fetchall(
             """
             SELECT * FROM sources
@@ -992,6 +1196,8 @@ class PlaybackService:
         profile_id: str,
         capabilities: dict[str, str],
         req: PlaybackResolveRequest,
+        *,
+        variant_pool_cache: Any = None,
     ) -> PlaybackResolveResponse:
         bundle = await PlaybackService.resolve_stream_chain(
             db,
@@ -1003,6 +1209,7 @@ class PlaybackService:
             max_height=req.max_height,
             capabilities=capabilities,
             force_refresh=req.force_refresh,
+            variant_pool_cache=variant_pool_cache,
         )
         title_row = bundle["title_row"]
         ep_row = bundle["ep_row"]
@@ -1088,8 +1295,14 @@ class PlaybackService:
             is_season_finale=is_season_finale,
             is_series_finale=is_series_finale,
             next_episode=next_episode,
+            selected_variant_id=bundle.get("selected_variant_id"),
+            selected_studio_key=bundle.get("selected_studio_key"),
+            transport=str(bundle.get("transport") or "http"),
+            remux_url=bundle.get("remux_url"),
+            available_audio=list(bundle.get("available_audio") or []),
             quality_variants=list(bundle.get("quality_variants") or []),
             alternative_streams=list(bundle.get("alternative_streams") or []),
+            torrent_meta=bundle.get("torrent_meta"),
         )
 
 
@@ -1100,6 +1313,8 @@ async def resolve_playback(
     profile_id: str,
     capabilities: dict[str, str],
     req: PlaybackResolveRequest,
+    *,
+    variant_pool_cache: Any = None,
 ) -> PlaybackResolveResponse:
     return await PlaybackService.resolve(
         db=db,
@@ -1108,4 +1323,5 @@ async def resolve_playback(
         profile_id=profile_id,
         capabilities=capabilities,
         req=req,
+        variant_pool_cache=variant_pool_cache,
     )

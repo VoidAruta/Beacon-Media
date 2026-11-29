@@ -76,6 +76,9 @@ async def put_torrents_engine_settings(
     db = request.app.state.db
     payload = body.model_dump(exclude_none=True)
     saved = await save_torrserver_config(db, payload)
+    vcache = getattr(request.app.state, "variant_pool_cache", None)
+    if vcache is not None:
+        vcache.clear()
     return mask_torrserver_config(saved)
 
 
@@ -184,13 +187,30 @@ async def proxy_torrserver_stream(
     if request.headers.get("range"):
         fwd_headers["Range"] = str(request.headers["range"])
 
-    hc = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0, read=None), follow_redirects=True, trust_env=False)
-    req = hc.build_request("GET", target, headers=fwd_headers)
-    upstream = await hc.send(req, stream=True, auth=client_helper._auth())
+    shared_hc = getattr(request.app.state, "http_client", None)
+    owns_hc = shared_hc is None
+    hc = shared_hc or httpx.AsyncClient(
+        timeout=httpx.Timeout(20.0, connect=5.0, read=None),
+        follow_redirects=True,
+        trust_env=False,
+    )
+    req = hc.build_request(
+        "GET",
+        target,
+        headers=fwd_headers,
+        timeout=httpx.Timeout(20.0, connect=5.0, read=None),
+    )
+    try:
+        upstream = await hc.send(req, stream=True, auth=client_helper._auth())
+    except Exception:
+        if owns_hc:
+            await hc.aclose()
+        raise
     if upstream.status_code >= 400:
         st = upstream.status_code
         await upstream.aclose()
-        await hc.aclose()
+        if owns_hc:
+            await hc.aclose()
         raise ApiError(502, "TORRSERVER_STREAM_ERROR", f"TorrServer вернул HTTP {st}")
 
     resp_headers: dict[str, str] = {}
@@ -207,7 +227,8 @@ async def proxy_torrserver_stream(
                 yield chunk
         finally:
             await upstream.aclose()
-            await hc.aclose()
+            if owns_hc:
+                await hc.aclose()
 
     return StreamingResponse(_iter(), status_code=upstream.status_code, media_type=ctype, headers=resp_headers)
 

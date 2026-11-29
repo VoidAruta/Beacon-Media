@@ -264,6 +264,13 @@ async def ensure_playback_ids(
 
     discovered: dict[str, Any] = {}
 
+    shared_direct_client = http_client or (
+        getattr(registry, "http_client", None) if registry is not None else None
+    )
+    shared_proxy_manager = (
+        getattr(registry, "proxy_manager", None) if registry is not None else None
+    )
+
     async def _fetch_json(
         url: str,
         *,
@@ -272,9 +279,22 @@ async def ensure_playback_ids(
         proxy_url: str | None = None,
         timeout: float = 3.5,
     ) -> Any | None:
-        if http_client is not None and not proxy_url:
+        eff_timeout = httpx.Timeout(timeout, connect=min(2.0, timeout))
+        if proxy_url and shared_proxy_manager is not None:
             try:
-                resp = await http_client.get(url, params=params, headers=headers, timeout=timeout)
+                proxy_hc = shared_proxy_manager.get_proxy_client(proxy_url)
+                resp = await proxy_hc.get(url, params=params, headers=headers, timeout=eff_timeout)
+                if resp.status_code == 200:
+                    return resp.json()
+            except Exception as exc:
+                logger.debug("Metadata enrichment proxied GET %s failed: %s", url, exc)
+            return None
+
+        if shared_direct_client is not None and not proxy_url:
+            try:
+                resp = await shared_direct_client.get(
+                    url, params=params, headers=headers, timeout=eff_timeout
+                )
                 if resp.status_code == 200:
                     return resp.json()
             except Exception as exc:
@@ -283,7 +303,7 @@ async def ensure_playback_ids(
 
         hc = create_http_client(
             proxy_url=proxy_url,
-            timeout=httpx.Timeout(timeout, connect=min(2.0, timeout)),
+            timeout=eff_timeout,
         )
         try:
             resp = await hc.get(url, params=params, headers=headers)

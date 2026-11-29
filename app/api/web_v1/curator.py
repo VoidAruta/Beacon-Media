@@ -1780,11 +1780,20 @@ def _serialize_source_row(r: Any, registry: Any, *, mask_secrets: bool = True) -
     }
 
 
-def _invalidate_ram_cache(request: Request) -> None:
+def _invalidate_ram_cache(request: Request, *, title_id: str | None = None) -> None:
     cache = getattr(request.app.state, "ram_cache", None)
     if cache is not None:
         try:
             cache.clear()
+        except Exception:
+            pass
+    vcache = getattr(request.app.state, "variant_pool_cache", None)
+    if vcache is not None:
+        try:
+            if title_id:
+                vcache.invalidate_prefix(f"pool:{title_id}:")
+            else:
+                vcache.clear()
         except Exception:
             pass
 
@@ -2304,6 +2313,7 @@ async def delete_source(source_id: str, request: Request) -> dict[str, Any]:
             "Источник используется сохранёнными тайтлами — отключите его вместо удаления",
         )
     await db.execute("DELETE FROM sources WHERE source_id = ?", (source_id,))
+    _invalidate_ram_cache(request)
     return {"deleted": True, "source_id": source_id}
 
 
@@ -2672,7 +2682,7 @@ async def override_title_match(
         force_overwrite_match=True,
     )
     await db.execute("DELETE FROM stream_cache WHERE title_id = ?", (tid,))
-    _invalidate_ram_cache(request)
+    _invalidate_ram_cache(request, title_id=tid)
     updated_ext = ext_to_dict(await get_title_external_ids(db, tid))
     return {
         "ok": True,

@@ -114,7 +114,7 @@ def create_http_client(
 ) -> httpx.AsyncClient:
     """Create an httpx.AsyncClient with trust_env=False and optional explicit proxy."""
     eff_timeout = timeout if timeout is not None else httpx.Timeout(15.0, connect=3.5)
-    eff_limits = limits or httpx.Limits(max_connections=16, max_keepalive_connections=6)
+    eff_limits = limits or httpx.Limits(max_connections=20, max_keepalive_connections=8)
     eff_headers = {"User-Agent": "BeaconMedia/1.0"}
     if headers:
         eff_headers.update(headers)

@@ -64,9 +64,13 @@ class ListStatusPatchRequest(BaseModel):
 class CinemaPlaybackResolveRequest(BaseModel):
     title_id: str = Field(min_length=1, max_length=64)
     episode_id: str = Field(min_length=1, max_length=96)
-    studio_name: str | None = None
+    studio_name: str | None = Field(default=None, max_length=120)
+    studio_key: str | None = Field(default=None, max_length=80)
+    variant_id: str | None = Field(default=None, max_length=120)
     audio_type: Literal["DUB", "SUB", "ORIGINAL"] | None = None
     max_height: int = Field(default=1080, ge=360, le=2160)
+    prefer_remux: bool = False
+    force_refresh: bool = False
     profile_id: str | None = None
 
 
@@ -1378,8 +1382,10 @@ async def cinema_resolve_playback(
     preferred_override: list[str] | None = None
     chosen_audio_type = body.audio_type
     effective_studio = body.studio_name.strip() if body.studio_name and body.studio_name.strip() else None
+    requested_studio_key = body.studio_key.strip() if body.studio_key and body.studio_key.strip() else None
+    requested_variant_id = body.variant_id.strip() if body.variant_id and body.variant_id.strip() else None
 
-    if not effective_studio:
+    if not effective_studio and not requested_studio_key and not requested_variant_id:
         saved_pref = await db.fetchone(
             "SELECT studio_name, audio_type FROM profile_title_prefs WHERE profile_id = ? AND title_id = ?",
             (pid, body.title_id),
@@ -1433,6 +1439,12 @@ async def cinema_resolve_playback(
         max_height=body.max_height,
         capabilities={},
         preferred_voiceovers=preferred_override,
+        force_refresh=body.force_refresh,
+        variant_pool_cache=getattr(request.app.state, "variant_pool_cache", None),
+        variant_id=requested_variant_id,
+        studio_key=requested_studio_key,
+        audio_type=chosen_audio_type,
+        prefer_remux=body.prefer_remux,
     )
     title_full = bundle["title_row"]
     ep_row = bundle["ep_row"]
@@ -1440,8 +1452,16 @@ async def cinema_resolve_playback(
     stream_id = bundle["stream_id"]
 
     # Persist per-profile per-title voiceover & quality preference for cross-device continuity
-    saved_studio = effective_studio or resolved.studio_name
-    saved_audio_type = chosen_audio_type or resolved.audio_type or "DUB"
+    saved_studio = (
+        resolved.studio_name
+        if (requested_variant_id or requested_studio_key)
+        else (effective_studio or resolved.studio_name)
+    )
+    saved_audio_type = (
+        resolved.audio_type
+        if (requested_variant_id or requested_studio_key)
+        else (chosen_audio_type or resolved.audio_type or "DUB")
+    )
     if saved_audio_type not in ("DUB", "SUB", "ORIGINAL"):
         saved_audio_type = "DUB"
     await db.execute(
@@ -1493,6 +1513,9 @@ async def cinema_resolve_playback(
         (body.title_id, s_num, e_num, s_num),
     )
 
+    real_available_audio = bundle.get("available_audio")
+    effective_available_audio = real_available_audio if real_available_audio else available_audio
+
     return {
         "stream_id": stream_id,
         "title_id": body.title_id,
@@ -1505,12 +1528,16 @@ async def cinema_resolve_playback(
         ),
         "stream_url": bundle["stream_url"],
         "fallback_url": bundle["fallback_url"],
+        "remux_url": bundle.get("remux_url"),
+        "transport": str(bundle.get("transport") or "http"),
+        "selected_variant_id": bundle.get("selected_variant_id"),
+        "selected_studio_key": bundle.get("selected_studio_key"),
         "format": resolved.format,
         "resolution_height": resolved.resolution_height,
         "audio_label": resolved.audio_label,
         "selected_studio": resolved.studio_name,
         "selected_audio_type": resolved.audio_type,
-        "available_audio": available_audio,
+        "available_audio": effective_available_audio,
         "subtitles": getattr(resolved, "subtitles", []) or [],
         "prefer_anime_original_no_subs": bool(bundle.get("prefer_anime_original_no_subs", False)),
         "disable_subtitles_default": bool(
@@ -1521,6 +1548,7 @@ async def cinema_resolve_playback(
         "duration_sec": int(bundle.get("duration_sec") or ep_row["duration_sec"] or 0),
         "quality_variants": bundle.get("quality_variants") or [],
         "alternative_streams": bundle.get("alternative_streams") or [],
+        "torrent_meta": bundle.get("torrent_meta"),
         "resume_position_sec": resume_sec,
         "intro_start_sec": ep_row["intro_start_sec"],
         "intro_end_sec": ep_row["intro_end_sec"],

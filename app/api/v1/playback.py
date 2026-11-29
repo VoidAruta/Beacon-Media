@@ -38,4 +38,5 @@ async def playback_resolve(
         profile_id=ctx.profile_id,
         capabilities=ctx.capabilities,
         req=effective_req,
+        variant_pool_cache=getattr(request.app.state, "variant_pool_cache", None),
     )

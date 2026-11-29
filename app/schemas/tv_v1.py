@@ -286,8 +286,14 @@ class PlaybackResolveResponse(BaseModel):
     is_season_finale: bool
     is_series_finale: bool
     next_episode: NextEpisodeInfo | None = None
+    selected_variant_id: str | None = None
+    selected_studio_key: str | None = None
+    transport: str = "http"
+    remux_url: str | None = None
+    available_audio: list[dict[str, Any]] = Field(default_factory=list)
     quality_variants: list[dict[str, Any]] = Field(default_factory=list)
     alternative_streams: list[dict[str, Any]] = Field(default_factory=list)
+    torrent_meta: dict[str, Any] | None = None
 
 
 # --- 2.6 Catalog & Search ---
