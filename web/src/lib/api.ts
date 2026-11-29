@@ -690,9 +690,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
-  getCinemaCalendar: (profileId?: string) => {
-    const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
-    return requestJson<CinemaCalendarData>(`/api/web/v1/cinema/calendar${qs}`);
+  getCinemaCalendar: (profileId?: string, kinds?: string[]) => {
+    const sp = new URLSearchParams();
+    if (profileId) sp.set('profile_id', profileId);
+    if (kinds && kinds.length > 0) sp.set('kinds', kinds.join(','));
+    const qs = sp.toString();
+    return requestJson<CinemaCalendarData>(`/api/web/v1/cinema/calendar${qs ? `?${qs}` : ''}`);
   },
   updateTitleList: (titleId: string, listStatus: WebListStatus, profileId?: string) =>
     requestJson<{ web_list_status: WebListStatus }>(
