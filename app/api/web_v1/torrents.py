@@ -300,6 +300,18 @@ async def remux_torrserver_audio_aac(
         "-hide_banner",
         "-loglevel",
         "error",
+        "-fflags",
+        "+genpts+discardcorrupt",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_on_network_error",
+        "1",
+        "-reconnect_delay_max",
+        "5",
+        "-rw_timeout",
+        "20000000",
     ]
     if start > 0.5:
         ffmpeg_args.extend(["-ss", f"{start:.3f}"])
@@ -332,7 +344,7 @@ async def remux_torrserver_audio_aac(
     proc = await asyncio.create_subprocess_exec(
         *ffmpeg_args,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
 
     async def _stream_ffmpeg() -> AsyncIterator[bytes]:
@@ -352,6 +364,19 @@ async def remux_torrserver_audio_aac(
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except asyncio.TimeoutError:
                     proc.kill()
+            if proc.returncode not in (None, 0, -15) and proc.stderr is not None:
+                try:
+                    err_bytes = await proc.stderr.read(1024)
+                    if err_bytes:
+                        logger.warning(
+                            "FFmpeg remux exited with rc=%s for %s/%s: %s",
+                            proc.returncode,
+                            ih,
+                            index,
+                            err_bytes.decode("utf-8", errors="replace").strip(),
+                        )
+                except Exception:
+                    pass
 
     return StreamingResponse(
         _stream_ffmpeg(),
