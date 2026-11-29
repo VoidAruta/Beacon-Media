@@ -27,6 +27,7 @@ import type {
   TorrServerFile,
   WebListStatus,
 } from '../types';
+import { MediaCard } from './MediaCard';
 import { PosterImage } from './PosterImage';
 
 export interface TitleRouteTarget {
@@ -1189,30 +1190,7 @@ export function TitleDetailPage({
             <h2 className="text-lg font-semibold text-white">Связанные сезоны и продолжения</h2>
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
               {detail.related_titles.map((rel) => (
-                <button
-                  key={rel.title_id}
-                  type="button"
-                  onClick={() => onOpenRelated(rel)}
-                  className="group text-left flex flex-col focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E8A838] rounded-xl cursor-pointer"
-                >
-                  <div className="relative aspect-[2/3] w-full rounded-xl overflow-hidden bg-[#181C23] border border-white/[0.06]">
-                    <PosterImage
-                      src={rel.poster_url}
-                      alt={rel.title}
-                      className="w-full h-full transition-transform duration-200 group-hover:scale-[1.03]"
-                    />
-                  </div>
-                  <div className="mt-2 space-y-0.5 min-w-0">
-                    <div className="text-sm font-semibold text-white group-hover:text-[#F2B84B] transition-colors truncate">
-                      {rel.title}
-                    </div>
-                    <div className="text-xs text-slate-400 tabular-nums">
-                      <span className="font-mono text-[#F2B84B]">★ {rel.rating.toFixed(1)}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span>{rel.year}</span>
-                    </div>
-                  </div>
-                </button>
+                <MediaCard key={rel.title_id} item={rel} onSelect={onOpenRelated} />
               ))}
             </div>
           </section>

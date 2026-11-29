@@ -3,7 +3,6 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
-  HardDrive,
   Play,
   Radio,
   RefreshCw,
@@ -12,7 +11,7 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
-import { api, KIND_LABELS, LIST_STATUS_LABELS } from '../lib/api';
+import { api, KIND_LABELS } from '../lib/api';
 import {
   buildCatalogUrl,
   defaultCatalogQuery,
@@ -30,6 +29,7 @@ import type {
   TvChannelInfo,
   WebListStatus,
 } from '../types';
+import { MediaCard, MediaCardSkeleton } from './MediaCard';
 import { PosterImage } from './PosterImage';
 import { VideoPlayerModal } from './VideoPlayerModal';
 
@@ -75,81 +75,7 @@ const LANGUAGE_FILTER_OPTIONS: Array<{ value: string; label: string }> = [
 ];
 
 function MediaPosterCard({ item, onSelect }: { item: TitleCard; onSelect: (card: TitleCard) => void }) {
-  const hasTopBadges = Boolean(
-    item.is_cached ||
-      item.playable_status === 'verified' ||
-      item.is_upcoming ||
-      item.release_badge ||
-      (item.sources && item.sources.length > 1),
-  );
-  return (
-    <button
-      type="button"
-      onClick={() => onSelect(item)}
-      className="group text-left flex flex-col focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E8A838] rounded-xl cursor-pointer"
-    >
-      <div className="relative aspect-[2/3] w-full rounded-xl overflow-hidden bg-[#181C23] border border-white/[0.06]">
-        <PosterImage
-          src={item.poster_url}
-          alt={item.title}
-          className="w-full h-full transition-transform duration-200 group-hover:scale-[1.03]"
-        />
-        {hasTopBadges && (
-          <div className="absolute top-2 left-2 right-2 flex flex-wrap items-center gap-1">
-            {item.is_cached && (
-              <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/85 text-[#08120B] text-[10px] font-semibold inline-flex items-center gap-0.5">
-                <HardDrive className="w-2.5 h-2.5" aria-hidden="true" />
-                <span>Кэш</span>
-              </span>
-            )}
-            {!item.is_cached && item.playable_status === 'verified' && (
-              <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/80 text-[#07150C] text-[10px] font-semibold inline-flex items-center gap-0.5">
-                <CheckCircle2 className="w-2.5 h-2.5" aria-hidden="true" />
-                <span>Доступно</span>
-              </span>
-            )}
-            {item.is_upcoming && (
-              <span className="px-1.5 py-0.5 rounded-md bg-amber-400/90 text-[#120E04] text-[10px] font-semibold inline-flex items-center gap-0.5">
-                <Clock className="w-2.5 h-2.5" aria-hidden="true" />
-                <span>Скоро</span>
-              </span>
-            )}
-            {item.release_badge && (
-              <span className="px-1.5 py-0.5 rounded-md bg-[#E8A838]/90 text-[#0F1115] text-[10px] font-semibold truncate max-w-[140px]">
-                {item.release_badge}
-              </span>
-            )}
-            {item.sources && item.sources.length > 1 && (
-              <span className="px-1.5 py-0.5 rounded-md bg-black/70 backdrop-blur-sm border border-white/10 text-[10px] text-slate-200">
-                {item.sources.length} ист.
-              </span>
-            )}
-          </div>
-        )}
-        {item.progress_percent && item.progress_percent > 0 ? (
-          <div className="absolute bottom-0 inset-x-0 h-1 bg-black/60">
-            <div className="h-full bg-[#E8A838]" style={{ width: `${item.progress_percent}%` }} />
-          </div>
-        ) : null}
-      </div>
-      <div className="mt-2.5 space-y-0.5 min-w-0">
-        <div className="text-sm font-semibold text-white group-hover:text-[#F2B84B] transition-colors truncate">
-          {item.title}
-        </div>
-        <div className="text-xs text-slate-400 truncate">
-          <span className="font-mono tabular-nums text-[#F2B84B]">★ {item.rating.toFixed(1)}</span>
-          <span aria-hidden="true"> · </span>
-          <span className="tabular-nums">{item.year}</span>
-          {item.web_list_status !== 'NONE' && (
-            <>
-              <span aria-hidden="true"> · </span>
-              <span className="text-slate-300">{LIST_STATUS_LABELS[item.web_list_status]}</span>
-            </>
-          )}
-        </div>
-      </div>
-    </button>
-  );
+  return <MediaCard item={item} onSelect={onSelect} />;
 }
 
 /**
@@ -834,9 +760,9 @@ export function CinemaView({
   );
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-6">
-      {/* Worlds Navigation + Live Search Bar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-white/[0.08] pb-4">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 pb-8 space-y-6">
+      {/* Sticky Worlds Navigation + Live Search Bar */}
+      <div className="sticky top-[52px] z-20 -mx-4 px-4 sm:-mx-6 sm:px-6 py-3 bg-[#0F1115]/95 backdrop-blur-md border-b border-white/[0.08] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <nav
           aria-label="Миры кинотеатра"
           className="flex items-center gap-1 overflow-x-auto no-scrollbar -mx-1 px-1"
@@ -1472,7 +1398,11 @@ export function CinemaView({
           )}
 
           {loading ? (
-            <div className="py-12 text-center text-sm text-slate-400">Загрузка каталога...</div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+              {Array.from({ length: 12 }).map((_, idx) => (
+                <MediaCardSkeleton key={idx} />
+              ))}
+            </div>
           ) : !catalogData || catalogData.items.length === 0 ? (
             isSearching ? (
               <div className="py-12 px-6 bg-[#181C23] border border-white/[0.08] rounded-2xl text-center space-y-3">

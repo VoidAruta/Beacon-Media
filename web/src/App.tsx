@@ -6,9 +6,11 @@ import {
   LogOut,
   Server,
   Settings,
+  Sparkles,
   Tv,
   User,
 } from 'lucide-react';
+import { AnimeHubView } from './components/AnimeHubView';
 import { CinemaView } from './components/CinemaView';
 import { CuratorView } from './components/CuratorView';
 import { PinGate } from './components/PinGate';
@@ -17,6 +19,8 @@ import { TitleDetailPage, type TitleRouteTarget } from './components/TitleDetail
 import { VideoPlayerModal } from './components/VideoPlayerModal';
 import { api, getActiveProfileId, setActiveProfileId } from './lib/api';
 import {
+  buildAnimeUrl,
+  buildCatalogUrl,
   buildCuratorUrl,
   buildSettingsUrl,
   buildTitleUrl,
@@ -136,7 +140,10 @@ export default function App() {
 
   const openTitlePage = useCallback(
     (card: TitleCard) => {
-      if (typeof window !== 'undefined' && window.location.pathname === '/') {
+      if (
+        typeof window !== 'undefined' &&
+        (window.location.pathname === '/' || window.location.pathname === '/anime')
+      ) {
         savedCatalogScrollRef.current = window.scrollY;
         savedCatalogUrlRef.current = `${window.location.pathname}${window.location.search}`;
       }
@@ -182,6 +189,35 @@ export default function App() {
         savedCatalogUrlRef.current = `${window.location.pathname}${window.location.search}`;
       }
       pushRoute(buildSettingsUrl(section), { name: 'settings', section });
+    },
+    [pushRoute],
+  );
+
+  const openAnimeHub = useCallback(() => {
+    if (typeof window !== 'undefined' && window.location.pathname === '/') {
+      savedCatalogScrollRef.current = window.scrollY;
+      savedCatalogUrlRef.current = `${window.location.pathname}${window.location.search}`;
+    }
+    pushRoute(buildAnimeUrl(), { name: 'anime' });
+    if (typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      });
+    }
+  }, [pushRoute]);
+
+  const openCatalogWithQuery = useCallback(
+    (partialQuery: Partial<CatalogQueryState>) => {
+      const nextQuery: CatalogQueryState = { ...defaultCatalogQuery(), ...partialQuery };
+      const nextUrl = buildCatalogUrl(nextQuery);
+      savedCatalogUrlRef.current = nextUrl;
+      savedCatalogScrollRef.current = 0;
+      pushRoute(nextUrl, { name: 'catalog', query: nextQuery });
+      if (typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => {
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        });
+      }
     },
     [pushRoute],
   );
@@ -488,16 +524,38 @@ export default function App() {
               href="/"
               onClick={(e) => {
                 e.preventDefault();
+                if (savedCatalogUrlRef.current.startsWith('/anime')) {
+                  savedCatalogUrlRef.current = '/';
+                  savedCatalogScrollRef.current = 0;
+                }
                 navigateToCatalog();
               }}
               className={`h-8 px-2 sm:px-3 rounded-lg text-xs font-medium flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-                route.name === 'catalog' || route.name === 'title'
+                route.name === 'catalog' ||
+                (route.name === 'title' && !savedCatalogUrlRef.current.startsWith('/anime'))
                   ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
               <Film className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>Кино</span>
+            </a>
+
+            <a
+              href="/anime"
+              onClick={(e) => {
+                e.preventDefault();
+                openAnimeHub();
+              }}
+              className={`h-8 px-2 sm:px-3 rounded-lg text-xs font-medium flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                route.name === 'anime' ||
+                (route.name === 'title' && savedCatalogUrlRef.current.startsWith('/anime'))
+                  ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Аниме</span>
             </a>
 
             <a
@@ -625,6 +683,15 @@ export default function App() {
             activeProfileId={activeProfileId}
             onSelectProfile={handleSelectProfile}
             onProfilesChanged={loadProfiles}
+          />
+        ) : route.name === 'anime' ? (
+          <AnimeHubView
+            profileId={activeProfileId}
+            catalogMode={activeProfile?.catalog_mode}
+            onOpenTitle={openTitlePage}
+            onOpenCatalogQuery={openCatalogWithQuery}
+            onOpenSources={() => openCurator('sources')}
+            refreshToken={cinemaRefreshToken}
           />
         ) : (
           <>

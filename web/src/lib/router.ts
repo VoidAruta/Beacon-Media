@@ -30,6 +30,7 @@ export interface CatalogQueryState {
 
 export type AppRoute =
   | { name: 'catalog'; query: CatalogQueryState }
+  | { name: 'anime' }
   | { name: 'title'; source?: string; externalId?: string; titleId?: string }
   | { name: 'curator'; tab: CuratorTab }
   | { name: 'settings'; section: SettingsSection };
@@ -185,6 +186,10 @@ export function buildTitleUrl(card: Pick<TitleCard, 'title_id' | 'provider_key' 
   return `/title/${encodeURIComponent(src)}/${encodeURIComponent(ext)}`;
 }
 
+export function buildAnimeUrl(): string {
+  return '/anime';
+}
+
 export function buildCuratorUrl(tab: CuratorTab = 'sources'): string {
   if (tab === 'sources') return '/curator';
   return `/curator?tab=${encodeURIComponent(tab)}`;
@@ -214,6 +219,10 @@ export function parseAppRoute(pathname: string, search = ''): AppRoute {
       name: 'title',
       titleId: decodeURIComponent(m1[1]),
     };
+  }
+
+  if (cleanPath === '/anime' || cleanPath.startsWith('/anime/')) {
+    return { name: 'anime' };
   }
 
   if (cleanPath === '/curator' || cleanPath.startsWith('/curator/')) {
