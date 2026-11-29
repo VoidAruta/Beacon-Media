@@ -46,6 +46,7 @@ export interface TitleCard {
   short_tagline: string;
   series_status: string;
   air_day_of_week?: number | null;
+  next_episode_at?: string | null;
   poster_url?: string | null;
   backdrop_url?: string | null;
   playable_status?: 'unknown' | 'verified' | 'unavailable';
@@ -65,6 +66,7 @@ export interface TitleCard {
   latest_season?: number;
   latest_episode?: number;
   latest_episode_title?: string;
+  latest_episode_air_date?: string | null;
   is_unseen_new?: boolean;
   is_cached?: boolean;
   cached_episodes_count?: number;
@@ -221,6 +223,7 @@ export interface CinemaCatalogData {
 
 export interface CinemaCalendarData {
   profile_id: string;
+  kinds?: string[];
   days: Array<{
     day_of_week: number;
     label: string;
