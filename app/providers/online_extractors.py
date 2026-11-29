@@ -1004,7 +1004,12 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         target_url: str,
         ctx: PlaybackContextDTO,
     ) -> dict[str, Any]:
-        translators = getattr(api_obj, "translators", {}) or {}
+        try:
+            translators = getattr(api_obj, "translators", {}) or {}
+        except AttributeError as exc:
+            raise StreamNotFoundError(
+                f"HDRezka вернул некорректный HTML/DOM при чтении озвучек ({exc})"
+            ) from exc
         tr_entries: list[tuple[str, Any]] = []
         if isinstance(translators, dict):
             for k, v in translators.items():
@@ -1056,22 +1061,26 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         if chosen_tr_name is None and tr_entries:
             chosen_tr_name, chosen_tr_arg = tr_entries[0]
 
-        if ctx.content_type == "MOVIE":
-            stream = (
-                api_obj.getStream(translation=chosen_tr_arg)
-                if chosen_tr_arg is not None
-                else api_obj.getStream()
-            )
-        else:
-            season = ctx.season_number or 1
-            episode = ctx.episode_number or 1
-            stream = (
-                api_obj.getStream(season, episode, translation=chosen_tr_arg)
-                if chosen_tr_arg is not None
-                else api_obj.getStream(season, episode)
-            )
-
-        videos = getattr(stream, "videos", {}) or {}
+        try:
+            if ctx.content_type == "MOVIE":
+                stream = (
+                    api_obj.getStream(translation=chosen_tr_arg)
+                    if chosen_tr_arg is not None
+                    else api_obj.getStream()
+                )
+            else:
+                season = ctx.season_number or 1
+                episode = ctx.episode_number or 1
+                stream = (
+                    api_obj.getStream(season, episode, translation=chosen_tr_arg)
+                    if chosen_tr_arg is not None
+                    else api_obj.getStream(season, episode)
+                )
+            videos = getattr(stream, "videos", {}) or {}
+        except AttributeError as exc:
+            raise StreamNotFoundError(
+                f"HDRezka вернул некорректный HTML/DOM при извлечении потока ({exc})"
+            ) from exc
         candidates: list[tuple[int, str]] = []
         for q_label, q_urls in videos.items():
             digits = "".join(ch for ch in str(q_label) if ch.isdigit())
@@ -1297,7 +1306,10 @@ class OnlineExtractorsProvider(BaseMediaProvider):
 
                         adj_sc = base_sc
                         if ctx_imdb and not imdb_ok:
-                            page_imdb = self._extract_imdb_id_from_obj(api_obj)
+                            try:
+                                page_imdb = self._extract_imdb_id_from_obj(api_obj)
+                            except AttributeError:
+                                page_imdb = None
                             if page_imdb:
                                 if page_imdb == ctx_imdb:
                                     adj_sc += 300
@@ -1306,10 +1318,14 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                                 adj_sc -= 200
 
                         if norm_orig:
-                            page_orig = self._normalize_match_text(
-                                getattr(api_obj, "origName", None)
-                                or getattr(api_obj, "original_title", None)
-                            )
+                            try:
+                                raw_orig = (
+                                    getattr(api_obj, "origName", None)
+                                    or getattr(api_obj, "original_title", None)
+                                )
+                            except AttributeError:
+                                raw_orig = None
+                            page_orig = self._normalize_match_text(raw_orig)
                             if page_orig and (
                                 page_orig == norm_orig or norm_orig in page_orig
                             ):
@@ -1333,13 +1349,22 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                 except asyncio.TimeoutError:
                     logger.warning("HdRezka extraction timed out on mirror %s", m_url)
                     picked = None
+                except (AttributeError, StreamNotFoundError) as exc:
+                    logger.warning(
+                        "HdRezka broken HTML/DOM on mirror %s: %s",
+                        m_url,
+                        exc,
+                    )
+                    last_extract_err = exc
+                    picked = None
                 if picked is not None and picked[0].get("url"):
                     res, final_sc, winning_label = picked
                     winning_confidence = min(1.0, max(0.0, final_sc / 200.0))
                     break
 
         if not res or not res.get("url"):
-            raise StreamNotFoundError("Точный релиз не найден на зеркале HDRezka")
+            detail = f" ({last_extract_err})" if last_extract_err else ""
+            raise StreamNotFoundError(f"Точный релиз не найден на зеркале HDRezka{detail}")
         return res, winning_confidence, winning_label, active_mirror
 
     async def _resolve_with_hdrezka(
@@ -2466,8 +2491,14 @@ class OnlineExtractorsProvider(BaseMediaProvider):
             res, winning_confidence, winning_label, active_mirror = await self._fetch_hdrezka_extraction(
                 client, ctx, rezka_mirrors
             )
+        except AttributeError as exc:
+            logger.warning("HDRezka collect_variants DOM parse error for '%s': %s", ctx.title, exc)
+            return []
+        except StreamNotFoundError as exc:
+            logger.warning("HDRezka collect_variants skipped for '%s': %s", ctx.title, exc)
+            return []
         except Exception as exc:
-            logger.debug("HDRezka collect_variants skipped for '%s': %s", ctx.title, exc)
+            logger.warning("HDRezka collect_variants failed for '%s': %s", ctx.title, exc)
             return []
 
         winning_url = str(res["target_url"])
@@ -2648,8 +2679,11 @@ class OnlineExtractorsProvider(BaseMediaProvider):
 
         try:
             res = await _call_nonblocking_bounded(_extract_tr_sync, timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC)
+        except (AttributeError, StreamNotFoundError) as exc:
+            logger.warning("Lazy HDRezka translator '%s' DOM parse failed: %s", tr_name, exc)
+            return []
         except Exception as exc:
-            logger.debug("Lazy HDRezka translator '%s' resolve failed: %s", tr_name, exc)
+            logger.warning("Lazy HDRezka translator '%s' resolve failed: %s", tr_name, exc)
             return []
 
         raw_studio = str(res.get("studio") or tr_name or "HDRezka")

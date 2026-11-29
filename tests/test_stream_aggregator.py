@@ -1,4 +1,4 @@
-"""Unit tests for Stage 3: UnifiedStreamAggregator, scoring matrix, Tier-1 RAM cache & TorrServer failover."""
+"""Unit tests for Stages 3–4: UnifiedStreamAggregator, scoring matrix, Tier-1 RAM cache, smart MKV remux & streaming resilience."""
 
 from __future__ import annotations
 
@@ -290,8 +290,8 @@ def test_score_variant_heavy_mkv_hevc_and_2160p_target_and_anime_original() -> N
     )
     s_mp4 = score_variant(light_mp4, ui_mode="web_full", content_type="SERIES")
     s_heavy = score_variant(heavy_hevc_mkv, ui_mode="web_full", content_type="SERIES")
-    # +30 mp4 vs -25 heavy mkv/HEVC = 55 pt difference
-    assert s_mp4 - s_heavy == pytest.approx(55.0, abs=0.5)
+    # +30 mp4 vs (-60 HEVC - 25 heavy mkv) = 115 pt difference
+    assert s_mp4 - s_heavy == pytest.approx(115.0, abs=0.5)
 
     # 2160p target should prefer 2160p over 1080p
     v_4k = _make_variant(vid="v4k", resolution_height=2160, container="hls")
@@ -862,3 +862,389 @@ def test_torrserver_failover_and_arm64_no_forced_mkv_remux() -> None:
             assert res_cfg_remux.torrent_meta["remux_active"] is True
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 6. Stage 4 — Backend Streaming Stabilization Tests
+# ---------------------------------------------------------------------------
+
+
+def test_probe_ffprobe_info_parses_duration_video_10bit_and_audio_codecs() -> None:
+    from app.services.torrserver import TorrServerClient
+
+    async def _run() -> None:
+        ffp_payload = {
+            "format": {"duration": "3542.6"},
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "pix_fmt": "yuv420p10le",
+                    "profile": "Main 10",
+                },
+                {
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "disposition": {"attached_pic": 1},
+                },
+                {"codec_type": "audio", "codec_name": "AC3"},
+                {"codec_type": "audio", "codec_name": "aac"},
+                {"codec_type": "subtitle", "codec_name": "subrip"},
+            ],
+        }
+
+        class _MockResp:
+            status_code = 200
+
+            def json(self) -> dict[str, Any]:
+                return ffp_payload
+
+        class _MockHTTPClient:
+            def __init__(self) -> None:
+                self.urls: list[str] = []
+
+            async def get(self, url: str, **kwargs: Any) -> _MockResp:
+                self.urls.append(url)
+                return _MockResp()
+
+        hc = _MockHTTPClient()
+        ts = TorrServerClient("http://127.0.0.1:8090", http_client=hc)  # type: ignore[arg-type]
+        ih = "a" * 40
+        info = await ts.probe_ffprobe_info(ih, file_index=2, timeout=4.0)
+
+        assert hc.urls == [f"http://127.0.0.1:8090/ffp/{ih}/2"]
+        assert info["duration_sec"] == 3543
+        assert "hevc" in info["video_codecs"]
+        assert "10bit" in info["video_codecs"]
+        assert "mjpeg" not in info["video_codecs"]
+        assert info["audio_codecs"] == ["ac3", "aac"]
+
+        # Backward-compatible wrapper must return same integer duration
+        dur = await ts.probe_ffprobe_duration(ih, file_index=2, timeout=4.0)
+        assert dur == 3543
+
+    asyncio.run(_run())
+
+
+def test_mkv_ac3_auto_remux_vs_mkv_aac_direct_stream() -> None:
+    from app.services.stream_aggregator import needs_browser_audio_remux
+
+    assert needs_browser_audio_remux(True, ["ac3"]) is True
+    assert needs_browser_audio_remux(True, ["ac3", "aac"]) is True  # primary track is AC3
+    assert needs_browser_audio_remux(True, ["dts"]) is True
+    assert needs_browser_audio_remux(True, ["eac3"]) is True
+    assert needs_browser_audio_remux(True, ["aac"]) is False
+    assert needs_browser_audio_remux(True, ["opus", "ac3"]) is False  # primary track is Opus
+    assert needs_browser_audio_remux(True, []) is False  # probe failed -> keep zero-CPU direct
+    assert needs_browser_audio_remux(False, ["ac3"]) is False  # non-MKV
+
+    async def _run() -> None:
+        h_ac3 = "c" * 40
+        h_aac = "d" * 40
+
+        class _MockJacRed:
+            async def collect_variants(self, ctx: Any) -> list[StreamVariantDTO]:
+                return [
+                    _make_variant(
+                        vid="v_mkv_ac3",
+                        transport="torrent",
+                        source_id="src_jacred",
+                        source_name="JacRed",
+                        provider_key="jacred",
+                        studio_key="lostfilm",
+                        studio_name="LostFilm",
+                        resolution_height=1080,
+                        container="mkv",
+                        info_hash=h_ac3,
+                        magnet_or_link=f"magnet:?xt=urn:btih:{h_ac3}",
+                        seeders=80,
+                    ),
+                    _make_variant(
+                        vid="v_mkv_aac",
+                        transport="torrent",
+                        source_id="src_jacred",
+                        source_name="JacRed",
+                        provider_key="jacred",
+                        studio_key="dub",
+                        studio_name="Дубляж",
+                        resolution_height=1080,
+                        container="mkv",
+                        info_hash=h_aac,
+                        magnet_or_link=f"magnet:?xt=urn:btih:{h_aac}",
+                        seeders=70,
+                    ),
+                ]
+
+        async def _fake_resolve_ts(db: Any, *, link: str, **kwargs: Any) -> dict[str, Any]:
+            if h_ac3 in link:
+                return {
+                    "ok": True,
+                    "info_hash": h_ac3,
+                    "selected_file_id": 1,
+                    "selected_file": {"id": 1, "name": "S01E01.ac3.mkv", "length": 1_500_000_000},
+                    "files": [{"id": 1, "name": "S01E01.ac3.mkv", "length": 1_500_000_000, "is_video": True}],
+                    "stream_url": f"http://127.0.0.1:8090/stream?link={h_ac3}&index=1&play",
+                    "torrserver_url": f"http://127.0.0.1:8090/stream?link={h_ac3}&index=1&play",
+                    "proxy_stream_url": f"/api/web/v1/torrents/stream?hash={h_ac3}&index=1",
+                    "remux_url": f"/api/web/v1/torrents/remux?hash={h_ac3}&index=1",
+                    "ffmpeg_available": True,
+                    "is_mkv": True,
+                    "duration_sec": 3400,
+                    "video_codecs": ["h264"],
+                    "audio_codecs": ["ac3"],
+                    "external_links": {},
+                }
+            return {
+                "ok": True,
+                "info_hash": h_aac,
+                "selected_file_id": 1,
+                "selected_file": {"id": 1, "name": "S01E01.aac.mkv", "length": 1_500_000_000},
+                "files": [{"id": 1, "name": "S01E01.aac.mkv", "length": 1_500_000_000, "is_video": True}],
+                "stream_url": f"http://127.0.0.1:8090/stream?link={h_aac}&index=1&play",
+                "torrserver_url": f"http://127.0.0.1:8090/stream?link={h_aac}&index=1&play",
+                "proxy_stream_url": f"/api/web/v1/torrents/stream?hash={h_aac}&index=1",
+                "remux_url": f"/api/web/v1/torrents/remux?hash={h_aac}&index=1",
+                "ffmpeg_available": True,
+                "is_mkv": True,
+                "duration_sec": 3400,
+                "video_codecs": ["h264"],
+                "audio_codecs": ["aac"],
+                "external_links": {},
+            }
+
+        db = _FakeDB(
+            [{"source_id": "src_jacred", "name": "JacRed", "provider_key": "jacred", "enabled": 1, "priority": 20, "stream_priority": 20}],
+            torrserver_cfg={
+                "enabled": True,
+                "url": "http://127.0.0.1:8090",
+                "username": "",
+                "password": "",
+                "prefer_remux_for_mkv": False,
+            },
+        )
+        registry = _FakeRegistry({"jacred": _MockJacRed()})
+        cache = TTLLRUCache(max_size=128, ttl_sec=900.0, copy_values=False)
+        title_row, ep_row = _sample_title_and_ep()
+
+        with patch(
+            "app.services.stream_aggregator.resolve_torrent_with_torrserver",
+            new=AsyncMock(side_effect=_fake_resolve_ts),
+        ):
+            # MKV with AC3 -> auto-switches to remux_url even when prefer_remux_for_mkv=False
+            r_ac3 = await UnifiedStreamAggregator.resolve(
+                db,
+                registry,
+                title_row=title_row,
+                ep_row=ep_row,
+                ui_mode="web_full",
+                variant_id="v_mkv_ac3",
+                prefer_remux=False,
+                variant_pool_cache=cache,
+            )
+            assert r_ac3 is not None
+            assert r_ac3.stream_url == f"/api/web/v1/torrents/remux?hash={h_ac3}&index=1"
+            assert r_ac3.torrent_meta is not None
+            assert r_ac3.torrent_meta["remux_active"] is True
+            assert r_ac3.torrent_meta["auto_remux_reason"] == "incompatible_audio"
+            assert r_ac3.torrent_meta["audio_codecs"] == ["ac3"]
+
+            # MKV with AAC -> stays on direct zero-CPU /api/web/v1/torrents/stream
+            r_aac = await UnifiedStreamAggregator.resolve(
+                db,
+                registry,
+                title_row=title_row,
+                ep_row=ep_row,
+                ui_mode="web_full",
+                variant_id="v_mkv_aac",
+                prefer_remux=False,
+                variant_pool_cache=cache,
+            )
+            assert r_aac is not None
+            assert r_aac.stream_url == f"/api/web/v1/torrents/stream?hash={h_aac}&index=1"
+            assert r_aac.torrent_meta is not None
+            assert r_aac.torrent_meta["remux_active"] is False
+            assert r_aac.torrent_meta["auto_remux_reason"] is None
+            assert r_aac.torrent_meta["audio_codecs"] == ["aac"]
+
+    asyncio.run(_run())
+
+
+def test_score_variant_web_full_prefers_avc_over_hevc_10bit() -> None:
+    avc_1080 = _make_variant(
+        vid="v_avc_1080",
+        transport="torrent",
+        resolution_height=1080,
+        container="mkv",
+        video_codecs=("H264",),
+        seeders=50,
+        size_bytes=2 * 1024**3,
+    )
+    hevc_10bit_1080 = _make_variant(
+        vid="v_hevc_10bit_1080",
+        transport="torrent",
+        resolution_height=1080,
+        container="mkv",
+        video_codecs=("HEVC", "10bit"),
+        seeders=50,
+        size_bytes=2 * 1024**3,
+    )
+    from dataclasses import replace
+
+    dv_title_1080 = replace(
+        avc_1080,
+        variant_id="v_dv_1080",
+        video_codecs=(),
+        raw_title="Game of Thrones S01E01 1080p WEB-DL Dolby Vision LostFilm",
+    )
+
+    s_avc = score_variant(avc_1080, ui_mode="web_full", content_type="SERIES")
+    s_hevc = score_variant(hevc_10bit_1080, ui_mode="web_full", content_type="SERIES")
+    s_dv = score_variant(dv_title_1080, ui_mode="web_full", content_type="SERIES")
+
+    assert s_avc - s_hevc == pytest.approx(60.0, abs=0.5)
+    assert s_avc - s_dv == pytest.approx(60.0, abs=0.5)
+
+    # In android_tv (hardware HEVC/DV decoder), no -60 penalty applies
+    s_avc_tv = score_variant(avc_1080, ui_mode="android_tv", content_type="SERIES")
+    s_hevc_tv = score_variant(hevc_10bit_1080, ui_mode="android_tv", content_type="SERIES")
+    assert s_avc_tv == pytest.approx(s_hevc_tv, abs=0.5)
+
+
+def test_proxy_torrserver_stream_retry_on_remote_protocol_error_and_502_on_double_fail() -> None:
+    import httpx
+    from types import SimpleNamespace
+    from app.api.web_v1.torrents import proxy_torrserver_stream
+    from app.core.errors import ApiError
+
+    async def _run() -> None:
+        ih = "e" * 40
+        db = _FakeDB(
+            [],
+            torrserver_cfg={"enabled": True, "url": "http://127.0.0.1:8090", "username": "", "password": ""},
+        )
+
+        class _FakeUpstreamResp:
+            status_code = 206
+            headers = {
+                "content-type": "video/x-matroska",
+                "content-length": "10",
+                "content-range": "bytes 0-9/100",
+                "accept-ranges": "bytes",
+            }
+
+            async def aiter_bytes(self, chunk_size: int = 65536):
+                yield b"0123456789"
+
+            async def aclose(self) -> None:
+                return None
+
+        class _FlakyHTTPClient:
+            def __init__(self, fail_times: int) -> None:
+                self.fail_times = fail_times
+                self.calls: list[dict[str, Any]] = []
+
+            def build_request(self, method: str, url: str, *, headers: dict[str, str], timeout: Any) -> dict[str, Any]:
+                return {"method": method, "url": url, "headers": dict(headers)}
+
+            async def send(self, req: dict[str, Any], *, stream: bool = False, auth: Any = None) -> _FakeUpstreamResp:
+                self.calls.append(req)
+                if len(self.calls) <= self.fail_times:
+                    raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+                return _FakeUpstreamResp()
+
+        async def _not_disconnected() -> bool:
+            return False
+
+        # Case 1: 1st send drops (stale keep-alive) -> retries once with Connection: close and succeeds
+        hc_ok = _FlakyHTTPClient(fail_times=1)
+        req_ok = SimpleNamespace(
+            headers={"range": "bytes=0-9"},
+            app=SimpleNamespace(state=SimpleNamespace(db=db, http_client=hc_ok)),
+            is_disconnected=_not_disconnected,
+        )
+        with patch("app.api.web_v1.torrents.asyncio.sleep", new=AsyncMock()):
+            resp = await proxy_torrserver_stream(req_ok, hash=ih, index=1)  # type: ignore[arg-type]
+
+        assert len(hc_ok.calls) == 2
+        assert "Connection" not in hc_ok.calls[0]["headers"]
+        assert hc_ok.calls[1]["headers"].get("Connection") == "close"
+        assert resp.status_code == 206
+        chunks = [chunk async for chunk in resp.body_iterator]
+        assert chunks == [b"0123456789"]
+
+        # Case 2: both sends fail -> raises clean ApiError(502, "TORRSERVER_DISCONNECTED") instead of 500
+        hc_fail = _FlakyHTTPClient(fail_times=2)
+        req_fail = SimpleNamespace(
+            headers={},
+            app=SimpleNamespace(state=SimpleNamespace(db=db, http_client=hc_fail)),
+            is_disconnected=_not_disconnected,
+        )
+        with patch("app.api.web_v1.torrents.asyncio.sleep", new=AsyncMock()):
+            try:
+                await proxy_torrserver_stream(req_fail, hash=ih, index=1)  # type: ignore[arg-type]
+                raise AssertionError("Expected ApiError(502, 'TORRSERVER_DISCONNECTED')")
+            except ApiError as err:
+                assert err.status_code == 502
+                assert err.code == "TORRSERVER_DISCONNECTED"
+        assert len(hc_fail.calls) == 2
+
+    asyncio.run(_run())
+
+
+def test_hdrezka_broken_html_attribute_error_handled_cleanly() -> None:
+    from app.providers.base import PlaybackContextDTO, StreamNotFoundError, TitleExternalIdsDTO
+    from app.providers.online_extractors import OnlineExtractorsProvider
+
+    provider = OnlineExtractorsProvider()
+    ctx = PlaybackContextDTO(
+        title_id="ttl_1",
+        episode_id="ep_s01_e01",
+        title="Игра престолов",
+        original_title="Game of Thrones",
+        content_type="SERIES",
+        content_kind="SERIES",
+        year=2011,
+        season_number=1,
+        episode_number=1,
+        source_id="src_online",
+        external_ids=TitleExternalIdsDTO(
+            title_id="ttl_1",
+            imdb_id="tt0944947",
+            rezka_url="https://rezka.ag/series/got.html",
+        ),
+        source_config={"enable_aniliberty": False, "enable_hdrezka": True},
+    )
+
+    class _BrokenRezkaApi:
+        @property
+        def translators(self) -> dict[str, Any]:
+            raise AttributeError("'NoneType' object has no attribute 'attrs'")
+
+        def getStream(self, *args: Any, **kwargs: Any) -> Any:
+            raise AttributeError("'NoneType' object has no attribute 'attrs'")
+
+    # 1. Sync extractor converts AttributeError into StreamNotFoundError
+    try:
+        provider._extract_hdrezka_stream_sync(
+            _BrokenRezkaApi(), "https://rezka.ag/series/got.html", ctx
+        )
+        raise AssertionError("Expected StreamNotFoundError on broken HDRezka HTML")
+    except StreamNotFoundError:
+        pass
+
+    # 2. _collect_hdrezka_variants gracefully logs warning and returns [] without crashing
+    async def _run() -> None:
+        with patch.object(
+            provider,
+            "_fetch_hdrezka_extraction",
+            new=AsyncMock(side_effect=AttributeError("'NoneType' object has no attribute 'attrs'")),
+        ):
+            variants = await provider._collect_hdrezka_variants(
+                object(),  # type: ignore[arg-type]
+                ctx,
+                ["https://rezka.ag"],
+            )
+        assert variants == []
+
+    asyncio.run(_run())
+

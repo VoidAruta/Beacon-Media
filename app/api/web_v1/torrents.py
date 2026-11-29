@@ -187,25 +187,52 @@ async def proxy_torrserver_stream(
     if request.headers.get("range"):
         fwd_headers["Range"] = str(request.headers["range"])
 
+    stream_timeout = httpx.Timeout(20.0, connect=5.0, read=None)
     shared_hc = getattr(request.app.state, "http_client", None)
     owns_hc = shared_hc is None
     hc = shared_hc or httpx.AsyncClient(
-        timeout=httpx.Timeout(20.0, connect=5.0, read=None),
+        timeout=stream_timeout,
         follow_redirects=True,
         trust_env=False,
     )
-    req = hc.build_request(
-        "GET",
-        target,
-        headers=fwd_headers,
-        timeout=httpx.Timeout(20.0, connect=5.0, read=None),
-    )
+
+    async def _send_once(extra_headers: dict[str, str] | None = None) -> httpx.Response:
+        hdrs = dict(fwd_headers)
+        if extra_headers:
+            hdrs.update(extra_headers)
+        req = hc.build_request("GET", target, headers=hdrs, timeout=stream_timeout)
+        return await hc.send(req, stream=True, auth=client_helper._auth())
+
     try:
-        upstream = await hc.send(req, stream=True, auth=client_helper._auth())
+        try:
+            upstream = await _send_once()
+        except (httpx.RemoteProtocolError, httpx.TransportError) as first_exc:
+            logger.warning(
+                "TorrServer stream connection dropped for %s/%s (%s); retrying once with fresh connection",
+                ih,
+                index,
+                first_exc,
+            )
+            await asyncio.sleep(0.3)
+            try:
+                upstream = await _send_once({"Connection": "close"})
+            except (httpx.RemoteProtocolError, httpx.TransportError) as retry_exc:
+                logger.warning(
+                    "TorrServer stream retry failed for %s/%s: %s",
+                    ih,
+                    index,
+                    retry_exc,
+                )
+                raise ApiError(
+                    502,
+                    "TORRSERVER_DISCONNECTED",
+                    f"Соединение с TorrServer оборвалось: {retry_exc}",
+                ) from retry_exc
     except Exception:
         if owns_hc:
             await hc.aclose()
         raise
+
     if upstream.status_code >= 400:
         st = upstream.status_code
         await upstream.aclose()
@@ -225,6 +252,8 @@ async def proxy_torrserver_stream(
                 if await request.is_disconnected():
                     break
                 yield chunk
+        except (httpx.RemoteProtocolError, httpx.TransportError) as stream_exc:
+            logger.warning("TorrServer mid-stream disconnect for %s/%s: %s", ih, index, stream_exc)
         finally:
             await upstream.aclose()
             if owns_hc:

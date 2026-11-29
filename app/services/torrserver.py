@@ -434,17 +434,107 @@ class TorrServerClient:
             if owns:
                 await client.aclose()
 
-    async def probe_ffprobe_duration(
+    @staticmethod
+    def parse_ffprobe_payload(data: Any) -> dict[str, Any]:
+        """Parse TorrServer /ffp JSON payload into duration_sec, video_codecs and audio_codecs."""
+        empty: dict[str, Any] = {
+            "duration_sec": 0,
+            "video_codecs": [],
+            "audio_codecs": [],
+        }
+        if not isinstance(data, dict):
+            return empty
+
+        duration_sec = 0
+        fmt = data.get("format")
+        raw_dur: Any = fmt.get("duration") if isinstance(fmt, dict) else None
+        streams = data.get("streams") if isinstance(data.get("streams"), list) else []
+
+        if raw_dur is None:
+            for st in streams:
+                if isinstance(st, dict) and st.get("duration") is not None:
+                    raw_dur = st.get("duration")
+                    break
+        if raw_dur is not None:
+            try:
+                dur_val = float(raw_dur)
+                if math.isfinite(dur_val) and dur_val > 0:
+                    duration_sec = int(round(dur_val))
+            except (TypeError, ValueError):
+                duration_sec = 0
+
+        video_codecs: list[str] = []
+        audio_codecs: list[str] = []
+        image_codecs = {"mjpeg", "png", "bmp", "webp", "gif", "tiff"}
+
+        for st in streams:
+            if not isinstance(st, dict):
+                continue
+            ctype = str(st.get("codec_type") or "").strip().lower()
+            cname = str(st.get("codec_name") or "").strip().lower()
+
+            if ctype == "video":
+                disp = st.get("disposition")
+                if isinstance(disp, dict) and int(disp.get("attached_pic") or 0) == 1:
+                    continue
+                if cname in image_codecs:
+                    continue
+                if cname and cname not in video_codecs:
+                    video_codecs.append(cname)
+
+                pix_fmt = str(st.get("pix_fmt") or "").strip().lower()
+                profile = str(st.get("profile") or "").strip().lower()
+                bits_raw = str(st.get("bits_per_raw_sample") or "").strip()
+                is_10bit = (
+                    "10le" in pix_fmt
+                    or "10be" in pix_fmt
+                    or "p010" in pix_fmt
+                    or "p210" in pix_fmt
+                    or "10bit" in pix_fmt
+                    or "main 10" in profile
+                    or "high 10" in profile
+                    or bits_raw == "10"
+                )
+                if is_10bit and "10bit" not in video_codecs:
+                    video_codecs.append("10bit")
+
+                side_data = st.get("side_data_list")
+                if isinstance(side_data, list):
+                    for sd in side_data:
+                        if not isinstance(sd, dict):
+                            continue
+                        sd_type = str(sd.get("side_data_type") or "").lower()
+                        if "dovi" in sd_type or "dolby vision" in sd_type:
+                            if "dolby_vision" not in video_codecs:
+                                video_codecs.append("dolby_vision")
+                            break
+
+            elif ctype == "audio":
+                if cname and cname not in audio_codecs:
+                    audio_codecs.append(cname)
+
+        return {
+            "duration_sec": duration_sec,
+            "video_codecs": video_codecs,
+            "audio_codecs": audio_codecs,
+        }
+
+    async def probe_ffprobe_info(
         self,
         info_hash: str,
         file_index: int = 1,
         *,
         timeout: float = 4.0,
-    ) -> int:
-        """Query GET {torrserver_url}/ffp/{hash}/{file_id} for real format.duration in seconds."""
+    ) -> dict[str, Any]:
+        """Query GET {torrserver_url}/ffp/{hash}/{file_id} for duration_sec, video_codecs & audio_codecs."""
+        empty: dict[str, Any] = {
+            "duration_sec": 0,
+            "video_codecs": [],
+            "audio_codecs": [],
+        }
         ih = extract_info_hash(info_hash) or str(info_hash or "").strip().lower()
         if not ih:
-            return 0
+            return empty
         idx = max(1, int(file_index))
         client, owns = self._client_ctx(timeout=timeout)
         try:
@@ -454,29 +544,25 @@ class TorrServerClient:
                 timeout=timeout,
             )
             if resp.status_code >= 400:
-                return 0
-            data = resp.json()
-            if not isinstance(data, dict):
-                return 0
-            fmt = data.get("format")
-            raw_dur: Any = fmt.get("duration") if isinstance(fmt, dict) else None
-            if raw_dur is None and isinstance(data.get("streams"), list):
-                for st in data["streams"]:
-                    if isinstance(st, dict) and st.get("duration") is not None:
-                        raw_dur = st.get("duration")
-                        break
-            if raw_dur is None:
-                return 0
-            dur_val = float(raw_dur)
-            if not math.isfinite(dur_val) or dur_val <= 0:
-                return 0
-            return int(round(dur_val))
+                return empty
+            return self.parse_ffprobe_payload(resp.json())
         except Exception as exc:
             logger.debug("TorrServer /ffp probe skipped for %s/%s: %s", ih, idx, exc)
-            return 0
+            return empty
         finally:
             if owns:
                 await client.aclose()
+
+    async def probe_ffprobe_duration(
+        self,
+        info_hash: str,
+        file_index: int = 1,
+        *,
+        timeout: float = 4.0,
+    ) -> int:
+        """Backward-compatible wrapper returning duration_sec from probe_ffprobe_info()."""
+        info = await self.probe_ffprobe_info(info_hash, file_index=file_index, timeout=timeout)
+        return int(info.get("duration_sec") or 0)
 
     async def list_torrents(self) -> list[dict[str, Any]]:
         client, owns = self._client_ctx(timeout=8.0)
@@ -727,11 +813,12 @@ async def resolve_torrent_with_torrserver(
     file_index = picked.id if picked is not None else max(1, (file_idx or 0) + 1)
     file_name = picked.name if picked is not None else (title or f"{ih}.mkv")
 
-    duration_sec = (
-        await client.probe_ffprobe_duration(ih, file_index=file_index, timeout=4.0)
+    ffp_info = (
+        await client.probe_ffprobe_info(ih, file_index=file_index, timeout=4.0)
         if probe_duration
-        else 0
+        else {"duration_sec": 0, "video_codecs": [], "audio_codecs": []}
     )
+    duration_sec = int(ffp_info.get("duration_sec") or 0)
 
     if bool(ts_cfg.get("auto_cleanup", True)):
         await client.cleanup_old_torrents(
@@ -765,6 +852,8 @@ async def resolve_torrent_with_torrserver(
         "ffmpeg_available": ffmpeg_ok,
         "is_mkv": is_mkv,
         "duration_sec": duration_sec,
+        "video_codecs": list(ffp_info.get("video_codecs") or []),
+        "audio_codecs": list(ffp_info.get("audio_codecs") or []),
         "external_links": ext_links,
     }
 

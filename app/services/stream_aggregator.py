@@ -26,6 +26,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -77,7 +78,39 @@ MAX_TORRENT_FAILOVER_ATTEMPTS = 4
 HEAVY_MOVIE_BYTES = 15 * 1024 * 1024 * 1024  # 15 GiB
 HEAVY_EPISODE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 
-HEVC_CODEC_TOKENS: frozenset[str] = frozenset({"HEVC", "H265", "H.265", "X265", "AV1"})
+HEVC_CODEC_TOKENS: frozenset[str] = frozenset(
+    {"HEVC", "H265", "H.265", "X265", "AV1", "10BIT", "10-BIT", "HI10P", "DV", "DOVI", "DOLBY VISION", "DOLBY_VISION"}
+)
+_WEB_UNFRIENDLY_VIDEO_RE = re.compile(
+    r"(?:^|[\s._\-\[\(\|/])(?:hevc|h\.?265|x265|10[- ]?bit|hi10p?|dolby[\s._-]?vision|dovi|dv)(?=$|[\s._\-\]\)\|/])",
+    re.IGNORECASE,
+)
+
+BROWSER_NATIVE_AUDIO_CODECS: frozenset[str] = frozenset({"aac", "mp3", "opus", "vorbis", "flac"})
+BROWSER_INCOMPATIBLE_AUDIO_CODECS: frozenset[str] = frozenset(
+    {"ac3", "eac3", "dts", "dca", "truehd", "mlp"}
+)
+
+
+def needs_browser_audio_remux(
+    is_mkv: bool,
+    audio_codecs: list[str] | tuple[str, ...] | None,
+) -> bool:
+    """Return True when an MKV file has browser-incompatible audio (AC3/EAC3/DTS/TrueHD) in web_full.
+
+    If `audio_codecs` is empty (e.g., /ffp probe timed out), returns False to avoid unnecessary CPU load.
+    If there are NO browser-native audio tracks (aac/mp3/opus/vorbis/flac) OR the primary/default track
+    (index 0, which HTML5 <video> always selects) is AC3/EAC3/DTS/DCA/TrueHD/MLP, returns True.
+    """
+    if not is_mkv:
+        return False
+    codecs = [str(c).strip().lower() for c in (audio_codecs or ()) if str(c).strip()]
+    if not codecs:
+        return False
+    if codecs[0] in BROWSER_INCOMPATIBLE_AUDIO_CODECS:
+        return True
+    has_native = any(c in BROWSER_NATIVE_AUDIO_CODECS for c in codecs)
+    return not has_native
 
 
 def pool_cache_key(title_id: str, episode_id: str) -> str:
@@ -319,8 +352,13 @@ def score_variant(
         size_b = int(variant.size_bytes or 0)
         size_limit = HEAVY_MOVIE_BYTES if ct == "MOVIE" else HEAVY_EPISODE_BYTES
         is_heavy = size_b > size_limit
-        is_hevc = bool(upper_codecs & HEVC_CODEC_TOKENS)
-        if is_hevc or (is_heavy and container in ("mkv", "unknown", "avi")):
+        is_web_unfriendly_video = bool(upper_codecs & HEVC_CODEC_TOKENS) or bool(
+            _WEB_UNFRIENDLY_VIDEO_RE.search(f"{variant.raw_title} {variant.quality_label}")
+        )
+        # Prefer browser-native AVC/H.264 over HEVC / x265 / 10bit / Dolby Vision (black screen risk)
+        if is_web_unfriendly_video:
+            score -= 60.0
+        if is_heavy and container in ("mkv", "unknown", "avi"):
             score -= 25.0
 
     # 6. Source stream_priority bonus: max(0, 40 - stream_priority // 10)
@@ -1256,15 +1294,29 @@ class UnifiedStreamAggregator:
                 ffmpeg_ok = bool(resolved_ts.get("ffmpeg_available"))
                 is_mkv = bool(resolved_ts.get("is_mkv"))
                 cfg_prefer_remux = bool(ts_cfg.get("prefer_remux_for_mkv", False))
+                ffp_audio_codecs = [
+                    str(c).strip().lower()
+                    for c in (resolved_ts.get("audio_codecs") or [])
+                    if str(c).strip()
+                ]
+                ffp_video_codecs = [
+                    str(c).strip().lower()
+                    for c in (resolved_ts.get("video_codecs") or [])
+                    if str(c).strip()
+                ]
 
-                # HARD ARM64 CONSTRAINT:
-                # Never force FFmpeg remux by default for MKV in web_full.
-                # Primary stream_url is direct /api/web/v1/torrents/stream (supports Range/seek, 0 CPU).
-                # Switch primary stream_url to remux_url ONLY if prefer_remux=True OR prefer_remux_for_mkv=True.
+                # Smart ARM64 MKV remux policy for web_full:
+                # - Compatible audio (aac/opus/mp3/vorbis/flac) -> direct /api/web/v1/torrents/stream (0 CPU, Range/seek)
+                # - Incompatible audio (ac3/eac3/dts/dca/truehd/mlp or no native track) -> auto-switch to remux_url
+                # - Explicit prefer_remux=True or prefer_remux_for_mkv=True -> switch to remux_url
+                auto_audio_remux = (
+                    ui_mode == "web_full"
+                    and needs_browser_audio_remux(is_mkv, ffp_audio_codecs)
+                )
                 use_remux = bool(
                     remux_url
                     and ffmpeg_ok
-                    and (prefer_remux or (is_mkv and cfg_prefer_remux))
+                    and (prefer_remux or auto_audio_remux or (is_mkv and cfg_prefer_remux))
                 )
 
                 if ui_mode == "web_full":
@@ -1309,6 +1361,9 @@ class UnifiedStreamAggregator:
                     "ffmpeg_available": ffmpeg_ok,
                     "is_mkv": is_mkv,
                     "remux_active": use_remux,
+                    "auto_remux_reason": "incompatible_audio" if auto_audio_remux else None,
+                    "audio_codecs": ffp_audio_codecs,
+                    "video_codecs": ffp_video_codecs,
                     "external_links": resolved_ts.get("external_links") or {},
                     "torrserver_url": resolved_ts.get("torrserver_url"),
                     "proxy_stream_url": proxy_stream_url,
