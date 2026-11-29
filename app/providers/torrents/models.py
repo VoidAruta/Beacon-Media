@@ -7,6 +7,12 @@ import re
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
+from app.providers.audio_parser import (
+    extract_resolution_height as _extract_resolution_height,
+    parse_audio_and_codecs,
+    quality_label_for_height,
+)
+
 MAX_TORRENT_PAYLOAD_BYTES = 4 * 1024 * 1024  # 4 MB cap for ARM64 1024 MB RAM budget
 FORBIDDEN_XML_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
@@ -17,36 +23,8 @@ _SIZE_STR_RE = re.compile(
     re.IGNORECASE,
 )
 _SEASON_EP_RE = re.compile(
-    r"(?:S(\d{1,2})\s*[.\-_ ]?E(\d{1,3})|\b(\d{1,2})x(\d{1,3})\b|Сезон\s*(\d{1,2}).*?Серия\s*(\d{1,3}))",
+    r"(?:(?<![A-Za-z0-9])S(\d{1,2})\s*[.\-_ ]?E(\d{1,3})|\b(\d{1,2})x(\d{1,3})\b|Сезон\s*(\d{1,2}).*?Серия\s*(\d{1,3}))",
     re.IGNORECASE,
-)
-_RAW_MARKERS_RE = re.compile(
-    r"(?:\braws?\b|\[raw\]|\(raw\)|\bjpn\b.*\bno\s*sub|\braw\s*anime\b|leopard-raws|ohys-raws|vc-?b\s*studio|reinforce|anime\s*-\s*raw)",
-    re.IGNORECASE,
-)
-_VOICEOVER_HINTS: tuple[tuple[str, str], ...] = (
-    ("anilibria", "AniLibria"),
-    ("aniliberty", "AniLiberty"),
-    ("lostfilm", "LostFilm"),
-    ("hdrezka", "HDRezka"),
-    ("red head sound", "Red Head Sound"),
-    ("rhs", "Red Head Sound"),
-    ("cub", "Кубик в Кубе"),
-    ("кубик", "Кубик в Кубе"),
-    ("newstudio", "NewStudio"),
-    ("amedia", "Amedia"),
-    ("jaskier", "Jaskier"),
-    ("coldfilm", "ColdFilm"),
-    ("tvshows", "TVShows"),
-    ("alexfilm", "AlexFilm"),
-    ("дубляж", "Дубляж"),
-    ("mvo", "MVO"),
-    ("avo", "AVO"),
-    ("sub", "Субтитры"),
-    ("субт", "Субтитры"),
-    ("rus", "RUS"),
-    ("jpn", "JPN"),
-    ("eng", "ENG"),
 )
 
 DEFAULT_TRACKERS: tuple[str, ...] = (
@@ -168,48 +146,18 @@ def parse_torrent_metadata(
     *,
     category: str | None = None,
     extra_text: str | None = None,
+    voices: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Extract quality label, resolution height, RAW/Original flag, audio tags & S/E from release title."""
+    """Extract quality label, resolution height, RAW/Original flag, clean audio tags, video codecs & S/E."""
     blob = f"{title or ''} {category or ''} {extra_text or ''}".strip()
-    low = blob.casefold()
-
-    height = 0
-    quality = "SD"
-    if any(tok in low for tok in ("2160p", "4k", "uhd")):
-        height = 2160
-        quality = "4K"
-    elif any(tok in low for tok in ("1080p", "1080i", "fullhd", "fhd", "bdremux", "remux")):
-        height = 1080
-        quality = "1080p"
-    elif "720p" in low or "hdrip" in low:
-        height = 720
-        quality = "720p"
-    elif "480p" in low or "dvdrip" in low or "webrip" in low:
-        height = 480
-        quality = "480p"
-
-    is_raw = bool(_RAW_MARKERS_RE.search(blob))
-    if category and "raw" in category.casefold():
-        is_raw = True
-
-    audio_tags: list[str] = []
-    seen_tags: set[str] = set()
-    if is_raw:
-        audio_tags.append("RAW / Original")
-        seen_tags.add("raw / original")
-    for kw, label in _VOICEOVER_HINTS:
-        if kw in low and label.casefold() not in seen_tags:
-            seen_tags.add(label.casefold())
-            audio_tags.append(label)
-            if len(audio_tags) >= 4:
-                break
-
-    if any(tok in low for tok in ("hdr", "dolby vision", "dovi", "dv ")):
-        if "HDR" not in audio_tags:
-            audio_tags.append("HDR")
-    if any(tok in low for tok in ("hevc", "x265", "h265", "h.265")):
-        if "HEVC" not in audio_tags:
-            audio_tags.append("HEVC")
+    detected_height = _extract_resolution_height(blob, default=0)
+    parsed_audio = parse_audio_and_codecs(
+        blob,
+        voices=voices,
+        category=category,
+        default_studio="Русская озвучка",
+    )
+    quality = quality_label_for_height(detected_height, is_raw=parsed_audio.is_raw_original)
 
     season: int | None = None
     episode: int | None = None
@@ -221,14 +169,17 @@ def parse_torrent_metadata(
             season = int(s_raw)
             episode = int(e_raw)
 
-    if is_raw and quality == "SD":
-        quality = "RAW / Original"
-
     return {
         "quality": quality,
-        "resolution_height": height or 720,
-        "is_raw_original": is_raw,
-        "audio_tags": audio_tags,
+        "resolution_height": detected_height or 720,
+        "is_raw_original": parsed_audio.is_raw_original,
+        "audio_tags": list(parsed_audio.audio_tags),
+        "video_codecs": list(parsed_audio.video_codecs),
+        "studio_key": parsed_audio.studio_key,
+        "studio_name": parsed_audio.studio_name,
+        "audio_type": parsed_audio.audio_type,
+        "language": parsed_audio.language,
+        "studios": list(parsed_audio.studios),
         "season": season,
         "episode": episode,
     }
@@ -252,6 +203,7 @@ class TorrentCandidateDTO:
     quality: str = "1080p"
     resolution_height: int = 1080
     audio_tags: list[str] = field(default_factory=list)
+    video_codecs: list[str] = field(default_factory=list)
     is_raw_original: bool = False
     season: int | None = None
     episode: int | None = None

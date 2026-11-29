@@ -53,19 +53,52 @@ VIDEO_EXTENSIONS = (
 )
 
 _EP_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"S(\d{1,2})\s*[.\-_ ]?E(\d{1,3})", re.IGNORECASE),
-    re.compile(r"\b(\d{1,2})x(\d{1,3})\b", re.IGNORECASE),
-    re.compile(r"Season\s*(\d{1,2}).*?Episode\s*(\d{1,3})", re.IGNORECASE),
-    re.compile(r"Сезон\s*(\d{1,2}).*?Серия\s*(\d{1,3})", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])S0*(\d{1,2})\s*[.\-_ ]?E0*(\d{1,3})(?:[-–]E?0*\d{1,3})?(?![A-Za-z0-9])", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])(\d{1,2})x0*(\d{1,3})(?![A-Za-z0-9])", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])Season\s*0*(\d{1,2})\b.*?(?:Episode|Ep\.?)\s*0*(\d{1,3})\b", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9])Сезон\s*0*(\d{1,2})\b.*?(?:Серия|Эпизод)\s*0*(\d{1,3})\b", re.IGNORECASE),
 )
+_SEASON_DIR_RE = re.compile(
+    r"(?<![A-Za-zА-Яа-яЁё0-9])(?:Season|Сезон|S)\s*0?(\d{1,2})(?![A-Za-zА-Яа-яЁё0-9])",
+    re.IGNORECASE,
+)
+_TECH_BRACKET_NOISE_RE = re.compile(
+    r"[\[\(](?:"
+    r"(?:2160|1080|720|576|480|360)[pi]?|"
+    r"x?26[45]|h\.?26[45]|hevc|avc|av1|vp9|"
+    r"10\s*bit|8\s*bit|hi10p?|hdr10?\+?|dv|dovi|"
+    r"aac|ac3|dts|flac|opus|mp3|web-?dl|webrip|bdrip|bdremux|remux|"
+    r"[a-fA-F0-9]{8}|"
+    r"(?:19|20)\d{2}"
+    r")[\]\)]",
+    re.IGNORECASE,
+)
+_TECH_NUMS: frozenset[int] = frozenset({264, 265, 360, 480, 576, 720, 1080, 2160})
 _EP_ONLY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Explicit E01 / Ep01 / Ep. 05 / E01v2
     re.compile(r"(?<![A-Za-z0-9])E[Pp]?[.\-_ ]?0*(\d{1,3})(?:v\d)?(?![A-Za-z0-9])", re.IGNORECASE),
-    re.compile(r"(?:^|[\s._\-])-\s*(\d{1,3})(?:v\d)?(?:[\s._\-\[\(]|$)"),
-    re.compile(r"(?:Episode|Ep\.?|Серия|Seriya)\s*0*(\d{1,3})\b", re.IGNORECASE),
-    re.compile(r"\b0*(\d{1,3})(?:\s*-\s*[яй])?\s*(?:сери[яиюё]|seriya)\b", re.IGNORECASE),
+    # Dorama / RuTracker "01 из 16", "05 of 16", "[01/16]", "(01/16)"
+    re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9])0*(\d{1,3})\s*(?:из|of|/)\s*0*\d{1,3}(?![A-Za-zА-Яа-яЁё0-9])", re.IGNORECASE),
+    # Explicit Russian/English episode labels
+    re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9])(?:Episode|Ep\.?|Серия|Эпизод|Seriya)\s*#?0*(\d{1,3})(?![A-Za-zА-Яа-яЁё0-9])", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9])0*(\d{1,3})(?:\s*-\s*[яй])?\s*(?:сери[яиюё]|эпизод|seriya)(?![A-Za-zА-Яа-яЁё0-9])", re.IGNORECASE),
+    # Anime fan-sub dash style "Title - 05 [1080p]"
+    re.compile(r"(?:^|[\s._])-\s*0*(\d{1,3})(?:v\d)?(?:\s*[\[\(]|[\s._\-]|$)"),
+    # Bracketed episode number "[05]" (noise brackets already stripped)
     re.compile(r"\[0*(\d{1,3})(?:v\d)?\]"),
+    # Hash-prefixed "#05"
+    re.compile(r"(?<![A-Za-z0-9])#0*(\d{1,3})(?![A-Za-z0-9])"),
+    # Bare leading episode number "01.mkv", "02 - Title.mkv", "12_Title.mp4"
+    re.compile(r"^0*(\d{1,3})(?:[\s._\-]|$)"),
+    # Bare trailing episode number "The Boys 01.mkv", "Princess 12.mkv"
+    re.compile(r"(?:[\s._])0*(\d{1,3})(?:v\d)?$"),
 )
 _SAMPLE_RE = re.compile(r"(?:^|[/\\._\-\s])(sample|trailer|ncop|nced|pv\d*|cm\d*|menu)(?:[/\\._\-\s]|$)", re.IGNORECASE)
+_NAT_SPLIT_RE = re.compile(r"(\d+)")
+
+
+def _natural_sort_key(text: str) -> list[Any]:
+    return [int(tok) if tok.isdigit() else tok.casefold() for tok in _NAT_SPLIT_RE.split(text or "")]
 
 
 def validate_torrserver_url(raw_url: str) -> str:
@@ -187,16 +220,21 @@ def _parse_file_season_episode(path: str) -> tuple[int | None, int | None]:
         m = pat.search(name)
         if m:
             return int(m.group(1)), int(m.group(2))
-    # Detect season from parent folder if present (e.g. 'Season 02/05.mkv')
+    # Detect season from parent folder or explicit token (word-bounded so 'Boys 01' != Season 1)
     season_dir: int | None = None
-    m_dir = re.search(r"(?:Season|S|Сезон)\s*0?(\d{1,2})\b", name, re.IGNORECASE)
+    m_dir = _SEASON_DIR_RE.search(name)
     if m_dir:
         season_dir = int(m_dir.group(1))
-    basename = name.rsplit("/", 1)[-1]
+    basename = re.split(r"/(?![^\[\(]*[\]\)])", name)[-1]
+    stem = basename.rsplit(".", 1)[0] if "." in basename else basename
+    cleaned_stem = _TECH_BRACKET_NOISE_RE.sub(" ", stem).strip()
     for pat in _EP_ONLY_PATTERNS:
-        m = pat.search(basename)
+        m = pat.search(cleaned_stem)
         if m:
-            return season_dir, int(m.group(1))
+            val = int(m.group(1))
+            if val in _TECH_NUMS or (1900 <= val <= 2099) or val <= 0:
+                continue
+            return season_dir, val
     return season_dir, None
 
 
@@ -249,130 +287,17 @@ async def ensure_imdb_id_for_title(
     title_row: Mapping[str, Any],
     ext_ids: TitleExternalIdsDTO | None,
 ) -> TitleExternalIdsDTO | None:
-    """Enrich missing imdb_id from TMDB /movie|/tv/{id}/external_ids or TVmaze (with proxy support)."""
-    if ext_ids and ext_ids.imdb_id:
-        return ext_ids
+    """Backward-compatible wrapper delegating cross-ID enrichment to ensure_playback_ids."""
+    from app.services.metadata_enricher import ensure_playback_ids
 
-    tmdb_id = ext_ids.tmdb_id if ext_ids else None
-    tmdb_media_type = ext_ids.tmdb_media_type if ext_ids else None
-    tvmaze_id = ext_ids.tvmaze_id if ext_ids else None
-
-    if tmdb_id is None:
-        ext_ref = str(title_row.get("external_id") or "").strip()
-        m_ref = re.match(r"^(movie|tv):(\d+)$", ext_ref, re.IGNORECASE)
-        if m_ref:
-            tmdb_media_type = tmdb_media_type or m_ref.group(1).lower()
-            tmdb_id = int(m_ref.group(2))
-        else:
-            m_tid = re.match(r"^ttl_tmdb_(movie|tv)_(\d+)$", title_id, re.IGNORECASE)
-            if m_tid:
-                tmdb_media_type = tmdb_media_type or m_tid.group(1).lower()
-                tmdb_id = int(m_tid.group(2))
-
-    if not tmdb_id and not tvmaze_id:
-        return ext_ids
-
-    resolved_imdb: str | None = None
-
-    # 1. Try TMDB external_ids endpoint (using source proxy or default proxy)
-    if tmdb_id:
-        api_key: str | None = None
-        if registry is not None:
-            tmdb_prov = registry.get("tmdb_catalog")
-            if tmdb_prov is not None and hasattr(tmdb_prov, "_get_api_key"):
-                try:
-                    api_key = tmdb_prov._get_api_key()
-                except Exception:
-                    api_key = None
-        if not api_key:
-            raw_k = beacon_bridge.get_secret("TMDB_API_KEY")
-            api_key = raw_k.strip() if raw_k and raw_k.strip() else None
-
-        if api_key:
-            media_type = (
-                tmdb_media_type
-                if tmdb_media_type in ("movie", "tv")
-                else ("movie" if str(title_row.get("type") or "") == "MOVIE" else "tv")
-            )
-            proxy_url: str | None = None
-            try:
-                tmdb_src = await db.fetchone(
-                    "SELECT proxy_mode, proxy_profile_id, proxy_media FROM sources WHERE provider_key = 'tmdb_catalog' AND enabled = 1 LIMIT 1"
-                )
-                if tmdb_src is not None:
-                    pol = await resolve_source_proxy_policy(db, tmdb_src)
-                    proxy_url = pol.proxy_url
-                if not proxy_url:
-                    proxy_url = await resolve_default_proxy_url(db)
-            except Exception:
-                proxy_url = None
-
-            url = f"https://api.themoviedb.org/3/{media_type}/{int(tmdb_id)}/external_ids"
-            headers = {"Accept": "application/json"}
-            params: dict[str, Any] = {}
-            if api_key.startswith("eyJ") or len(api_key) > 45:
-                headers["Authorization"] = f"Bearer {api_key}"
-            else:
-                params["api_key"] = api_key
-
-            for p_url in ([proxy_url] if proxy_url else [None]):
-                hc = create_http_client(
-                    proxy_url=p_url,
-                    timeout=httpx.Timeout(4.5, connect=2.5),
-                )
-                try:
-                    resp = await hc.get(url, params=params, headers=headers)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        cand_imdb = str((data or {}).get("imdb_id") or "").strip()
-                        if cand_imdb.startswith("tt"):
-                            resolved_imdb = cand_imdb
-                            break
-                except Exception as exc:
-                    logger.debug("TMDB external_ids lookup failed for %s: %s", title_id, exc)
-                finally:
-                    await hc.aclose()
-
-    # 2. Fallback: TVmaze show details carry externals.imdb without needing an API key
-    if not resolved_imdb and tvmaze_id:
-        proxy_url = None
-        try:
-            proxy_url = await resolve_default_proxy_url(db)
-        except Exception:
-            proxy_url = None
-        hc = create_http_client(
-            proxy_url=proxy_url,
-            timeout=httpx.Timeout(4.0, connect=2.0),
-        )
-        try:
-            resp = await hc.get(f"https://api.tvmaze.com/shows/{int(tvmaze_id)}")
-            if resp.status_code == 200:
-                data = resp.json()
-                ext_obj = (data or {}).get("externals") or {}
-                cand_imdb = str(ext_obj.get("imdb") or "").strip()
-                if cand_imdb.startswith("tt"):
-                    resolved_imdb = cand_imdb
-        except Exception as exc:
-            logger.debug("TVmaze imdb lookup failed for %s: %s", title_id, exc)
-        finally:
-            await hc.aclose()
-
-    if resolved_imdb:
-        try:
-            await upsert_title_external_ids(
-                db,
-                title_id,
-                tmdb_id=tmdb_id,
-                tmdb_media_type=tmdb_media_type,
-                imdb_id=resolved_imdb,
-            )
-            refreshed = await get_title_external_ids(db, title_id)
-            if refreshed is not None:
-                return refreshed
-        except Exception as exc:
-            logger.debug("Persist enriched imdb_id failed for %s: %s", title_id, exc)
-
-    return ext_ids
+    updated_ext, _qs = await ensure_playback_ids(
+        db,
+        registry,
+        title_id=title_id,
+        title_row=title_row,
+        ext_ids=ext_ids,
+    )
+    return updated_ext
 
 
 class TorrServerClient:
@@ -660,23 +585,36 @@ class TorrServerClient:
         season: int | None = None,
         episode: int | None = None,
         preferred_file_idx: int | None = None,
+        file_idx_base: int = 0,
     ) -> TorrServerFileDTO | None:
-        """Select the exact video file inside a torrent (explicit index > S/E match > largest non-sample video)."""
+        """Select the exact video file inside a torrent (explicit index > S/E match > natural sort > largest).
+
+        `file_idx_base=0` (default) treats `preferred_file_idx` as 0-based (Stremio fileIdx -> TorrServer id = idx + 1).
+        `file_idx_base=1` treats `preferred_file_idx` as TorrServer 1-based `file_stats[].id`.
+        """
         video_files = [f for f in files if f.is_video]
         pool = video_files if video_files else files
         if not pool:
             return None
 
         if preferred_file_idx is not None:
-            # Support both TorrServer 1-based file id and Stremio 0-based fileIdx
-            for f in pool:
-                if f.id == preferred_file_idx:
-                    return f
-            for f in pool:
-                if f.id == preferred_file_idx + 1:
-                    return f
-            if 0 <= preferred_file_idx < len(files):
-                return files[preferred_file_idx]
+            if int(file_idx_base) == 1:
+                for f in pool:
+                    if f.id == preferred_file_idx:
+                        return f
+                for f in files:
+                    if f.id == preferred_file_idx:
+                        return f
+            else:
+                # Stremio 0-based fileIdx maps to TorrServer 1-based id = fileIdx + 1
+                target_id = preferred_file_idx + 1
+                for f in pool:
+                    if f.id == target_id:
+                        return f
+                if 0 <= preferred_file_idx < len(files):
+                    cand = files[preferred_file_idx]
+                    if cand.is_video or not video_files:
+                        return cand
 
         non_sample = [f for f in pool if not _SAMPLE_RE.search(f.path)] or pool
 
@@ -686,7 +624,7 @@ class TorrServerClient:
                 exact = [f for f in non_sample if f.season == season and f.episode == episode]
                 if exact:
                     return max(exact, key=lambda x: x.length)
-            # 2. Episode match with unspecified season (single-season packs / anime)
+            # 2. Episode match with unspecified season (single-season packs / doramas / anime)
             ep_only = [
                 f
                 for f in non_sample
@@ -694,8 +632,8 @@ class TorrServerClient:
             ]
             if ep_only:
                 return max(ep_only, key=lambda x: x.length)
-            # 3. Fallback: Nth sorted video file in pack if pack has >= episode video files
-            sorted_by_name = sorted(non_sample, key=lambda x: x.path.casefold())
+            # 3. Fallback: Nth naturally sorted video file in pack if pack has >= episode video files
+            sorted_by_name = sorted(non_sample, key=lambda x: _natural_sort_key(x.path))
             if 1 <= episode <= len(sorted_by_name):
                 return sorted_by_name[episode - 1]
 
@@ -770,20 +708,20 @@ async def resolve_torrent_with_torrserver(
                 break
 
     if selected_file_id is not None:
-        picked = next((f for f in files if f.id == selected_file_id), None)
-        if picked is None:
-            picked = TorrServerClient.pick_episode_file(
-                files,
-                season=season,
-                episode=episode,
-                preferred_file_idx=file_idx,
-            )
+        picked = TorrServerClient.pick_episode_file(
+            files,
+            season=season,
+            episode=episode,
+            preferred_file_idx=selected_file_id,
+            file_idx_base=1,
+        )
     else:
         picked = TorrServerClient.pick_episode_file(
             files,
             season=season,
             episode=episode,
             preferred_file_idx=file_idx,
+            file_idx_base=0,
         )
 
     file_index = picked.id if picked is not None else max(1, (file_idx or 0) + 1)
@@ -861,29 +799,32 @@ class TorrentResolverService:
         timeout_sec: float = 8.0,
         limit: int = 60,
     ) -> dict[str, Any]:
+        from app.services.metadata_enricher import ensure_playback_ids
+
         title_id = str(title_row["title_id"])
         ext_ids = await get_title_external_ids(db, title_id)
-        ext_ids = await ensure_imdb_id_for_title(
+        ext_ids, query_set = await ensure_playback_ids(
             db,
             registry,
             title_id=title_id,
             title_row=title_row,
             ext_ids=ext_ids,
+            season=season,
+            episode=episode,
+            custom_query=custom_query,
         )
-        imdb_id = ext_ids.imdb_id if ext_ids else None
-        tmdb_id = ext_ids.tmdb_id if ext_ids else None
-        kp_id = ext_ids.kp_id if ext_ids else None
+        imdb_id = query_set.imdb_id
+        tmdb_id = query_set.tmdb_id
+        kp_id = query_set.kp_id
 
-        title_ru = str(title_row["title"] or "").strip()
-        orig_title = str(title_row.get("original_title") or "").strip() or None
-        romaji_title = str(title_row.get("romaji_title") or "").strip() or None
-        year = int(title_row.get("year") or 0) or None
-        content_type = str(title_row.get("type") or "MOVIE")
-        content_kind = str(title_row.get("content_kind") or "MOVIE")
+        title_ru = query_set.ru_title or str(title_row["title"] or "").strip()
+        orig_title = query_set.en_title or query_set.romaji_title or None
+        romaji_title = query_set.romaji_title or None
+        year = query_set.year
+        content_type = query_set.content_type
+        content_kind = query_set.content_kind
 
-        search_q = (custom_query or "").strip() or (orig_title or romaji_title or title_ru)
-        if raw_only and romaji_title:
-            search_q = (custom_query or "").strip() or romaji_title
+        search_q = query_set.rss_query(raw_only=True) if raw_only else query_set.torznab_query()
 
         sources = await db.fetchall(
             """
@@ -910,7 +851,7 @@ class TorrentResolverService:
                 if pkey == "torznab" and hasattr(prov, "search_torrents"):
                     items = await asyncio.wait_for(
                         prov.search_torrents(
-                            query=search_q,
+                            query=query_set.torznab_query(),
                             imdb_id=imdb_id,
                             tmdb_id=tmdb_id,
                             content_type=content_type,
@@ -927,8 +868,7 @@ class TorrentResolverService:
                     return sname, items, None
 
                 if pkey == "jacred" and hasattr(prov, "search_torrents"):
-                    jac_query = (custom_query or "").strip() or title_ru
-                    jac_orig = None if (custom_query or "").strip() else (orig_title or romaji_title)
+                    jac_query, jac_orig = query_set.jacred_queries()
                     items = await asyncio.wait_for(
                         prov.search_torrents(
                             query=jac_query,
@@ -937,6 +877,7 @@ class TorrentResolverService:
                             kp_id=kp_id,
                             year=year,
                             content_type=content_type,
+                            season=season,
                             base_url=base_url,
                             config=cfg,
                             source_id=sid,
@@ -948,7 +889,7 @@ class TorrentResolverService:
                     return sname, items, None
 
                 if pkey == "torrent_rss" and hasattr(prov, "search_torrents"):
-                    rss_q = (custom_query or "").strip() or (romaji_title or orig_title or title_ru)
+                    rss_q = query_set.rss_query(raw_only=raw_only)
                     items = await asyncio.wait_for(
                         prov.search_torrents(
                             query=rss_q,

@@ -29,6 +29,7 @@ from app.providers.base import (
     is_tv_incompatible_release,
     make_safe_title_id,
 )
+from app.providers.audio_parser import parse_audio_and_codecs, quality_label_for_height
 from app.providers.matching import (
     MIN_AUTO_MATCH_SCORE,
     MIN_PERSIST_CONFIDENCE,
@@ -38,6 +39,7 @@ from app.providers.matching import (
     normalize_release_type,
     score_release_candidate,
 )
+from app.services.stream_models import StreamVariantDTO, make_variant_id
 
 logger = logging.getLogger("beacon.provider.online_extractors")
 
@@ -341,22 +343,30 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         return intro_start, intro_end, credits_start
 
     @staticmethod
-    def _pick_aniliberty_hls(
-        ep: dict[str, Any], max_height: int
-    ) -> tuple[str, str | None, int]:
+    def _collect_aniliberty_hls_candidates(ep: dict[str, Any]) -> list[tuple[int, str]]:
         candidates: list[tuple[int, str]] = []
+        seen_heights: set[int] = set()
         for h, key in ((1080, "hls_1080"), (720, "hls_720"), (480, "hls_480")):
             val = ep.get(key)
-            if isinstance(val, str) and val.strip():
+            if isinstance(val, str) and val.strip() and h not in seen_heights:
+                seen_heights.add(h)
                 candidates.append((h, val.strip()))
         # Support nested dict shapes e.g. ep["hls"]["1080"]
         hls_obj = ep.get("hls")
         if isinstance(hls_obj, dict) and not candidates:
             for h, key in ((1080, "fhd"), (1080, "1080"), (720, "hd"), (720, "720"), (480, "sd"), (480, "480")):
                 val = hls_obj.get(key)
-                if isinstance(val, str) and val.strip():
+                if isinstance(val, str) and val.strip() and h not in seen_heights:
+                    seen_heights.add(h)
                     candidates.append((h, val.strip()))
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return candidates
 
+    @classmethod
+    def _pick_aniliberty_hls(
+        cls, ep: dict[str, Any], max_height: int
+    ) -> tuple[str, str | None, int]:
+        candidates = cls._collect_aniliberty_hls_candidates(ep)
         if not candidates:
             raise StreamNotFoundError("AniLiberty episode has no HLS stream URLs")
 
@@ -541,9 +551,17 @@ class OnlineExtractorsProvider(BaseMediaProvider):
                 target_ep = ep
                 break
         if target_ep is None and len(episodes) >= wanted_ord:
-            target_ep = episodes[wanted_ord - 1]
+            # Allow positional fallback only when episodes lack explicit ordinal numbering
+            has_ordinals = any(
+                isinstance(e, dict) and (e.get("ordinal") is not None or e.get("number") is not None)
+                for e in episodes
+            )
+            if not has_ordinals:
+                target_ep = episodes[wanted_ord - 1]
         if target_ep is None:
-            target_ep = episodes[0]
+            raise StreamNotFoundError(
+                f"Серия {wanted_ord} не найдена в релизе AniLiberty (доступно серий: {len(episodes)})"
+            )
 
         upstream, fallback, height = self._pick_aniliberty_hls(target_ep, ctx.max_height)
         intro_start, intro_end, credits_start = self._extract_timing_pair(target_ep)
@@ -990,12 +1008,16 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         tr_entries: list[tuple[str, Any]] = []
         if isinstance(translators, dict):
             for k, v in translators.items():
-                if isinstance(k, int) or (
-                    isinstance(k, str) and k.isdigit() and not str(v).isdigit()
-                ):
-                    tr_entries.append((str(v), k))
+                k_is_id = isinstance(k, int) or (isinstance(k, str) and k.strip().isdigit())
+                v_is_id = isinstance(v, int) or (isinstance(v, str) and v.strip().isdigit())
+                if k_is_id and not v_is_id:
+                    # Shape: {translator_id: translator_name}
+                    tr_entries.append((str(v).strip(), k))
+                elif v_is_id and not k_is_id:
+                    # Shape: {translator_name: translator_id}
+                    tr_entries.append((str(k).strip(), v))
                 else:
-                    tr_entries.append((str(k), k))
+                    tr_entries.append((str(k).strip(), v if v is not None else k))
         elif isinstance(translators, (list, tuple)):
             for item in translators:
                 tr_entries.append((str(item), item))
@@ -1118,16 +1140,19 @@ class OnlineExtractorsProvider(BaseMediaProvider):
             "fallback_url": fallback_url,
             "height": best_h,
             "studio": chosen_tr_name or "HDRezka",
+            "chosen_tr_arg": chosen_tr_arg,
+            "all_candidates": sorted(candidates, key=lambda x: x[0], reverse=True),
+            "translators": tr_entries,
             "target_url": target_url,
             "subtitles": subtitles_out,
         }
 
-    async def _resolve_with_hdrezka(
+    async def _fetch_hdrezka_extraction(
         self,
         client: httpx.AsyncClient,
         ctx: PlaybackContextDTO,
         mirror_urls: str | list[str] | None,
-    ) -> ResolvedStreamDTO:
+    ) -> tuple[dict[str, Any], float, str, str | None]:
         mod = self._get_hdrezka()
         if mod is None:
             raise StreamNotFoundError("HdRezkaApi не установлен")
@@ -1315,6 +1340,17 @@ class OnlineExtractorsProvider(BaseMediaProvider):
 
         if not res or not res.get("url"):
             raise StreamNotFoundError("Точный релиз не найден на зеркале HDRezka")
+        return res, winning_confidence, winning_label, active_mirror
+
+    async def _resolve_with_hdrezka(
+        self,
+        client: httpx.AsyncClient,
+        ctx: PlaybackContextDTO,
+        mirror_urls: str | list[str] | None,
+    ) -> ResolvedStreamDTO:
+        res, winning_confidence, winning_label, active_mirror = await self._fetch_hdrezka_extraction(
+            client, ctx, mirror_urls
+        )
 
         url = str(res["url"])
         winning_url = str(res["target_url"])
@@ -2266,9 +2302,6 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         has_direct_adl_url = bool(
             ctx.external_episode_id and str(ctx.external_episode_id).startswith(("http://", "https://"))
         )
-        has_direct_adl_url = bool(
-            ctx.external_episode_id and str(ctx.external_episode_id).startswith(("http://", "https://"))
-        )
         last_err: Exception | None = None
         client = self._require_http_client(cfg)
         owns = self._owns_http_client(client)
@@ -2333,6 +2366,380 @@ class OnlineExtractorsProvider(BaseMediaProvider):
         if isinstance(last_err, ProviderError):
             raise last_err
         raise StreamNotFoundError(str(last_err) if last_err else "Онлайн-экстракторы не нашли поток")
+
+    # ------------------------------------------------------------------
+    # Unified Aggregator Variant Collection (Stage 2)
+    # ------------------------------------------------------------------
+
+    async def _collect_aniliberty_variants(
+        self,
+        client: httpx.AsyncClient,
+        ctx: PlaybackContextDTO,
+        api_bases: list[str],
+    ) -> list[StreamVariantDTO]:
+        alias = ctx.external_ids.aniliberty_alias if ctx.external_ids else None
+        queries = [q for q in (ctx.title, ctx.romaji_title, ctx.original_title) if q]
+        release, match_conf, match_label = await self._fetch_aniliberty_release(
+            client, api_bases, alias=alias, queries=queries, ctx=ctx
+        )
+        if release is None:
+            return []
+
+        episodes = release.get("episodes") or []
+        if not isinstance(episodes, list) or not episodes:
+            return []
+
+        wanted_ord = 1 if ctx.content_type == "MOVIE" or ctx.episode_number <= 0 else ctx.episode_number
+        target_ep: dict[str, Any] | None = None
+        for ep in episodes:
+            if not isinstance(ep, dict):
+                continue
+            ordinal = ep.get("ordinal") if ep.get("ordinal") is not None else ep.get("number")
+            if ordinal is not None and int(float(ordinal)) == wanted_ord:
+                target_ep = ep
+                break
+        if target_ep is None and len(episodes) >= wanted_ord:
+            has_ordinals = any(
+                isinstance(e, dict) and (e.get("ordinal") is not None or e.get("number") is not None)
+                for e in episodes
+            )
+            if not has_ordinals:
+                target_ep = episodes[wanted_ord - 1]
+        if target_ep is None:
+            return []
+
+        hls_candidates = self._collect_aniliberty_hls_candidates(target_ep)
+        if not hls_candidates:
+            return []
+
+        intro_start, intro_end, credits_start = self._extract_timing_pair(target_ep)
+        discovered_alias = release.get("alias") or release.get("id")
+        ext_updates: dict[str, Any] = {}
+        if discovered_alias and not alias and match_conf >= MIN_PERSIST_CONFIDENCE:
+            ext_updates["aniliberty_alias"] = str(discovered_alias)
+            ext_updates["match_source"] = "aniliberty"
+            ext_updates["match_label"] = match_label or str(discovered_alias)
+            ext_updates["match_confidence"] = round(match_conf, 3)
+
+        expires_mono = time.monotonic() + 1800.0
+        variants: list[StreamVariantDTO] = []
+        for height, hls_url in hls_candidates:
+            variants.append(
+                StreamVariantDTO(
+                    variant_id=make_variant_id(
+                        "http",
+                        ctx.source_id or "aniliberty",
+                        f"al:{discovered_alias or ctx.title_id or ctx.title}:ep{wanted_ord}:{height}p",
+                    ),
+                    transport="http",
+                    source_id=ctx.source_id or "online_extractors",
+                    source_name="AniLiberty",
+                    provider_key=self.provider_key,
+                    studio_key="aniliberty",
+                    studio_name="AniLiberty",
+                    audio_type="DUB",
+                    language="ru",
+                    resolution_height=height,
+                    quality_label=quality_label_for_height(height),
+                    container="hls",
+                    stream_url=hls_url,
+                    headers={"User-Agent": "BeaconMedia/1.0"},
+                    raw_title=f"{match_label or ctx.title} Ep.{wanted_ord} {height}p AniLiberty",
+                    use_proxy=False,
+                    intro_start_sec=intro_start,
+                    intro_end_sec=intro_end,
+                    credits_start_sec=credits_start,
+                    url_expires_mono=expires_mono,
+                    external_id_updates=dict(ext_updates),
+                    score=round(match_conf * 100.0, 2),
+                )
+            )
+        return variants
+
+    async def _collect_hdrezka_variants(
+        self,
+        client: httpx.AsyncClient,
+        ctx: PlaybackContextDTO,
+        rezka_mirrors: list[str],
+    ) -> list[StreamVariantDTO]:
+        try:
+            res, winning_confidence, winning_label, active_mirror = await self._fetch_hdrezka_extraction(
+                client, ctx, rezka_mirrors
+            )
+        except Exception as exc:
+            logger.debug("HDRezka collect_variants skipped for '%s': %s", ctx.title, exc)
+            return []
+
+        winning_url = str(res["target_url"])
+        ref_base = active_mirror or winning_url
+        ref_parsed = urlparse(ref_base)
+        referer = (
+            f"{ref_parsed.scheme}://{ref_parsed.netloc}/"
+            if ref_parsed.scheme in ("http", "https") and ref_parsed.netloc
+            else "https://hdrezka.ag/"
+        )
+        headers = {"Referer": referer, "User-Agent": "BeaconMedia/1.0"}
+        subtitles = list(res.get("subtitles") or [])
+
+        ext_updates: dict[str, Any] = {}
+        if winning_confidence >= MIN_PERSIST_CONFIDENCE:
+            ext_updates = {
+                "rezka_url": winning_url,
+                "match_source": "hdrezka",
+                "match_label": winning_label,
+                "match_confidence": round(winning_confidence, 3),
+            }
+
+        raw_studio = str(res.get("studio") or "HDRezka")
+        primary_audio = parse_audio_and_codecs(
+            raw_studio,
+            voices=[raw_studio],
+            preferred=ctx.preferred_voiceovers,
+            default_studio=raw_studio or "HDRezka",
+        )
+        all_candidates: list[tuple[int, str]] = list(res.get("all_candidates") or [])
+        if not all_candidates and res.get("url"):
+            all_candidates = [(int(res.get("height") or 720), str(res["url"]))]
+
+        expires_mono = time.monotonic() + 900.0
+        variants: list[StreamVariantDTO] = []
+        seen_heights: set[int] = set()
+        for height, stream_url in all_candidates:
+            if not stream_url or height in seen_heights:
+                continue
+            seen_heights.add(height)
+            container = (
+                "mp4"
+                if ".mp4" in stream_url.lower().split("?")[0] and ".m3u8" not in stream_url.lower()
+                else "hls"
+            )
+            variants.append(
+                StreamVariantDTO(
+                    variant_id=make_variant_id(
+                        "http",
+                        ctx.source_id or "hdrezka",
+                        f"rezka:{winning_url}:{res.get('chosen_tr_arg') or primary_audio.studio_key}:s{ctx.season_number}e{ctx.episode_number}:{height}p",
+                    ),
+                    transport="http",
+                    source_id=ctx.source_id or "online_extractors",
+                    source_name="HDRezka",
+                    provider_key=self.provider_key,
+                    studio_key=primary_audio.studio_key,
+                    studio_name=primary_audio.studio_name,
+                    audio_type=primary_audio.audio_type,
+                    language=primary_audio.language,
+                    resolution_height=height,
+                    quality_label=quality_label_for_height(height),
+                    video_codecs=primary_audio.video_codecs,
+                    container=container,
+                    stream_url=stream_url,
+                    headers=dict(headers),
+                    raw_title=f"{winning_label} {height}p {primary_audio.studio_name}",
+                    use_proxy=False,
+                    subtitles=list(subtitles),
+                    url_expires_mono=expires_mono,
+                    external_id_updates=dict(ext_updates),
+                    score=round(winning_confidence * 90.0, 2),
+                )
+            )
+
+        # Emit lazy variants for all other translators on the same HDRezka page
+        # (resolved on demand when the user switches audio track to avoid N HTTP hits upfront).
+        chosen_tr_arg = res.get("chosen_tr_arg")
+        chosen_tr_key = str(chosen_tr_arg) if chosen_tr_arg is not None else ""
+        chosen_studio_norm = primary_audio.studio_name.strip().lower()
+        hint_height = max(seen_heights) if seen_heights else int(res.get("height") or 1080)
+        seen_lazy_keys: set[str] = set()
+        for tr_name, tr_arg in res.get("translators") or []:
+            tr_arg_str = str(tr_arg) if tr_arg is not None else ""
+            if chosen_tr_key and tr_arg_str == chosen_tr_key:
+                continue
+            parsed_tr = parse_audio_and_codecs(
+                str(tr_name),
+                voices=[str(tr_name)],
+                default_studio=str(tr_name) or "HDRezka",
+            )
+            tr_norm = parsed_tr.studio_name.strip().lower()
+            if tr_norm == chosen_studio_norm and not chosen_tr_key:
+                continue
+            dedup_key = f"{tr_arg_str or tr_norm}"
+            if dedup_key in seen_lazy_keys:
+                continue
+            seen_lazy_keys.add(dedup_key)
+            variants.append(
+                StreamVariantDTO(
+                    variant_id=make_variant_id(
+                        "http",
+                        ctx.source_id or "hdrezka",
+                        f"rezka_lazy:{winning_url}:{tr_arg_str or tr_norm}:s{ctx.season_number}e{ctx.episode_number}",
+                    ),
+                    transport="http",
+                    source_id=ctx.source_id or "online_extractors",
+                    source_name="HDRezka",
+                    provider_key=self.provider_key,
+                    studio_key=parsed_tr.studio_key,
+                    studio_name=parsed_tr.studio_name,
+                    audio_type=parsed_tr.audio_type,
+                    language=parsed_tr.language,
+                    resolution_height=hint_height,
+                    quality_label=quality_label_for_height(hint_height),
+                    video_codecs=parsed_tr.video_codecs,
+                    container="hls",
+                    stream_url=None,
+                    headers=dict(headers),
+                    raw_title=f"{winning_label} {parsed_tr.studio_name}",
+                    use_proxy=False,
+                    subtitles=list(subtitles),
+                    lazy_resolve={
+                        "provider": "hdrezka",
+                        "rezka_url": winning_url,
+                        "translator_id": tr_arg_str,
+                        "translator_name": str(tr_name),
+                        "referer": referer,
+                    },
+                    external_id_updates=dict(ext_updates),
+                    score=round(winning_confidence * 85.0, 2),
+                )
+            )
+        return variants
+
+    async def resolve_hdrezka_lazy_variant(
+        self,
+        ctx: PlaybackContextDTO,
+        lazy_resolve: dict[str, Any],
+    ) -> list[StreamVariantDTO]:
+        """Materialize a specific HDRezka translator on demand when a user switches audio."""
+        mod = self._get_hdrezka()
+        if mod is None:
+            return []
+        rezka_cls, _search_cls = self._resolve_hdrezka_classes(mod)
+        if rezka_cls is None:
+            return []
+
+        target_url = str(lazy_resolve.get("rezka_url") or "").strip()
+        tr_name = str(lazy_resolve.get("translator_name") or "").strip()
+        referer = str(lazy_resolve.get("referer") or "https://hdrezka.ag/").strip()
+        if not target_url:
+            return []
+
+        tr_ctx = PlaybackContextDTO(
+            title_id=ctx.title_id,
+            episode_id=ctx.episode_id,
+            title=ctx.title,
+            original_title=ctx.original_title,
+            romaji_title=ctx.romaji_title,
+            year=ctx.year,
+            content_type=ctx.content_type,
+            content_kind=ctx.content_kind,
+            season_number=ctx.season_number,
+            episode_number=ctx.episode_number,
+            external_episode_id=ctx.external_episode_id,
+            external_ids=ctx.external_ids,
+            max_height=ctx.max_height,
+            preferred_voiceovers=[tr_name] if tr_name else list(ctx.preferred_voiceovers),
+            source_id=ctx.source_id,
+            source_base_url=ctx.source_base_url,
+            source_config=ctx.source_config,
+        )
+
+        def _extract_tr_sync() -> dict[str, Any]:
+            api_obj = rezka_cls(target_url)
+            return self._extract_hdrezka_stream_sync(api_obj, target_url, tr_ctx)
+
+        try:
+            res = await _call_nonblocking_bounded(_extract_tr_sync, timeout_sec=SYNC_EXTRACTOR_TIMEOUT_SEC)
+        except Exception as exc:
+            logger.debug("Lazy HDRezka translator '%s' resolve failed: %s", tr_name, exc)
+            return []
+
+        raw_studio = str(res.get("studio") or tr_name or "HDRezka")
+        parsed_audio = parse_audio_and_codecs(
+            raw_studio,
+            voices=[raw_studio],
+            default_studio=raw_studio,
+        )
+        headers = {"Referer": referer, "User-Agent": "BeaconMedia/1.0"}
+        subtitles = list(res.get("subtitles") or [])
+        expires_mono = time.monotonic() + 900.0
+        out: list[StreamVariantDTO] = []
+        for height, stream_url in res.get("all_candidates") or []:
+            if not stream_url:
+                continue
+            container = (
+                "mp4"
+                if ".mp4" in stream_url.lower().split("?")[0] and ".m3u8" not in stream_url.lower()
+                else "hls"
+            )
+            out.append(
+                StreamVariantDTO(
+                    variant_id=make_variant_id(
+                        "http",
+                        ctx.source_id or "hdrezka",
+                        f"rezka:{target_url}:{res.get('chosen_tr_arg') or tr_name or parsed_audio.studio_key}:s{ctx.season_number}e{ctx.episode_number}:{height}p",
+                    ),
+                    transport="http",
+                    source_id=ctx.source_id or "online_extractors",
+                    source_name="HDRezka",
+                    provider_key=self.provider_key,
+                    studio_key=parsed_audio.studio_key,
+                    studio_name=parsed_audio.studio_name,
+                    audio_type=parsed_audio.audio_type,
+                    language=parsed_audio.language,
+                    resolution_height=height,
+                    quality_label=quality_label_for_height(height),
+                    video_codecs=parsed_audio.video_codecs,
+                    container=container,
+                    stream_url=stream_url,
+                    headers=dict(headers),
+                    raw_title=f"{ctx.title} {height}p {parsed_audio.studio_name}",
+                    use_proxy=False,
+                    subtitles=list(subtitles),
+                    url_expires_mono=expires_mono,
+                    score=90.0,
+                )
+            )
+        return out
+
+    async def collect_variants(self, ctx: PlaybackContextDTO) -> list[StreamVariantDTO]:
+        """Collect ALL available variants (AniLiberty qualities + HDRezka primary & lazy translators)."""
+        cfg = ctx.source_config or {}
+        enable_al = bool(cfg.get("enable_aniliberty", True))
+        enable_rezka = bool(cfg.get("enable_rezka", True))
+        api_bases = self._get_aniliberty_bases(ctx.source_base_url, cfg)
+        rezka_mirrors = self._get_rezka_mirrors(ctx.source_base_url, cfg)
+        has_saved_rezka = bool(ctx.external_ids and ctx.external_ids.rezka_url)
+
+        is_anime = (
+            ctx.content_kind in ("ANIME", "DONGHUA")
+            or bool(ctx.external_ids and (ctx.external_ids.aniliberty_alias or ctx.external_ids.shikimori_id))
+        )
+
+        client = self._require_http_client(cfg)
+        owns = self._owns_http_client(client)
+        try:
+            tasks: list[Any] = []
+            if is_anime and enable_al:
+                tasks.append(self._collect_aniliberty_variants(client, ctx, api_bases))
+            if enable_rezka and (rezka_mirrors or has_saved_rezka):
+                tasks.append(self._collect_hdrezka_variants(client, ctx, rezka_mirrors))
+            if not tasks:
+                return []
+
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            merged: list[StreamVariantDTO] = []
+            seen_ids: set[str] = set()
+            for res in results:
+                if isinstance(res, Exception):
+                    logger.debug("OnlineExtractorsProvider.collect_variants subtask error: %s", res)
+                    continue
+                for v in res:
+                    if v.variant_id not in seen_ids:
+                        seen_ids.add(v.variant_id)
+                        merged.append(v)
+            return merged
+        finally:
+            if owns:
+                await client.aclose()
 
     async def test_connection(
         self,

@@ -155,7 +155,8 @@ def parse_torrent_rss_xml(
                 peers=peers,
                 quality=meta["quality"],
                 resolution_height=meta["resolution_height"],
-                audio_tags=audio_tags[:5],
+                audio_tags=audio_tags[:6],
+                video_codecs=meta.get("video_codecs") or [],
                 is_raw_original=is_raw,
                 season=meta["season"],
                 episode=meta["episode"],
@@ -286,6 +287,74 @@ class TorrentRssProvider(BaseMediaProvider):
             if filtered:
                 items = filtered
         return items[:limit]
+
+    async def collect_variants(self, ctx: Any) -> list[Any]:
+        """Search Torrent RSS / Nyaa RSS and return normalized torrent StreamVariantDTOs."""
+        from app.providers.audio_parser import parse_audio_and_codecs
+        from app.services.metadata_enricher import build_search_query_set
+        from app.services.stream_models import StreamVariantDTO, make_variant_id
+
+        qs = build_search_query_set(
+            {
+                "title": ctx.title,
+                "original_title": ctx.original_title,
+                "romaji_title": ctx.romaji_title,
+                "year": ctx.year,
+                "type": ctx.content_type,
+                "content_kind": ctx.content_kind,
+            },
+            ctx.external_ids,
+            season=ctx.season_number or None,
+            episode=ctx.episode_number or None,
+        )
+        sid = ctx.source_id or "src_torrent_rss"
+        sname = str(ctx.source_config.get("source_name") or self.display_name)
+        items = await self.search_torrents(
+            query=qs.rss_query(),
+            base_url=ctx.source_base_url,
+            config=ctx.source_config,
+            source_id=sid,
+            source_name=sname,
+            limit=25,
+        )
+        variants: list[StreamVariantDTO] = []
+        for tc in items:
+            parsed_audio = parse_audio_and_codecs(
+                tc.title,
+                voices=tc.audio_tags,
+                category=tc.category,
+                preferred=ctx.preferred_voiceovers,
+                default_studio="Оригинал (Японский)" if tc.is_raw_original else "Русская озвучка",
+            )
+            low_t = tc.title.lower()
+            container = "mp4" if ".mp4" in low_t else ("mkv" if ".mkv" in low_t else "unknown")
+            variants.append(
+                StreamVariantDTO(
+                    variant_id=make_variant_id(
+                        "torrent", sid, tc.info_hash or tc.normalized_link() or tc.title
+                    ),
+                    transport="torrent",
+                    source_id=sid,
+                    source_name=sname,
+                    provider_key=self.provider_key,
+                    studio_key=parsed_audio.studio_key,
+                    studio_name=parsed_audio.studio_name,
+                    audio_type=parsed_audio.audio_type,
+                    language=parsed_audio.language,
+                    resolution_height=tc.resolution_height,
+                    quality_label=tc.quality,
+                    video_codecs=tuple(tc.video_codecs) or parsed_audio.video_codecs,
+                    container=container,
+                    magnet_or_link=tc.normalized_link(),
+                    info_hash=tc.info_hash,
+                    file_idx=tc.file_idx,
+                    file_idx_base=0,
+                    seeders=tc.seeders,
+                    size_bytes=tc.size_bytes,
+                    raw_title=tc.title,
+                )
+            )
+        return variants
 
     async def fetch_recent_releases(
         self,

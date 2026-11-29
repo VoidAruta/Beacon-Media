@@ -46,18 +46,29 @@ from app.schemas.tv_v1 import (
 logger = logging.getLogger("beacon.playback")
 
 
-def _clamp_height(requested: int, cap_max_h: str | None) -> int:
-    cap = requested
+def _clamp_height(
+    requested: int,
+    cap_max_h: str | None,
+    *,
+    ui_mode: str = "web_full",
+) -> int:
+    cap = int(requested or 1080)
+    if ui_mode == "senior_tv":
+        cap = min(cap, 1080)
     if cap_max_h:
         try:
             cap = min(cap, int(cap_max_h))
         except ValueError:
             pass
+    if cap <= 360:
+        return 360
     if cap <= 480:
         return 480
     if cap <= 720:
         return 720
-    return 1080
+    if cap <= 1080:
+        return 1080
+    return 2160
 
 
 async def _ordered_voiceovers_for_profile(
@@ -523,7 +534,7 @@ class PlaybackService:
             and int(prof_row["prefer_anime_original_no_subs"] or 0) == 1
         )
 
-        effective_height = _clamp_height(max_height, caps.get("max_h"))
+        effective_height = _clamp_height(max_height, caps.get("max_h"), ui_mode=ui_mode)
         require_tv_compat = (ui_mode == "senior_tv") or (
             "avc" in str(caps.get("codec", "")).lower()
         )

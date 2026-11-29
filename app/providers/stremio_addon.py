@@ -727,6 +727,7 @@ class StremioAddonProvider(BaseMediaProvider):
                     quality=meta["quality"],
                     resolution_height=meta["resolution_height"],
                     audio_tags=meta["audio_tags"],
+                    video_codecs=meta.get("video_codecs") or [],
                     is_raw_original=meta["is_raw_original"],
                     season=meta["season"],
                     episode=meta["episode"],
@@ -735,6 +736,175 @@ class StremioAddonProvider(BaseMediaProvider):
             )
         out.sort(key=lambda c: (c.seeders, c.resolution_height, c.size_bytes), reverse=True)
         return out
+
+    async def collect_variants(
+        self,
+        ctx: PlaybackContextDTO,
+        *,
+        source_name: str | None = None,
+        include_torrents: bool = True,
+    ) -> list[Any]:
+        """Single-pass Stremio /stream query returning BOTH direct HTTP and infoHash torrent StreamVariantDTOs."""
+        from app.providers.audio_parser import (
+            extract_resolution_height as _parse_height,
+            parse_audio_and_codecs,
+            quality_label_for_height,
+        )
+        from app.services.stream_models import StreamVariantDTO, make_variant_id
+
+        manifest_url = (
+            ctx.source_base_url or str(ctx.source_config.get("manifest_url") or "")
+        ).strip()
+        root = normalize_addon_root(manifest_url)
+        if not root:
+            return []
+
+        stremio_type = "movie" if ctx.content_type == "MOVIE" else "series"
+        stremio_id = self._build_stremio_id(ctx)
+        url = f"{root}/stream/{stremio_type}/{quote(stremio_id)}.json"
+
+        client = self._require_http_client(ctx.source_config)
+        owns = self._owns_http_client(client)
+        try:
+            resp = await client.get(url, timeout=6.0)
+            if resp.status_code in (401, 403):
+                raise ProviderError(
+                    f"Stremio addon auth error HTTP {resp.status_code}",
+                    status_code=resp.status_code,
+                    retryable=False,
+                )
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+        except ProviderError:
+            raise
+        except Exception as exc:
+            logger.debug("Stremio collect_variants failed on %s: %s", url, exc)
+            return []
+        finally:
+            if owns:
+                await client.aclose()
+
+        streams = payload.get("streams") or []
+        if not isinstance(streams, list) or not streams:
+            return []
+
+        sid = ctx.source_id or "src_stremio"
+        sname = source_name or str(ctx.source_config.get("source_name") or self.display_name)
+        variants: list[StreamVariantDTO] = []
+
+        # 1. Direct HTTP(S) streams
+        for idx, s in enumerate(streams):
+            if not isinstance(s, dict):
+                continue
+            raw_url = str(s.get("url") or "").strip()
+            if not raw_url.startswith(("http://", "https://")):
+                continue
+            label_txt = " ".join(
+                str(x) for x in (s.get("name") or "", s.get("title") or "", s.get("description") or "")
+            ).strip()
+            if ctx.require_tv_compatible and is_tv_incompatible_release(
+                f"{label_txt} {raw_url}", max_height=ctx.max_height
+            ):
+                continue
+
+            height = _parse_height(label_txt, default=720)
+            parsed_audio = parse_audio_and_codecs(
+                label_txt,
+                preferred=ctx.preferred_voiceovers,
+                default_studio=str(s.get("name") or sname).strip() or "Stremio",
+            )
+            hints = s.get("behaviorHints") or {}
+            headers: dict[str, str] = {"User-Agent": "BeaconMedia/1.0"}
+            proxy_req = (hints.get("proxyHeaders") or {}).get("request")
+            if isinstance(proxy_req, dict):
+                headers.update({str(k): str(v) for k, v in proxy_req.items()})
+
+            raw_subs = s.get("subtitles") or []
+            subtitles: list[dict[str, str]] = []
+            if isinstance(raw_subs, list):
+                for s_idx, sub in enumerate(raw_subs):
+                    if isinstance(sub, dict) and sub.get("url"):
+                        s_url = str(sub["url"]).strip()
+                        subtitles.append(
+                            {
+                                "id": str(sub.get("id") or f"sub_{s_idx}"),
+                                "label": str(sub.get("label") or sub.get("lang") or f"Субтитры {s_idx + 1}"),
+                                "lang": str(sub.get("lang") or "ru"),
+                                "url": s_url,
+                                "format": "srt" if ".srt" in s_url.lower() else "vtt",
+                            }
+                        )
+
+            low_path = raw_url.lower().split("?")[0]
+            container = "mp4" if low_path.endswith(".mp4") else ("mkv" if low_path.endswith(".mkv") else "hls")
+            needs_filter = bool(hints.get("mixedCodecs") or s.get("mixed_codecs"))
+            variants.append(
+                StreamVariantDTO(
+                    variant_id=make_variant_id("http", sid, f"{raw_url}:{idx}"),
+                    transport="http",
+                    source_id=sid,
+                    source_name=sname,
+                    provider_key=self.provider_key,
+                    studio_key=parsed_audio.studio_key,
+                    studio_name=parsed_audio.studio_name,
+                    audio_type=parsed_audio.audio_type,
+                    language=parsed_audio.language,
+                    resolution_height=height,
+                    quality_label=quality_label_for_height(height, is_raw=parsed_audio.is_raw_original),
+                    video_codecs=parsed_audio.video_codecs,
+                    container=container,
+                    stream_url=raw_url,
+                    headers=headers,
+                    raw_title=label_txt[:240],
+                    subtitles=subtitles,
+                    use_proxy=needs_filter,
+                    needs_codec_filter=needs_filter,
+                )
+            )
+
+        # 2. P2P infoHash torrent streams (from the exact same HTTP response!)
+        if include_torrents:
+            torrent_cands = self.parse_torrent_streams(
+                streams, source_id=sid, source_name=sname
+            )
+            for tc in torrent_cands:
+                parsed_audio = parse_audio_and_codecs(
+                    f"{tc.title} {' '.join(tc.audio_tags)}",
+                    voices=tc.audio_tags,
+                    preferred=ctx.preferred_voiceovers,
+                    default_studio="Оригинал" if tc.is_raw_original else "Русская озвучка",
+                )
+                low_t = tc.title.lower()
+                container = "mp4" if ".mp4" in low_t else ("mkv" if ".mkv" in low_t else "unknown")
+                variants.append(
+                    StreamVariantDTO(
+                        variant_id=make_variant_id(
+                            "torrent", sid, f"{tc.info_hash or tc.normalized_link()}:{tc.file_idx}"
+                        ),
+                        transport="torrent",
+                        source_id=sid,
+                        source_name=tc.tracker or sname,
+                        provider_key=self.provider_key,
+                        studio_key=parsed_audio.studio_key,
+                        studio_name=parsed_audio.studio_name,
+                        audio_type=parsed_audio.audio_type,
+                        language=parsed_audio.language,
+                        resolution_height=tc.resolution_height,
+                        quality_label=tc.quality,
+                        video_codecs=tuple(tc.video_codecs) or parsed_audio.video_codecs,
+                        container=container,
+                        magnet_or_link=tc.normalized_link(),
+                        info_hash=tc.info_hash,
+                        file_idx=tc.file_idx,
+                        file_idx_base=0,
+                        seeders=tc.seeders,
+                        size_bytes=tc.size_bytes,
+                        raw_title=tc.title,
+                    )
+                )
+
+        return variants
 
     async def fetch_torrent_candidates(
         self,

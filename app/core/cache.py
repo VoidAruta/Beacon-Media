@@ -10,9 +10,16 @@ from typing import Any
 class TTLLRUCache:
     """Bounded in-memory LRU cache with per-entry TTL for hot catalog & search responses."""
 
-    def __init__(self, max_size: int = 100, ttl_sec: float = 600.0) -> None:
+    def __init__(
+        self,
+        max_size: int = 100,
+        ttl_sec: float = 600.0,
+        *,
+        copy_values: bool = True,
+    ) -> None:
         self.max_size = max(10, int(max_size))
         self.ttl_sec = max(5.0, float(ttl_sec))
+        self.copy_values = bool(copy_values)
         self._store: OrderedDict[str, tuple[float, Any]] = OrderedDict()
         self.hits = 0
         self.misses = 0
@@ -29,14 +36,15 @@ class TTLLRUCache:
             return None
         self._store.move_to_end(key)
         self.hits += 1
-        return copy.deepcopy(payload)
+        return copy.deepcopy(payload) if self.copy_values else payload
 
     def set(self, key: str, value: Any, *, ttl_sec: float | None = None) -> None:
         ttl = self.ttl_sec if ttl_sec is None else max(5.0, float(ttl_sec))
         expires_at = time.monotonic() + ttl
         if key in self._store:
             self._store.move_to_end(key)
-        self._store[key] = (expires_at, copy.deepcopy(value))
+        stored = copy.deepcopy(value) if self.copy_values else value
+        self._store[key] = (expires_at, stored)
         while len(self._store) > self.max_size:
             self._store.popitem(last=False)
 

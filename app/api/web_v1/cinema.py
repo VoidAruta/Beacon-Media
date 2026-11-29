@@ -66,7 +66,7 @@ class CinemaPlaybackResolveRequest(BaseModel):
     episode_id: str = Field(min_length=1, max_length=96)
     studio_name: str | None = None
     audio_type: Literal["DUB", "SUB", "ORIGINAL"] | None = None
-    max_height: int = Field(default=1080, ge=360, le=1080)
+    max_height: int = Field(default=1080, ge=360, le=2160)
     profile_id: str | None = None
 
 

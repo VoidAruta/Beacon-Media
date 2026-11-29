@@ -88,12 +88,11 @@ def parse_jacred_items(
             [
                 str(row.get("quality") or ""),
                 str(row.get("videotype") or ""),
-                " ".join(voices),
             ]
         )
-        meta = parse_torrent_metadata(title, extra_text=extra_blob)
+        meta = parse_torrent_metadata(title, extra_text=extra_blob, voices=voices)
 
-        # Merge explicit JacRed quality and voiceover metadata
+        # Merge explicit JacRed quality metadata
         q_raw = row.get("quality")
         height = meta["resolution_height"]
         quality = meta["quality"]
@@ -109,7 +108,8 @@ def parse_jacred_items(
             elif "720" in qs:
                 height, quality = 720, "720p"
 
-        audio_tags = list(dict.fromkeys([*voices[:3], *meta["audio_tags"]]))[:5]
+        audio_tags = list(meta["audio_tags"])[:6]
+        video_codecs = list(meta.get("video_codecs") or [])
         tracker = str(row.get("tracker") or row.get("Tracker") or source_name).strip()
         pub_at = str(row.get("createTime") or row.get("PublishDate") or "").strip() or None
         year_raw = row.get("relased") or row.get("released") or row.get("year")
@@ -130,6 +130,7 @@ def parse_jacred_items(
                 quality=quality,
                 resolution_height=height,
                 audio_tags=audio_tags,
+                video_codecs=video_codecs,
                 is_raw_original=meta["is_raw_original"],
                 season=meta["season"],
                 episode=meta["episode"],
@@ -198,22 +199,8 @@ class JacRedProvider(BaseMediaProvider):
     async def _fetch_jacred_json(
         self, url: str, cfg: dict[str, Any], timeout: float = 10.0
     ) -> Any:
-        try:
-            return await self._get_json(url, config=cfg, timeout=timeout)
-        except Exception as exc:
-            err_low = str(exc).lower()
-            if "certificate" not in err_low and "ssl" not in err_low and "jacred.xyz" not in url:
-                raise
-            async with httpx.AsyncClient(
-                verify=False,
-                trust_env=True,
-                timeout=timeout,
-                follow_redirects=True,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-            ) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                return resp.json()
+        # Strictly honor configured proxy policy (e.g. 127.0.0.1:34979) and TLS certificate verification
+        return await self._get_json(url, config=cfg, timeout=timeout)
 
     async def search_torrents(
         self,
@@ -224,6 +211,7 @@ class JacRedProvider(BaseMediaProvider):
         kp_id: int | str | None = None,
         year: int | None = None,
         content_type: str | None = None,
+        season: int | None = None,
         base_url: str | None = None,
         config: dict[str, Any] | None = None,
         source_id: str = "src_jacred",
@@ -242,6 +230,7 @@ class JacRedProvider(BaseMediaProvider):
             clean_imdb = raw_imdb if raw_imdb.startswith("tt") else f"tt{raw_imdb}"
         clean_kp = str(kp_id).strip() if kp_id is not None and str(kp_id).strip().isdigit() else ""
         is_series = str(content_type or "").upper() == "SERIES"
+        season_num = int(season) if (is_series and season is not None and int(season) > 0) else None
 
         def _base_ids() -> dict[str, Any]:
             p: dict[str, Any] = {}
@@ -251,12 +240,14 @@ class JacRedProvider(BaseMediaProvider):
                 p["kp"] = clean_kp
             if api_key:
                 p["apikey"] = api_key
+            if season_num is not None:
+                p["season"] = season_num
             return p
 
         param_batches: list[dict[str, Any]] = []
         if q_ru:
             p1 = _base_ids()
-            p1["search"] = q_ru
+            p1["search"] = f"{q_ru} {season_num} сезон" if season_num is not None else q_ru
             p1["title"] = q_ru
             # Omit strict release year for series/doramas so multi-season packs are preserved
             if year and int(year) > 1900 and not is_series:
@@ -265,7 +256,7 @@ class JacRedProvider(BaseMediaProvider):
 
         if q_orig and q_orig.casefold() != q_ru.casefold():
             p2 = _base_ids()
-            p2["search"] = q_orig
+            p2["search"] = f"{q_orig} S{season_num:02d}" if season_num is not None else q_orig
             p2["title_original"] = q_orig
             if year and int(year) > 1900 and not is_series:
                 p2["year"] = int(year)
@@ -344,6 +335,80 @@ class JacRedProvider(BaseMediaProvider):
             reverse=True,
         )
         return final_items[:limit]
+
+    async def collect_variants(self, ctx: Any) -> list[Any]:
+        """Search JacRed and return normalized torrent StreamVariantDTOs."""
+        from app.providers.audio_parser import parse_audio_and_codecs
+        from app.services.metadata_enricher import build_search_query_set
+        from app.services.stream_models import StreamVariantDTO, make_variant_id
+
+        qs = build_search_query_set(
+            {
+                "title": ctx.title,
+                "original_title": ctx.original_title,
+                "romaji_title": ctx.romaji_title,
+                "year": ctx.year,
+                "type": ctx.content_type,
+                "content_kind": ctx.content_kind,
+            },
+            ctx.external_ids,
+            season=ctx.season_number or None,
+            episode=ctx.episode_number or None,
+        )
+        q_ru, q_orig = qs.jacred_queries()
+        sid = ctx.source_id or "src_jacred"
+        sname = str(ctx.source_config.get("source_name") or self.display_name)
+        items = await self.search_torrents(
+            query=q_ru,
+            original_title=q_orig,
+            imdb_id=qs.imdb_id,
+            kp_id=qs.kp_id,
+            year=qs.year,
+            content_type=qs.content_type,
+            season=qs.season,
+            base_url=ctx.source_base_url,
+            config=ctx.source_config,
+            source_id=sid,
+            source_name=sname,
+            limit=25,
+        )
+        variants: list[StreamVariantDTO] = []
+        for tc in items:
+            parsed_audio = parse_audio_and_codecs(
+                tc.title,
+                voices=tc.audio_tags,
+                preferred=ctx.preferred_voiceovers,
+                default_studio="Оригинал" if tc.is_raw_original else "Русская озвучка",
+            )
+            low_t = tc.title.lower()
+            container = "mp4" if ".mp4" in low_t else ("mkv" if ".mkv" in low_t else "unknown")
+            variants.append(
+                StreamVariantDTO(
+                    variant_id=make_variant_id(
+                        "torrent", sid, tc.info_hash or tc.normalized_link() or tc.title
+                    ),
+                    transport="torrent",
+                    source_id=sid,
+                    source_name=f"{sname} ({tc.tracker})" if tc.tracker and tc.tracker != sname else sname,
+                    provider_key=self.provider_key,
+                    studio_key=parsed_audio.studio_key,
+                    studio_name=parsed_audio.studio_name,
+                    audio_type=parsed_audio.audio_type,
+                    language=parsed_audio.language,
+                    resolution_height=tc.resolution_height,
+                    quality_label=tc.quality,
+                    video_codecs=tuple(tc.video_codecs) or parsed_audio.video_codecs,
+                    container=container,
+                    magnet_or_link=tc.normalized_link(),
+                    info_hash=tc.info_hash,
+                    file_idx=tc.file_idx,
+                    file_idx_base=0,
+                    seeders=tc.seeders,
+                    size_bytes=tc.size_bytes,
+                    raw_title=tc.title,
+                )
+            )
+        return variants
 
     async def fetch_recent_releases(
         self,

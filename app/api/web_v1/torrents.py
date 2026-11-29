@@ -217,6 +217,7 @@ async def remux_torrserver_audio_aac(
     request: Request,
     hash: str = Query(..., min_length=8, max_length=128),
     index: int = Query(default=1, ge=1, le=5000),
+    start: float = Query(default=0.0, ge=0.0, le=86400.0),
 ) -> StreamingResponse:
     """On-the-fly FFmpeg remux (copy video, transcode audio AC3/DTS/Opus -> stereo AAC) for browser playback."""
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -244,32 +245,42 @@ async def remux_torrserver_audio_aac(
         creds = f"{quote(client_helper.username, safe='')}:{quote(client_helper.password, safe='')}@"
         src_url = urlunparse((p.scheme, f"{creds}{p.netloc}", p.path, p.params, p.query, p.fragment))
 
-    proc = await asyncio.create_subprocess_exec(
+    ffmpeg_args: list[str] = [
         ffmpeg_bin,
         "-hide_banner",
         "-loglevel",
         "error",
-        "-i",
-        src_url,
-        "-map",
-        "0:v:0?",
-        "-map",
-        "0:a:0?",
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-threads",
-        "2",
-        "-ac",
-        "2",
-        "-b:a",
-        "192k",
-        "-movflags",
-        "frag_keyframe+empty_moov+default_base_moof",
-        "-f",
-        "mp4",
-        "pipe:1",
+    ]
+    if start > 0.5:
+        ffmpeg_args.extend(["-ss", f"{start:.3f}"])
+    ffmpeg_args.extend(
+        [
+            "-i",
+            src_url,
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-threads",
+            "2",
+            "-ac",
+            "2",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]
+    )
+
+    proc = await asyncio.create_subprocess_exec(
+        *ffmpeg_args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )

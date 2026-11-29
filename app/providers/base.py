@@ -91,18 +91,9 @@ def is_tv_incompatible_release(text: str, *, max_height: int = 1080) -> bool:
 
 
 def extract_resolution_height(text: str, default: int = 720) -> int:
-    low = (text or "").lower()
-    if "2160" in low or "4k" in low or "uhd" in low:
-        return 2160
-    if "1080" in low or "fhd" in low or "bdrip" in low:
-        return 1080
-    if "720" in low or "hd" in low:
-        return 720
-    if "480" in low or "sd" in low:
-        return 480
-    if "360" in low:
-        return 360
-    return default
+    from app.providers.audio_parser import extract_resolution_height as _parse_height
+
+    return _parse_height(text, default=default)
 
 
 def has_h264_codec_marker(text: str) -> bool:
@@ -121,23 +112,9 @@ def has_russian_audio_marker(
 
 def is_original_japanese_audio_label(text: str | None) -> bool:
     """Detect Japanese / Original / RAW audio tracks (without forced dubbing)."""
-    low = (text or "").strip().lower()
-    if not low:
-        return False
-    markers = (
-        "оригинал",
-        "original",
-        "orig",
-        "японск",
-        "japanese",
-        "jpn",
-        "raw",
-        "(ja)",
-        "[ja]",
-    )
-    if any(m in low for m in markers):
-        return True
-    return low in ("ja", "jp", "jpn", "raw", "original", "orig")
+    from app.providers.audio_parser import is_original_japanese_audio
+
+    return is_original_japanese_audio(text)
 
 
 def detect_audio_metadata(
@@ -147,49 +124,15 @@ def detect_audio_metadata(
     preferred: list[str] | None = None,
     default_studio: str = "Русская озвучка",
 ) -> tuple[str, str, Literal["DUB", "SUB", "ORIGINAL"]]:
-    low = (text or "").lower()
-    audio_type: Literal["DUB", "SUB", "ORIGINAL"] = "DUB"
-    if is_original_japanese_audio_label(text) and ("sub" not in low and "субтитр" not in low):
-        audio_type = "ORIGINAL"
-    elif "sub" in low or "субтитр" in low:
-        audio_type = "SUB"
-    elif "orig" in low or "оригинал" in low:
-        audio_type = "ORIGINAL"
+    from app.providers.audio_parser import parse_audio_and_codecs
 
-    if preferred and voices:
-        for pref in preferred:
-            pref_low = pref.casefold()
-            for v in voices:
-                v_str = str(v).strip()
-                if pref_low in v_str.casefold():
-                    v_type = audio_type
-                    if is_original_japanese_audio_label(v_str) and "sub" not in v_str.lower() and "субтитр" not in v_str.lower():
-                        v_type = "ORIGINAL"
-                    elif "sub" in v_str.lower() or "субтитр" in v_str.lower():
-                        v_type = "SUB"
-                    return v_str, v_str, v_type
-
-    if voices:
-        studio = str(voices[0]).strip()
-        if studio:
-            v_type = audio_type
-            if is_original_japanese_audio_label(studio) and "sub" not in studio.lower() and "субтитр" not in studio.lower():
-                v_type = "ORIGINAL"
-            elif "sub" in studio.lower() or "субтитр" in studio.lower():
-                v_type = "SUB"
-            return studio, studio, v_type
-
-    if preferred:
-        for pref in preferred:
-            if pref.casefold() in (text or "").casefold():
-                return pref, pref, audio_type
-
-    if audio_type == "ORIGINAL" and default_studio == "Русская озвучка":
-        if any(k in low for k in ("япон", "japan", "jpn", "(ja)", "[ja]", "raw")) or low in ("ja", "jp", "jpn", "raw"):
-            return "Японский (Оригинал)", "Японский (Оригинал)", "ORIGINAL"
-        return "Оригинал", "Оригинал", "ORIGINAL"
-
-    return default_studio, default_studio, audio_type
+    parsed = parse_audio_and_codecs(
+        text,
+        voices=voices,
+        preferred=preferred,
+        default_studio=default_studio,
+    )
+    return parsed.studio_name, parsed.studio_name, parsed.audio_type
 
 
 @dataclass
@@ -445,6 +388,10 @@ class BaseMediaProvider(ABC):
             max_height=ctx.max_height,
             preferred_voiceovers=ctx.preferred_voiceovers or None,
         )
+
+    async def collect_variants(self, ctx: PlaybackContextDTO) -> list[Any]:
+        """Collect all available HTTP/torrent StreamVariantDTO candidates for a title/episode."""
+        return []
 
     async def test_connection(
         self,
