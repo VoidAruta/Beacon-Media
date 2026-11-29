@@ -330,7 +330,7 @@ class AniListCatalogProvider(BaseMediaProvider):
                 except (TypeError, ValueError):
                     pass
 
-        title_id = f"ttl_al_{al_id_int}"
+        title_id = f"ttl_anilist_{al_id_int}"
         episodes_list: list[EpisodeDTO] = []
         anizip_eps = (anizip or {}).get("episodes") if isinstance(anizip, dict) else None
         if not is_movie and isinstance(anizip_eps, dict):

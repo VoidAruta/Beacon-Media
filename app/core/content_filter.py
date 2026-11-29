@@ -13,8 +13,10 @@ DEFAULT_ALLOWED_LANGUAGES: list[str] = ["ru", "en", "ja", "ko", "fr", "de", "es"
 DEFAULT_EXCLUDED_LANGUAGES: list[str] = ["ar", "hi", "fa", "ur", "bn", "ta", "te", "ml", "pa", "gu", "mr"]
 EUROPEAN_LANGUAGE_GROUP: list[str] = ["fr", "de", "es", "it", "pt", "pl", "sv", "da", "no", "nl", "cs"]
 VALID_CATALOG_MODES: tuple[str, ...] = ("playable_only", "smart", "all")
+# Providers that expose real, resolvable stream URLs. Stremio addons are intentionally
+# excluded: an enabled addon alone does not prove a title is actually playable.
 VIDEO_FIRST_PROVIDER_KEYS: frozenset[str] = frozenset(
-    {"online_extractors", "lampac_bridge", "playlist_provider", "stremio_addon", "custom_http"}
+    {"online_extractors", "lampac_bridge", "playlist_provider", "custom_http"}
 )
 
 AVAILABLE_LANGUAGE_OPTIONS: list[dict[str, str]] = [

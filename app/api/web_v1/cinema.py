@@ -214,6 +214,9 @@ def _serialize_title_card(row: Any) -> dict[str, Any]:
         "short_tagline": str(row["short_tagline"]),
         "series_status": str(row["series_status"]),
         "air_day_of_week": row["air_day_of_week"],
+        "next_episode_at": (
+            row["next_episode_at"] if "next_episode_at" in keys and row["next_episode_at"] else None
+        ),
         "poster_url": row["poster_url"],
         "backdrop_url": row["backdrop_url"],
         "playable_status": playable_status,
@@ -847,21 +850,36 @@ async def enqueue_playable_probe(
 async def cinema_calendar(
     request: Request,
     profile_id: str | None = Query(default=None),
+    kinds: str | None = Query(default=None),
 ) -> dict[str, Any]:
     db = request.app.state.db
     pid = await _resolve_profile_id(request, profile_id)
 
+    valid_kinds = {"MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"}
+    wanted_kinds = [
+        k
+        for k in dict.fromkeys(
+            str(k or "").strip().upper() for k in (kinds or "").split(",")
+        )
+        if k in valid_kinds
+    ]
+    kind_sql = ""
+    kind_params: list[Any] = []
+    if wanted_kinds:
+        kind_sql = f" AND t.content_kind IN ({','.join('?' * len(wanted_kinds))})"
+        kind_params = list(wanted_kinds)
+
     ongoing_rows = await db.fetchall(
-        """
+        f"""
         SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
                (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
         FROM titles t
         JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
         LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
-        WHERE t.series_status = 'ONGOING'
+        WHERE t.series_status = 'ONGOING'{kind_sql}
         ORDER BY COALESCE(t.air_day_of_week, 99) ASC, t.rating DESC
         """,
-        (pid,),
+        (pid, *kind_params),
     )
 
     days_map: dict[int, list[dict[str, Any]]] = {d: [] for d in range(1, 8)}
@@ -875,10 +893,11 @@ async def cinema_calendar(
             unscheduled.append(card)
 
     new_ep_rows = await db.fetchall(
-        """
+        f"""
         SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
                e.episode_id AS latest_episode_id, e.season_number AS latest_season,
                e.episode_number AS latest_episode, e.title AS latest_episode_title,
+               e.air_date AS latest_episode_air_date,
                (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
         FROM titles t
         JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
@@ -888,12 +907,12 @@ async def cinema_calendar(
               pts.new_episode_id,
               (SELECT e2.episode_id FROM episodes e2 WHERE e2.title_id = t.title_id ORDER BY e2.season_number DESC, e2.episode_number DESC LIMIT 1)
           )
-        WHERE pts.watch_state = 'NEW_EPISODE_AVAILABLE' OR t.series_status = 'ONGOING'
+        WHERE (pts.watch_state = 'NEW_EPISODE_AVAILABLE' OR t.series_status = 'ONGOING'){kind_sql}
         ORDER BY CASE WHEN pts.watch_state = 'NEW_EPISODE_AVAILABLE' THEN 0 ELSE 1 END,
                  e.updated_at DESC
         LIMIT 12
         """,
-        (pid,),
+        (pid, *kind_params),
     )
     new_episodes = []
     for r in new_ep_rows:
@@ -904,6 +923,7 @@ async def cinema_calendar(
                 "latest_season": int(r["latest_season"]),
                 "latest_episode": int(r["latest_episode"]),
                 "latest_episode_title": str(r["latest_episode_title"]),
+                "latest_episode_air_date": r["latest_episode_air_date"],
                 "is_unseen_new": str(r["watch_state"] or "") == "NEW_EPISODE_AVAILABLE",
             }
         )
@@ -911,6 +931,7 @@ async def cinema_calendar(
 
     return {
         "profile_id": pid,
+        "kinds": wanted_kinds,
         "days": [
             {
                 "day_of_week": d,

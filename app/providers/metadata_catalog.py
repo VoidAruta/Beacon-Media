@@ -41,6 +41,8 @@ _MULTISPACE_RE = re.compile(r"\s+")
 TMDB_IMAGE_POSTER_BASE = "https://image.tmdb.org/t/p/w500"
 TMDB_IMAGE_BACKDROP_BASE = "https://image.tmdb.org/t/p/w780"
 SHIKIMORI_BASE_SITE = "https://shikimori.io"
+# ARM64 RSS guard: never materialize an unbounded episode list for a single TMDB card.
+TMDB_MAX_EPISODES_PER_TITLE = 400
 
 TMDB_GENRE_TOPIC_MAP: dict[int, tuple[str, str]] = {
     9648: ("TOPIC", "DETECTIVE_MYSTERY"),
@@ -718,22 +720,55 @@ class TmdbCatalogProvider(BaseMediaProvider):
                 )
             )
         else:
-            last_ep = data.get("last_episode_to_air") or {}
-            s_num = int(last_ep.get("season_number") or 1)
-            e_cnt = max(1, min(int(last_ep.get("episode_number") or 1), 24))
-            for ep_n in range(1, e_cnt + 1):
-                episodes.append(
-                    EpisodeDTO(
-                        episode_id=f"ep_{title_id}_s{s_num:02d}_e{ep_n:02d}",
-                        season_number=s_num,
-                        episode_number=ep_n,
-                        title=f"Серия {ep_n}",
-                        subtitle=None,
-                        duration_sec=duration_min * 60,
-                        external_episode_id=f"tmdb:{media_type}:{tmdb_id}:{s_num}:{ep_n}",
-                        available_audio=list(default_audio_tracks),
+            # Multi-season: materialize every real season (season_number >= 1) from TMDB detail
+            seasons_raw = data.get("seasons") if isinstance(data.get("seasons"), list) else []
+            generated = 0
+            for season in seasons_raw:
+                if not isinstance(season, dict):
+                    continue
+                try:
+                    s_num = int(season.get("season_number") or 0)
+                    ep_total = int(season.get("episode_count") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if s_num < 1 or ep_total <= 0:
+                    continue
+                for ep_n in range(1, ep_total + 1):
+                    if generated >= TMDB_MAX_EPISODES_PER_TITLE:
+                        break
+                    episodes.append(
+                        EpisodeDTO(
+                            episode_id=f"ep_{title_id}_s{s_num:02d}_e{ep_n:02d}",
+                            season_number=s_num,
+                            episode_number=ep_n,
+                            title=f"Серия {ep_n}",
+                            subtitle=None,
+                            duration_sec=duration_min * 60,
+                            external_episode_id=f"tmdb:{media_type}:{tmdb_id}:{s_num}:{ep_n}",
+                            available_audio=list(default_audio_tracks),
+                        )
                     )
-                )
+                    generated += 1
+                if generated >= TMDB_MAX_EPISODES_PER_TITLE:
+                    break
+            if not episodes:
+                # Fallback for listings without a seasons array: infer from last_episode_to_air
+                last_ep = data.get("last_episode_to_air") or {}
+                s_num = int(last_ep.get("season_number") or 1)
+                e_cnt = max(1, min(int(last_ep.get("episode_number") or 1), 24))
+                for ep_n in range(1, e_cnt + 1):
+                    episodes.append(
+                        EpisodeDTO(
+                            episode_id=f"ep_{title_id}_s{s_num:02d}_e{ep_n:02d}",
+                            season_number=s_num,
+                            episode_number=ep_n,
+                            title=f"Серия {ep_n}",
+                            subtitle=None,
+                            duration_sec=duration_min * 60,
+                            external_episode_id=f"tmdb:{media_type}:{tmdb_id}:{s_num}:{ep_n}",
+                            available_audio=list(default_audio_tracks),
+                        )
+                    )
 
         return MediaTitleDTO(
             title_id=title_id,
@@ -1128,7 +1163,8 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
         is_movie = raw_kind == "movie"
         title_ru = str(item.get("russian") or "").strip()
         romaji = str(item.get("name") or "").strip()
-        display_title = title_ru or romaji or f"Anime #{shiki_id}"
+        english = str(item.get("english") or "").strip()
+        display_title = title_ru or romaji or english or f"Anime #{shiki_id}"
 
         release_date_raw = item.get("aired_on") or item.get("released_on")
         release_date_str = str(release_date_raw).strip() if release_date_raw else None
@@ -1227,7 +1263,7 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
             type="MOVIE" if is_movie else "SERIES",
             content_kind=content_kind,
             title=display_title,
-            original_title=romaji or None,
+            original_title=english or romaji or None,
             romaji_title=romaji or None,
             year=year,
             duration_minutes=duration_min,

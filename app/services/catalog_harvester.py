@@ -310,7 +310,7 @@ class CatalogHarvester:
         return 0
 
     async def _probe_playable_title(self, title_id: str) -> str:
-        """Silently verify whether a title has a playable stream on enabled extractors/addons."""
+        """Silently verify a real stream on enabled extractors/bridges (no fake 'verified' from mere addon presence)."""
         row = await self.db.fetchone(
             """
             SELECT t.*,
@@ -381,10 +381,7 @@ class CatalogHarvester:
                         break
                 except Exception:
                     continue
-            elif pkey in ("stremio_addon", "lampac_bridge") and ext_ids and ext_ids.imdb_id:
-                found_playable = True
-                break
-            elif pkey == "playlist_provider":
+            elif pkey == "lampac_bridge" and ext_ids and ext_ids.imdb_id:
                 found_playable = True
                 break
 

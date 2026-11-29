@@ -191,6 +191,8 @@ class MatchOverrideRequest(BaseModel):
     source: Literal["aniliberty", "hdrezka", "reset"]
     external_key: str | None = Field(default=None, max_length=600)
     label: str | None = Field(default=None, max_length=240)
+    imdb_id: str | None = Field(default=None, max_length=32)
+    tmdb_id: int | None = Field(default=None, ge=0)
 
 
 class MetadataSyncRequest(BaseModel):
@@ -2613,6 +2615,8 @@ async def get_title_match_candidates(title_id: str, request: Request) -> dict[st
             "confidence": ext.get("match_confidence"),
             "aniliberty_alias": ext.get("aniliberty_alias"),
             "rezka_url": ext.get("rezka_url"),
+            "imdb_id": ext.get("imdb_id"),
+            "tmdb_id": ext.get("tmdb_id"),
         },
         "candidates": candidates,
     }
@@ -2649,31 +2653,40 @@ async def override_title_match(
             "match_label": None,
             "match_confidence": None,
         }
-    elif body.source == "aniliberty":
-        alias = str(body.external_key or "").strip()
-        if not alias:
-            raise ApiError(400, "INVALID_EXTERNAL_KEY", "Укажите alias релиза AniLiberty")
-        ext_payload = {
-            "aniliberty_alias": alias,
-            "rezka_url": None,
-            "match_source": "aniliberty",
-            "match_label": (body.label or alias).strip()[:240],
-            "match_confidence": 1.0,
-        }
     else:
-        rezka_raw = str(body.external_key or "").strip()
-        if not rezka_raw:
-            raise ApiError(400, "INVALID_EXTERNAL_KEY", "Укажите URL страницы HDRezka")
-        valid_rezka = _validate_source_url(
-            rezka_raw, "online_extractors", allow_private_global=allow_priv
-        )
-        ext_payload = {
-            "rezka_url": valid_rezka,
-            "aniliberty_alias": None,
-            "match_source": "hdrezka",
-            "match_label": (body.label or valid_rezka).strip()[:240],
-            "match_confidence": 1.0,
-        }
+        # Independent overrides: keep the previously saved binding of the other provider
+        # instead of nulling it, so aniliberty_alias and rezka_url can coexist.
+        current_ext = ext_to_dict(await get_title_external_ids(db, tid))
+        if body.source == "aniliberty":
+            alias = str(body.external_key or "").strip()
+            if not alias:
+                raise ApiError(400, "INVALID_EXTERNAL_KEY", "Укажите alias релиза AniLiberty")
+            ext_payload = {
+                "aniliberty_alias": alias,
+                "rezka_url": current_ext.get("rezka_url") or None,
+                "match_source": "aniliberty",
+                "match_label": (body.label or alias).strip()[:240],
+                "match_confidence": 1.0,
+            }
+        else:
+            rezka_raw = str(body.external_key or "").strip()
+            if not rezka_raw:
+                raise ApiError(400, "INVALID_EXTERNAL_KEY", "Укажите URL страницы HDRezka")
+            valid_rezka = _validate_source_url(
+                rezka_raw, "online_extractors", allow_private_global=allow_priv
+            )
+            ext_payload = {
+                "rezka_url": valid_rezka,
+                "aniliberty_alias": current_ext.get("aniliberty_alias") or None,
+                "match_source": "hdrezka",
+                "match_label": (body.label or valid_rezka).strip()[:240],
+                "match_confidence": 1.0,
+            }
+        imdb_clean = str(body.imdb_id or "").strip()
+        if imdb_clean:
+            ext_payload["imdb_id"] = imdb_clean
+        if body.tmdb_id is not None and int(body.tmdb_id) > 0:
+            ext_payload["tmdb_id"] = int(body.tmdb_id)
 
     await upsert_title_external_ids(
         db,

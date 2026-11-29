@@ -89,6 +89,30 @@ async def search_local_fts_ids(
         return []
 
 
+def _escape_like_pattern(text: str) -> str:
+    """Escape SQL LIKE wildcards so arbitrary user text is matched literally."""
+    return str(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def search_local_like_ids(
+    db: Database, query: str, *, limit: int = 100
+) -> list[str]:
+    """Bounded SQLite substring lookup (no full-table Python dump into RAM)."""
+    cleaned = str(query or "").strip()
+    if len(cleaned) < 2:
+        return []
+    pattern = f"%{_escape_like_pattern(cleaned.casefold())}%"
+    try:
+        rows = await db.fetchall(
+            "SELECT title_id FROM titles WHERE search_text LIKE ? ESCAPE '\\' LIMIT ?",
+            (pattern, max(1, min(int(limit), 250))),
+        )
+        return [str(r["title_id"]) for r in rows]
+    except Exception as exc:
+        logger.debug("LIKE search fallback failed for '%s': %s", query, exc)
+        return []
+
+
 def _parse_json_dict(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
@@ -239,6 +263,7 @@ def _row_to_dto_summary(row: dict[str, Any], ext_row: dict[str, Any] | None) -> 
         cast_text=str(row.get("cast_text") or ""),
         series_status=str(row.get("series_status") or "COMPLETED"),  # type: ignore[arg-type]
         air_day_of_week=row.get("air_day_of_week"),
+        next_episode_at=row.get("next_episode_at"),
         poster_source_url=row.get("poster_url"),
         backdrop_source_url=row.get("backdrop_url"),
         external_ids=ext,
@@ -374,63 +399,45 @@ def serialize_federated_card(
     }
 
 
-async def _load_sqlite_overlays(
+_OVERLAY_MAX_IDS = 600
+_OVERLAY_CHUNK_SIZE = 300
+_SQLITE_SEED_MAX_ROWS = 400
+
+
+def _chunked_ids(ids: list[str], size: int = _OVERLAY_CHUNK_SIZE) -> list[list[str]]:
+    return [ids[i : i + size] for i in range(0, len(ids), size)]
+
+
+def _dedupe_ids(raw_values: Any, *, limit: int = _OVERLAY_MAX_IDS) -> list[str]:
+    """Ordered de-duplication with a hard ARM64-friendly cap."""
+    out: list[str] = []
+    seen: set[str] = set()
+    if not raw_values:
+        return out
+    for raw in raw_values:
+        val = str(raw or "").strip()
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append(val)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _sql_placeholders(count: int) -> str:
+    return ",".join("?" * count)
+
+
+async def _load_profile_filters(
     db: Database, profile_id: str | None
-) -> tuple[
-    dict[str, dict[str, Any]],
-    dict[str, str],
-    dict[str, int],
-    set[str],
-    set[str],
-]:
-    """Load local persisted titles, match-key index, cached counts, hidden IDs and stop flags."""
-    if profile_id:
-        title_rows = await db.fetchall(
-            """
-            SELECT t.*, s.provider_key, s.name AS source_name,
-                   pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
-                   (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
-            FROM titles t
-            JOIN sources s ON s.source_id = t.source_id
-            LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
-            WHERE s.enabled = 1
-            """,
-            (profile_id,),
-        )
-    else:
-        title_rows = await db.fetchall(
-            """
-            SELECT t.*, s.provider_key, s.name AS source_name,
-                   NULL AS watch_state, NULL AS web_list_status, NULL AS current_episode_id, NULL AS new_episode_id,
-                   (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
-            FROM titles t
-            JOIN sources s ON s.source_id = t.source_id
-            WHERE s.enabled = 1
-            """
-        )
-
-    ext_rows = await db.fetchall("SELECT * FROM title_external_ids")
-    ext_by_tid = {str(r["title_id"]): dict(r) for r in ext_rows}
-
-    stop_rows = await db.fetchall(
-        "SELECT title_id, tag_code FROM title_tags WHERE tag_type = 'STOP_FLAG'"
-    )
-    stops_by_title: dict[str, set[str]] = {}
-    for sr in stop_rows:
-        stops_by_title.setdefault(str(sr["title_id"]), set()).add(str(sr["tag_code"]))
-
-    cached_by_title: dict[str, int] = {}
-    try:
-        cache_rows = await db.fetchall(
-            "SELECT title_id, COUNT(*) AS cnt FROM cached_episodes WHERE status = 'READY' GROUP BY title_id"
-        )
-        for cr in cache_rows:
-            cached_by_title[str(cr["title_id"])] = int(cr["cnt"])
-    except Exception:
-        cached_by_title = {}
-
+) -> tuple[set[str], set[str]]:
+    """Load profile-scoped hidden title IDs and stop-filter codes (small, profile-bound tables)."""
     hidden_ids: set[str] = set()
-    if profile_id:
+    profile_stops: set[str] = set()
+    if not profile_id:
+        return hidden_ids, profile_stops
+    try:
         hid_rows = await db.fetchall(
             """
             SELECT title_id FROM profile_title_state
@@ -439,26 +446,254 @@ async def _load_sqlite_overlays(
             (profile_id,),
         )
         hidden_ids = {str(r["title_id"]) for r in hid_rows}
-
-    sqlite_by_tid: dict[str, dict[str, Any]] = {}
-    key_to_tid: dict[str, str] = {}
-    for raw in title_rows:
-        row = dict(raw)
-        tid = str(row["title_id"])
-        row["_ext"] = ext_by_tid.get(tid)
-        row["_stop_flags"] = stops_by_title.get(tid, set())
-        sqlite_by_tid[tid] = row
-        dto = _row_to_dto_summary(row, row["_ext"])
-        for mk in _extract_match_keys(dto):
-            key_to_tid.setdefault(mk, tid)
-
-    profile_stops: set[str] = set()
-    if profile_id:
+    except Exception:
+        hidden_ids = set()
+    try:
         ps_rows = await db.fetchall(
             "SELECT filter_code FROM profile_stop_filters WHERE profile_id = ?",
             (profile_id,),
         )
         profile_stops = {str(r["filter_code"]) for r in ps_rows}
+    except Exception:
+        profile_stops = set()
+    return hidden_ids, profile_stops
+
+
+def _sqlite_seed_order_clause(sort: str) -> str:
+    if sort == "rating":
+        return "t.rating DESC, t.year DESC, t.title ASC"
+    if sort == "new":
+        return (
+            "CASE WHEN t.year >= 2010 THEN 0 ELSE 1 END ASC, "
+            "t.year DESC, t.rating DESC, t.title ASC"
+        )
+    return (
+        "CASE WHEN t.year >= 2010 THEN 0 ELSE 1 END ASC, "
+        "CASE WHEN t.playable_status = 'verified' THEN 0 ELSE 1 END ASC, "
+        "t.rating DESC, t.year DESC, t.title ASC"
+    )
+
+
+def _sqlite_seed_where(
+    content_kind: str | None,
+    profile_id: str | None,
+) -> tuple[str, list[Any]]:
+    where_sql = ""
+    params: list[Any] = []
+    if content_kind:
+        where_sql += " AND t.content_kind = ?"
+        params.append(content_kind)
+    if profile_id:
+        where_sql += (
+            " AND NOT EXISTS (SELECT 1 FROM profile_title_state pts"
+            " WHERE pts.profile_id = ? AND pts.title_id = t.title_id"
+            " AND pts.watch_state IN ('DROPPED', 'HIDDEN'))"
+            " AND NOT EXISTS (SELECT 1 FROM title_tags tt"
+            " JOIN profile_stop_filters psf"
+            " ON psf.filter_code = tt.tag_code AND psf.profile_id = ?"
+            " WHERE tt.title_id = t.title_id AND tt.tag_type = 'STOP_FLAG')"
+        )
+        params.extend([profile_id, profile_id])
+    return where_sql, params
+
+
+async def _select_sqlite_seed_ids(
+    db: Database,
+    *,
+    content_kind: str | None = None,
+    profile_id: str | None = None,
+    sort: str = "new",
+    offset: int = 0,
+    limit: int = 120,
+) -> list[str]:
+    """Return only the bounded page-sized slice of local title IDs (never the whole table)."""
+    capped_limit = max(1, min(int(limit), _SQLITE_SEED_MAX_ROWS))
+    capped_offset = max(0, int(offset))
+    where_sql, params = _sqlite_seed_where(content_kind, profile_id)
+    params.extend([capped_limit, capped_offset])
+    try:
+        rows = await db.fetchall(
+            f"""
+            SELECT t.title_id
+            FROM titles t
+            JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
+            WHERE 1 = 1{where_sql}
+            ORDER BY {_sqlite_seed_order_clause(sort)}
+            LIMIT ? OFFSET ?
+            """,
+            params,
+        )
+    except Exception as exc:
+        logger.debug("SQLite seed ID selection failed: %s", exc)
+        return []
+    return [str(r["title_id"]) for r in rows]
+
+
+async def _count_sqlite_titles(
+    db: Database,
+    *,
+    content_kind: str | None = None,
+    profile_id: str | None = None,
+) -> int:
+    where_sql, params = _sqlite_seed_where(content_kind, profile_id)
+    try:
+        row = await db.fetchone(
+            f"""
+            SELECT COUNT(*) AS cnt
+            FROM titles t
+            JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
+            WHERE 1 = 1{where_sql}
+            """,
+            params,
+        )
+        return int(row["cnt"]) if row is not None else 0
+    except Exception as exc:
+        logger.debug("SQLite title count failed: %s", exc)
+        return 0
+
+
+async def _load_sqlite_overlays(
+    db: Database,
+    profile_id: str | None,
+    *,
+    title_ids: list[str] | None = None,
+    external_ids: list[str] | None = None,
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, str],
+    dict[str, int],
+    set[str],
+    set[str],
+]:
+    """Load local persisted overlays for the current page only.
+
+    All lookups are bounded `WHERE ... IN (...)` queries over an explicit ID set, so the
+    `titles`, `title_external_ids` and `title_tags` tables are never fully dumped into RAM.
+    """
+    hidden_ids, profile_stops = await _load_profile_filters(db, profile_id)
+
+    wanted = _dedupe_ids(title_ids)
+    ext_wanted = _dedupe_ids(external_ids)
+
+    if ext_wanted:
+        for chunk in _chunked_ids(ext_wanted):
+            try:
+                ext_rows = await db.fetchall(
+                    f"""
+                    SELECT t.title_id
+                    FROM titles t
+                    JOIN sources s ON s.source_id = t.source_id
+                    WHERE s.enabled = 1 AND t.external_id IN ({_sql_placeholders(len(chunk))})
+                    """,
+                    chunk,
+                )
+            except Exception as exc:
+                logger.debug("SQLite external-id overlay lookup failed: %s", exc)
+                break
+            for r in ext_rows:
+                tid = str(r["title_id"])
+                if tid not in wanted:
+                    if len(wanted) >= _OVERLAY_MAX_IDS:
+                        break
+                    wanted.append(tid)
+
+    if not wanted:
+        return {}, {}, {}, hidden_ids, profile_stops
+
+    sqlite_by_tid: dict[str, dict[str, Any]] = {}
+    for chunk in _chunked_ids(wanted):
+        try:
+            if profile_id:
+                title_rows = await db.fetchall(
+                    f"""
+                    SELECT t.*, s.provider_key, s.name AS source_name,
+                           pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
+                           (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
+                    FROM titles t
+                    JOIN sources s ON s.source_id = t.source_id
+                    LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
+                    WHERE s.enabled = 1 AND t.title_id IN ({_sql_placeholders(len(chunk))})
+                    """,
+                    (profile_id, *chunk),
+                )
+            else:
+                title_rows = await db.fetchall(
+                    f"""
+                    SELECT t.*, s.provider_key, s.name AS source_name,
+                           NULL AS watch_state, NULL AS web_list_status,
+                           NULL AS current_episode_id, NULL AS new_episode_id,
+                           (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
+                    FROM titles t
+                    JOIN sources s ON s.source_id = t.source_id
+                    WHERE s.enabled = 1 AND t.title_id IN ({_sql_placeholders(len(chunk))})
+                    """,
+                    chunk,
+                )
+        except Exception as exc:
+            logger.debug("SQLite title overlay lookup failed: %s", exc)
+            continue
+        for raw in title_rows:
+            row = dict(raw)
+            sqlite_by_tid[str(row["title_id"])] = row
+
+    if not sqlite_by_tid:
+        return {}, {}, {}, hidden_ids, profile_stops
+
+    loaded_ids = list(sqlite_by_tid.keys())
+
+    ext_by_tid: dict[str, dict[str, Any]] = {}
+    for chunk in _chunked_ids(loaded_ids):
+        try:
+            ext_rows = await db.fetchall(
+                f"SELECT * FROM title_external_ids WHERE title_id IN ({_sql_placeholders(len(chunk))})",
+                chunk,
+            )
+        except Exception as exc:
+            logger.debug("SQLite external-ids overlay lookup failed: %s", exc)
+            continue
+        for r in ext_rows:
+            ext_by_tid[str(r["title_id"])] = dict(r)
+
+    stops_by_title: dict[str, set[str]] = {}
+    for chunk in _chunked_ids(loaded_ids):
+        try:
+            stop_rows = await db.fetchall(
+                f"""
+                SELECT title_id, tag_code FROM title_tags
+                WHERE tag_type = 'STOP_FLAG' AND title_id IN ({_sql_placeholders(len(chunk))})
+                """,
+                chunk,
+            )
+        except Exception as exc:
+            logger.debug("SQLite stop-flag overlay lookup failed: %s", exc)
+            continue
+        for sr in stop_rows:
+            stops_by_title.setdefault(str(sr["title_id"]), set()).add(str(sr["tag_code"]))
+
+    cached_by_title: dict[str, int] = {}
+    for chunk in _chunked_ids(loaded_ids):
+        try:
+            cache_rows = await db.fetchall(
+                f"""
+                SELECT title_id, COUNT(*) AS cnt FROM cached_episodes
+                WHERE status = 'READY' AND title_id IN ({_sql_placeholders(len(chunk))})
+                GROUP BY title_id
+                """,
+                chunk,
+            )
+        except Exception:
+            cached_by_title = {}
+            break
+        for cr in cache_rows:
+            cached_by_title[str(cr["title_id"])] = int(cr["cnt"])
+
+    key_to_tid: dict[str, str] = {}
+    for tid, row in sqlite_by_tid.items():
+        row["_ext"] = ext_by_tid.get(tid)
+        row["_stop_flags"] = stops_by_title.get(tid, set())
+        dto = _row_to_dto_summary(row, row["_ext"])
+        for mk in _extract_match_keys(dto):
+            key_to_tid.setdefault(mk, tid)
 
     return sqlite_by_tid, key_to_tid, cached_by_title, hidden_ids, profile_stops
 
@@ -634,12 +869,44 @@ def _merge_provider_batches(
     return serialized
 
 
+def _source_roles(src: dict[str, Any]) -> set[str]:
+    """Parse `sources.roles_json` into a normalized role set (safe for legacy rows)."""
+    raw = src.get("roles_json")
+    if isinstance(raw, (list, tuple, set)):
+        return {str(r).strip().lower() for r in raw if str(r).strip()}
+    if not raw:
+        return set()
+    try:
+        parsed = json.loads(str(raw))
+    except Exception:
+        return set()
+    if isinstance(parsed, list):
+        return {str(r).strip().lower() for r in parsed if str(r).strip()}
+    return set()
+
+
+def _stremio_addon_supports_catalog(src: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    """Stream-only Stremio addons must never be asked for catalogs."""
+    flag = cfg.get("enable_catalog")
+    if flag is not None:
+        if isinstance(flag, str):
+            if flag.strip().lower() in ("false", "0", "no", "off", "disabled"):
+                return False
+        elif not bool(flag):
+            return False
+    roles = _source_roles(src)
+    if roles:
+        return "catalog" in roles
+    return bool(cfg.get("has_catalog"))
+
+
 def _select_active_sources(
     src_rows: list[Any],
     registry: ProviderRegistry,
     *,
     content_kinds: set[str] | None,
     allow_network_providers: bool,
+    for_catalog: bool = False,
 ) -> list[tuple[dict[str, Any], Any, dict[str, Any], list[str]]]:
     selected: list[tuple[dict[str, Any], Any, dict[str, Any], list[str]]] = []
     default_built_ins = {
@@ -668,6 +935,10 @@ def _select_active_sources(
         src_kinds = _parse_json_list(src["content_kinds_json"])
 
         if content_kinds is not None and src_kinds and not (content_kinds & set(src_kinds)):
+            continue
+
+        # Catalog browse must not spam stream-only Stremio addons (PenguPlay/WebStreamr/YaStream…)
+        if for_catalog and pkey == "stremio_addon" and not _stremio_addon_supports_catalog(src, cfg):
             continue
 
         if pkey == "online_extractors" and content_kinds is not None and "ANIME" not in content_kinds:
@@ -749,41 +1020,13 @@ async def federated_search_titles(
         return {"items": [], "providers_queried": 0, "provider_statuses": [], "total": 0, "source_mode": mode}
 
     wanted_set = {k.upper() for k in content_kinds} if content_kinds else None
-    sqlite_by_tid, key_to_tid, cached_by_title, hidden_ids, profile_stops = (
-        await _load_sqlite_overlays(db, profile_id)
-    )
-
-    # Tier 2: Instant FTS5 full-text search (< 5ms on 10k+ cards) with substring fallback
-    fts_ids = await search_local_fts_ids(db, cleaned, limit=max(limit * 2, 80))
     norm_q = cleaned.casefold()
-    sqlite_matches: list[dict[str, Any]] = []
-    seen_local: set[str] = set()
 
-    for tid in fts_ids:
-        sr = sqlite_by_tid.get(tid)
-        if sr is None:
-            continue
-        if wanted_set is not None and str(sr["content_kind"]) not in wanted_set:
-            continue
-        if tid in hidden_ids:
-            continue
-        if profile_stops and (sr.get("_stop_flags", set()) & profile_stops):
-            continue
-        seen_local.add(tid)
-        sqlite_matches.append(sr)
-
-    for tid, sr in sqlite_by_tid.items():
-        if tid in seen_local:
-            continue
-        if wanted_set is not None and str(sr["content_kind"]) not in wanted_set:
-            continue
-        if tid in hidden_ids:
-            continue
-        if profile_stops and (sr.get("_stop_flags", set()) & profile_stops):
-            continue
-        if norm_q in str(sr.get("search_text") or "").casefold():
-            seen_local.add(tid)
-            sqlite_matches.append(sr)
+    # Tier 2: instant local ID lookup — FTS5 ranking first, then bounded LIKE fallback.
+    # Only IDs are fetched here; full row overlays are loaded later for this page only.
+    fts_ids = await search_local_fts_ids(db, cleaned, limit=max(limit * 2, 80))
+    like_ids = await search_local_like_ids(db, cleaned, limit=max(limit * 2, 80))
+    local_id_order = _dedupe_ids([*fts_ids, *like_ids])
 
     active: list[tuple[dict[str, Any], Any, dict[str, Any], list[str]]] = []
     provider_batches: list[tuple[dict[str, Any], list[MediaTitleDTO]]] = []
@@ -860,10 +1103,37 @@ async def federated_search_titles(
                     }
                 )
 
-        if persist_to_db and provider_batches:
-            await _persist_live_batches_to_sqlite(
-                db, provider_batches, db_path=db_path, max_db_size_mb=max_db_size_mb
-            )
+    provider_external_ids = [
+        dto.external_id for _src, items in provider_batches for dto in items if dto.external_id
+    ]
+
+    # Bounded overlays: only the IDs found locally + external IDs of this page's live cards.
+    sqlite_by_tid, key_to_tid, cached_by_title, hidden_ids, profile_stops = (
+        await _load_sqlite_overlays(
+            db,
+            profile_id,
+            title_ids=local_id_order,
+            external_ids=provider_external_ids,
+        )
+    )
+
+    sqlite_matches: list[dict[str, Any]] = []
+    for tid in local_id_order:
+        sr = sqlite_by_tid.get(tid)
+        if sr is None:
+            continue
+        if wanted_set is not None and str(sr["content_kind"]) not in wanted_set:
+            continue
+        if tid in hidden_ids:
+            continue
+        if profile_stops and (sr.get("_stop_flags", set()) & profile_stops):
+            continue
+        sqlite_matches.append(sr)
+
+    if mode != "local" and persist_to_db and provider_batches:
+        await _persist_live_batches_to_sqlite(
+            db, provider_batches, db_path=db_path, max_db_size_mb=max_db_size_mb
+        )
 
     merged = _merge_provider_batches(
         provider_batches,
@@ -989,9 +1259,32 @@ async def federated_fetch_catalog_page(
     if mode not in ("hybrid", "local", "remote"):
         mode = "hybrid"
 
-    sqlite_by_tid, key_to_tid, cached_by_title, hidden_ids, profile_stops = (
-        await _load_sqlite_overlays(db, profile_id)
+    offset = (req_page - 1) * limit
+    # Bounded local seed window: page-sized, never the whole titles table.
+    seed_limit = min(_SQLITE_SEED_MAX_ROWS, max(limit * 4, offset + limit))
+    seed_kind = None if wanted_set is None else next(iter(wanted_set))
+    sqlite_total = await _count_sqlite_titles(
+        db, content_kind=seed_kind, profile_id=profile_id
     )
+    sqlite_ids: list[str] = []
+    if mode == "local":
+        sqlite_ids = await _select_sqlite_seed_ids(
+            db,
+            content_kind=seed_kind,
+            profile_id=profile_id,
+            sort=sort,
+            offset=offset,
+            limit=limit,
+        )
+    elif req_page == 1:
+        sqlite_ids = await _select_sqlite_seed_ids(
+            db,
+            content_kind=seed_kind,
+            profile_id=profile_id,
+            sort=sort,
+            offset=0,
+            limit=seed_limit,
+        )
 
     active: list[tuple[dict[str, Any], Any, dict[str, Any], list[str]]] = []
     provider_batches: list[tuple[dict[str, Any], list[MediaTitleDTO]]] = []
@@ -1011,6 +1304,7 @@ async def federated_fetch_catalog_page(
             registry,
             content_kinds=wanted_set,
             allow_network_providers=allow_network_providers,
+            for_catalog=True,
         )
         content_filter = await get_harvester_content_filter(db)
         tasks = []
@@ -1068,14 +1362,36 @@ async def federated_fetch_catalog_page(
                 db, provider_batches, db_path=db_path, max_db_size_mb=max_db_size_mb
             )
 
-    # Always include Tier-2 SQLite cards in local mode, on page 1, or when local library is populated
+    # Include Tier-2 SQLite cards in local mode, on page 1, or when the local library is populated
+    include_sqlite_seed = (
+        mode == "local" or req_page == 1 or not active or sqlite_total >= limit
+    )
+    if include_sqlite_seed and not sqlite_ids:
+        sqlite_ids = await _select_sqlite_seed_ids(
+            db,
+            content_kind=seed_kind,
+            profile_id=profile_id,
+            sort=sort,
+            offset=0,
+            limit=seed_limit,
+        )
+
+    provider_external_ids = [
+        dto.external_id for _src, items in provider_batches for dto in items if dto.external_id
+    ]
+
+    sqlite_by_tid, key_to_tid, cached_by_title, hidden_ids, profile_stops = (
+        await _load_sqlite_overlays(
+            db,
+            profile_id,
+            title_ids=sqlite_ids,
+            external_ids=provider_external_ids,
+        )
+    )
+
     sqlite_seed: list[dict[str, Any]] | None = None
-    if mode == "local" or req_page == 1 or not active or len(sqlite_by_tid) >= limit:
-        sqlite_seed = [
-            sr
-            for sr in sqlite_by_tid.values()
-            if (wanted_set is None or str(sr["content_kind"]) in wanted_set)
-        ]
+    if include_sqlite_seed:
+        sqlite_seed = [sqlite_by_tid[tid] for tid in sqlite_ids if tid in sqlite_by_tid]
 
     merged = _merge_provider_batches(
         provider_batches,
@@ -1167,8 +1483,12 @@ async def federated_fetch_catalog_page(
         c.pop("_short_description", None)
 
     has_remote_more = any(cnt >= min(per_provider_cap, 8) for cnt in raw_batch_counts)
-    offset = (req_page - 1) * limit
-    if len(visible) > offset:
+    if mode == "local":
+        # The seed window is already offset-limited in SQL, so no double slicing here.
+        page_items = visible[:limit]
+        has_more = (offset + len(page_items)) < sqlite_total
+        total_est = sqlite_total
+    elif len(visible) > offset:
         page_items = visible[offset : offset + limit]
         has_more = (offset + limit) < len(visible) or has_remote_more
         total_est = max(len(visible), offset + len(page_items) + (limit if has_more else 0))
