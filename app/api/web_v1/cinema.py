@@ -46,13 +46,13 @@ VALID_KINDS = {"ALL", "MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"}
 VALID_LIST_STATUSES = {"NONE", "WATCHING", "PLANNED", "COMPLETED", "ON_HOLD", "DROPPED"}
 
 WEEKDAY_LABELS = {
-    1: "Понедельник",
-    2: "Вторник",
-    3: "Среда",
-    4: "Четверг",
-    5: "Пятница",
-    6: "Суббота",
-    7: "Воскресенье",
+    1: "РџРѕРЅРµРґРµР»СЊРЅРёРє",
+    2: "Р’С‚РѕСЂРЅРёРє",
+    3: "РЎСЂРµРґР°",
+    4: "Р§РµС‚РІРµСЂРі",
+    5: "РџСЏС‚РЅРёС†Р°",
+    6: "РЎСѓР±Р±РѕС‚Р°",
+    7: "Р’РѕСЃРєСЂРµСЃРµРЅСЊРµ",
 }
 
 
@@ -103,7 +103,7 @@ async def _resolve_profile_id(request: Request, profile_id: str | None) -> str:
         return str(fallback["profile_id"])
     any_prof = await db.fetchone("SELECT profile_id FROM profiles LIMIT 1")
     if any_prof is None:
-        raise ApiError(404, "PROFILE_NOT_FOUND", "Профили не найдены")
+        raise ApiError(404, "PROFILE_NOT_FOUND", "РџСЂРѕС„РёР»Рё РЅРµ РЅР°Р№РґРµРЅС‹")
     return str(any_prof["profile_id"])
 
 
@@ -124,7 +124,7 @@ async def _materialize_or_404(request: Request, title_id: str) -> str:
         title_id,
     )
     if not mat_id:
-        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
+        raise ApiError(404, "TITLE_NOT_FOUND", f"РўР°Р№С‚Р» '{title_id}' РЅРµ РЅР°Р№РґРµРЅ")
     return mat_id
 
 
@@ -370,7 +370,7 @@ async def cinema_home(
         )
     ]
 
-    # Video-First shelf: "Новинки в доступе прямо сейчас" (verified / cached / Video-First + fresh torrent matches)
+    # Video-First shelf: "РќРѕРІРёРЅРєРё РІ РґРѕСЃС‚СѓРїРµ РїСЂСЏРјРѕ СЃРµР№С‡Р°СЃ" (verified / cached / Video-First + fresh torrent matches)
     ready_releases: list[dict[str, Any]] = []
     seen_ready_ids: set[str] = set()
     if _allow_network_providers(request):
@@ -394,12 +394,12 @@ async def cinema_home(
                             None,
                         )
                 if matched_card is None:
-                    ft_low = re.sub(r"[^\wа-яё]+", "", ft.title.casefold(), flags=re.UNICODE)
+                    ft_low = re.sub(r"[^\wР°-СЏС‘]+", "", ft.title.casefold(), flags=re.UNICODE)
                     for c in raw_cards:
                         if c["is_upcoming"]:
                             continue
-                        t_norm = re.sub(r"[^\wа-яё]+", "", str(c["title"] or "").casefold(), flags=re.UNICODE)
-                        o_norm = re.sub(r"[^\wа-яё]+", "", str(c.get("original_title") or "").casefold(), flags=re.UNICODE)
+                        t_norm = re.sub(r"[^\wР°-СЏС‘]+", "", str(c["title"] or "").casefold(), flags=re.UNICODE)
+                        o_norm = re.sub(r"[^\wР°-СЏС‘]+", "", str(c.get("original_title") or "").casefold(), flags=re.UNICODE)
                         if (len(t_norm) >= 4 and t_norm in ft_low) or (len(o_norm) >= 4 and o_norm in ft_low):
                             matched_card = c
                             break
@@ -408,7 +408,7 @@ async def cinema_home(
                     ready_item = {
                         **matched_card,
                         "playable_status": "verified",
-                        "release_badge": f"{ft.quality} · {ft.seeders} сид.",
+                        "release_badge": f"{ft.quality} В· {ft.seeders} СЃРёРґ.",
                     }
                     ready_releases.append(ready_item)
         except Exception:
@@ -469,27 +469,27 @@ async def cinema_home(
     worlds = [
         {
             "kind": "ANIME",
-            "title": "Аниме",
+            "title": "РђРЅРёРјРµ",
             "items": [c for c in all_cards if c["content_kind"] == "ANIME"][:8],
         },
         {
             "kind": "DONGHUA",
-            "title": "Донхуа",
+            "title": "Р”РѕРЅС…СѓР°",
             "items": [c for c in all_cards if c["content_kind"] == "DONGHUA"][:8],
         },
         {
             "kind": "DORAMA",
-            "title": "Дорамы",
+            "title": "Р”РѕСЂР°РјС‹",
             "items": [c for c in all_cards if c["content_kind"] == "DORAMA"][:8],
         },
         {
             "kind": "SERIES",
-            "title": "Сериалы",
+            "title": "РЎРµСЂРёР°Р»С‹",
             "items": [c for c in all_cards if c["content_kind"] == "SERIES"][:8],
         },
         {
             "kind": "MOVIE",
-            "title": "Фильмы",
+            "title": "Р¤РёР»СЊРјС‹",
             "items": [c for c in all_cards if c["content_kind"] == "MOVIE"][:8],
         },
     ]
@@ -537,7 +537,7 @@ async def cinema_federated_search(
     prefs = await _load_profile_display_prefs(db, pid)
     kind_up = kind.strip().upper()
     if kind_up not in VALID_KINDS:
-        raise ApiError(400, "INVALID_KIND", f"Неподдерживаемый мир контента '{kind}'")
+        raise ApiError(400, "INVALID_KIND", f"РќРµРїРѕРґРґРµСЂР¶РёРІР°РµРјС‹Р№ РјРёСЂ РєРѕРЅС‚РµРЅС‚Р° '{kind}'")
 
     settings = request.app.state.settings
     persist_flag = bool(getattr(settings, "harvester_enabled", True))
@@ -606,7 +606,7 @@ async def cinema_catalog(
 
     kind_up = kind.strip().upper()
     if kind_up not in VALID_KINDS:
-        raise ApiError(400, "INVALID_KIND", f"Неподдерживаемый мир контента '{kind}'")
+        raise ApiError(400, "INVALID_KIND", f"РќРµРїРѕРґРґРµСЂР¶РёРІР°РµРјС‹Р№ РјРёСЂ РєРѕРЅС‚РµРЅС‚Р° '{kind}'")
 
     effective_page = page
     if offset is not None and page == 1 and offset > 0:
@@ -969,19 +969,19 @@ async def cinema_title_detail_by_ref(
     if hydrated_tid:
         return await cinema_title_detail(hydrated_tid, request, profile_id=profile_id)
 
-    raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{src_clean}/{ext_clean}' не найден")
+    raise ApiError(404, "TITLE_NOT_FOUND", f"РўР°Р№С‚Р» '{src_clean}/{ext_clean}' РЅРµ РЅР°Р№РґРµРЅ")
 
 
 def _extract_franchise_prefix(title_text: str | None) -> str:
     if not title_text:
         return ""
     cleaned = re.sub(
-        r"(?:\bсезон\s*\d+|\bseason\s*\d+|\bчасть\s*\d+|\bpart\s*\d+|\bova\b|\bспешл\b|[:\-–—].*$)",
+        r"(?:\bСЃРµР·РѕРЅ\s*\d+|\bseason\s*\d+|\bС‡Р°СЃС‚СЊ\s*\d+|\bpart\s*\d+|\bova\b|\bСЃРїРµС€Р»\b|[:\-вЂ“вЂ”].*$)",
         "",
         str(title_text).casefold(),
         flags=re.IGNORECASE,
     )
-    cleaned = re.sub(r"[^\wа-яё\s]+", " ", cleaned, flags=re.UNICODE)
+    cleaned = re.sub(r"[^\wР°-СЏС‘\s]+", " ", cleaned, flags=re.UNICODE)
     words = [w for w in cleaned.split() if len(w) >= 3]
     return " ".join(words[:3]).strip()
 
@@ -1015,7 +1015,7 @@ async def cinema_title_detail(
         (pid, title_id),
     )
     if title_row is None:
-        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
+        raise ApiError(404, "TITLE_NOT_FOUND", f"РўР°Р№С‚Р» '{title_id}' РЅРµ РЅР°Р№РґРµРЅ")
 
     ep_rows = await db.fetchall(
         """
@@ -1090,6 +1090,26 @@ async def cinema_title_detail(
             rel_params,
         )
         related_cards = [_serialize_title_card(rr) for rr in rel_rows]
+
+    best_by_key: dict[tuple[int, int], tuple[int, Any]] = {}
+    for er in ep_rows:
+        try:
+            _at = json.loads(str(er["available_audio_json"]))
+        except Exception:
+            _at = []
+        score = 0
+        if er["position_sec"]:
+            score += 10
+        if er["is_completed"]:
+            score += 20
+        if er["cache_status"]:
+            score += 5
+        score += len(_at) if isinstance(_at, list) else 0
+        _key = (int(er["season_number"]), int(er["episode_number"]))
+        _prev = best_by_key.get(_key)
+        if _prev is None or score > _prev[0]:
+            best_by_key[_key] = (score, er)
+    ep_rows = [v[1] for v in best_by_key.values()]
 
     seasons_map: dict[int, list[dict[str, Any]]] = {}
     all_studios: list[dict[str, str]] = []
@@ -1188,8 +1208,8 @@ async def cinema_title_detail(
                 else None
             ),
             "seasons": [
-                {"season_number": s, "episodes": eps}
-                for s, eps in sorted(seasons_map.items())
+                {"season_number": s, "episodes": sorted(eps, key=lambda e: int(e["episode_number"]))}
+                for s, eps in sorted(seasons_map.items(), key=lambda kv: (1 if kv[0] == 0 else 0, kv[0]))
             ],
         }
     )
@@ -1212,7 +1232,7 @@ async def cinema_title_streams(
         (resolved_tid,),
     )
     if title_row is None:
-        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
+        raise ApiError(404, "TITLE_NOT_FOUND", f"РўР°Р№С‚Р» '{title_id}' РЅРµ РЅР°Р№РґРµРЅ")
 
     ep_rows = await db.fetchall(
         """
@@ -1327,7 +1347,7 @@ async def update_title_list_status(
         "SELECT title_id FROM titles WHERE title_id = ?", (title_id,)
     )
     if title is None:
-        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
+        raise ApiError(404, "TITLE_NOT_FOUND", f"РўР°Р№С‚Р» '{title_id}' РЅРµ РЅР°Р№РґРµРЅ")
 
     now_str = now_iso()
     mapped_watch_state = {
@@ -1381,14 +1401,14 @@ async def cinema_resolve_playback(
         (body.title_id,),
     )
     if title_row is None:
-        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{body.title_id}' не найден")
+        raise ApiError(404, "TITLE_NOT_FOUND", f"РўР°Р№С‚Р» '{body.title_id}' РЅРµ РЅР°Р№РґРµРЅ")
 
     ep_check = await db.fetchone(
         "SELECT available_audio_json FROM episodes WHERE title_id = ? AND episode_id = ?",
         (body.title_id, body.episode_id),
     )
     if ep_check is None:
-        raise ApiError(404, "EPISODE_NOT_FOUND", f"Серия '{body.episode_id}' не найдена")
+        raise ApiError(404, "EPISODE_NOT_FOUND", f"РЎРµСЂРёСЏ '{body.episode_id}' РЅРµ РЅР°Р№РґРµРЅР°")
 
     content_kind = str(title_row["content_kind"])
     now = utc_now()
@@ -1545,7 +1565,7 @@ async def cinema_resolve_playback(
         "display_subtitle": (
             str(title_full["year"])
             if str(title_full["type"]) == "MOVIE"
-            else f"Сезон {s_num} · Серия {e_num}"
+            else f"РЎРµР·РѕРЅ {s_num} В· РЎРµСЂРёСЏ {e_num}"
         ),
         "stream_url": bundle["stream_url"],
         "fallback_url": bundle["fallback_url"],
@@ -1595,7 +1615,7 @@ async def cinema_save_progress(
         (body.title_id, body.episode_id),
     )
     if ep is None:
-        raise ApiError(404, "EPISODE_NOT_FOUND", "Серия или тайтл не найдены")
+        raise ApiError(404, "EPISODE_NOT_FOUND", "РЎРµСЂРёСЏ РёР»Рё С‚Р°Р№С‚Р» РЅРµ РЅР°Р№РґРµРЅС‹")
 
     prev_prog = await db.fetchone(
         "SELECT is_completed FROM watch_progress WHERE profile_id = ? AND title_id = ? AND episode_id = ?",

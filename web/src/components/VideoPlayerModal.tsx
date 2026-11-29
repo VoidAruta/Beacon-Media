@@ -44,6 +44,8 @@ export interface TorrentPlayerLaunchData {
   candidate: TorrentCandidate;
   season?: number;
   episode?: number;
+  episodeId?: string;
+  resumePositionSec?: number;
 }
 
 interface VideoPlayerModalProps {
@@ -224,6 +226,10 @@ export function VideoPlayerModal({
 
   const [autoSkipCredits, setAutoSkipCredits] = useState(true);
   const [autoNextEpisode, setAutoNextEpisode] = useState(true);
+  const [rollingCache, setRollingCache] = useState<boolean>(() => {
+    try { return localStorage.getItem('beacon_rolling_cache') === '1'; } catch { return false; }
+  });
+  useEffect(() => { try { localStorage.setItem('beacon_rolling_cache', rollingCache ? '1' : '0'); } catch {} }, [rollingCache]);
   const [toastText, setToastText] = useState<string | null>(null);
   const [holdBadgeActive, setHoldBadgeActive] = useState(false);
 
@@ -293,11 +299,23 @@ export function VideoPlayerModal({
   }, [mode, torrentResolved, torrentFileId, vodTorrentOverride, playback?.torrent_meta]);
 
   useEffect(() => {
-    const td = Number(torrentResolved?.duration_sec || 0);
-    if (mode === 'torrent' && td > 0) {
-      setDuration((prev) => (prev > 15 ? prev : td));
+    const td = Number(
+      torrentResolved?.duration_sec ||
+        torrentData?.resumePositionSec ? 0 : 0 ||
+        0,
+    );
+    if (mode === 'torrent') {
+      const d = Number(torrentResolved?.duration_sec || 0);
+      if (d > 0) setDuration((prev) => (prev > 15 ? prev : d));
     }
   }, [mode, torrentResolved?.duration_sec]);
+
+  useEffect(() => {
+    if (mode === 'torrent' && titleDetail?.duration_minutes) {
+      const d = titleDetail.duration_minutes * 60;
+      setDuration((prev) => (prev > 15 ? prev : d));
+    }
+  }, [mode, titleDetail?.duration_minutes]);
 
   // Live refs so the single 2.5s HUD auto-hide timer never depends on currentTime
   const playingRef = useRef(playing);
@@ -393,7 +411,7 @@ export function VideoPlayerModal({
 
   const persistProgress = useCallback(
     async (forceCompleted = false) => {
-      if (mode !== 'vod' || !activeTitleId || !currentEpId) return;
+      if (!((mode === 'vod') || (mode === 'torrent' && activeTitleId && currentEpId)) || !activeTitleId || !currentEpId) return;
       const vid = videoRef.current;
       // currentTime / duration live in refs so this callback never re-creates
       // (otherwise the 10s interval and keydown listener churn on every tick).
@@ -884,7 +902,12 @@ export function VideoPlayerModal({
     const seekResume = () => {
       // pendingSeekSecRef (explicit user switch) always wins over the server resume position
       const pending = pendingSeekSecRef.current;
-      const resume = mode === 'vod' ? playbackRef.current?.resume_position_sec || 0 : 0;
+      const resume =
+        mode === 'vod'
+          ? playbackRef.current?.resume_position_sec || 0
+          : mode === 'torrent'
+            ? torrentData?.resumePositionSec || 0
+            : 0;
       let target = 0;
       if (pending !== null && pending > 0) {
         target = pending;
@@ -922,9 +945,10 @@ export function VideoPlayerModal({
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: mode === 'live',
-        maxBufferLength: 20,
-        maxMaxBufferLength: 40,
-        backBufferLength: 15,
+        maxBufferLength: 45,
+        maxMaxBufferLength: 90,
+        backBufferLength: 20,
+        startFragPrefetch: true,
       });
       hlsRef.current = hls;
       hls.loadSource(activeStreamUrl);
@@ -1053,6 +1077,41 @@ export function VideoPlayerModal({
     return () => window.clearInterval(id);
   }, [mode, persistProgress]);
 
+  const rollingQueuedRef = useRef<string | null>(null);
+  const prevEpisodeForCacheRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!rollingCache || mode !== 'vod' || !playback?.next_episode || !activeTitleId) return;
+    const effDur = duration || playback.duration_sec || 0;
+    if (effDur <= 0) return;
+    if (currentTime / effDur >= 0.5) {
+      const nextId = playback.next_episode.episode_id;
+      if (rollingQueuedRef.current === nextId) return;
+      rollingQueuedRef.current = nextId;
+      void api.queueEpisodeCache({ title_id: activeTitleId, episode_id: nextId, profile_id: profileId }).catch(() => {});
+    }
+  }, [rollingCache, mode, playback, currentTime, duration, activeTitleId, profileId]);
+
+  useEffect(() => {
+    if (!rollingCache || mode !== 'vod') return;
+    if (prevEpisodeForCacheRef.current && prevEpisodeForCacheRef.current !== currentEpId) {
+      const prev = prevEpisodeForCacheRef.current;
+      void api.deleteCachedEpisode(prev).catch(() => {});
+    }
+    prevEpisodeForCacheRef.current = currentEpId;
+  }, [rollingCache, mode, currentEpId]);
+
+  useEffect(() => {
+    if (!rollingCache || mode !== 'vod') return;
+    const effDur = duration || playback?.duration_sec || 0;
+    if (effDur <= 0) return;
+    if (currentTime / effDur >= 0.85 && currentEpId) {
+      const prev = prevEpisodeForCacheRef.current;
+      if (prev && prev !== currentEpId) {
+        void api.deleteCachedEpisode(prev).catch(() => {});
+      }
+    }
+  }, [rollingCache, mode, currentTime, duration, playback, currentEpId]);
+
   useEffect(() => {
     if (mode !== 'vod' || !playback || !currentEpId) return;
     const effDur = duration || playback.duration_sec || 0;
@@ -1063,6 +1122,28 @@ export function VideoPlayerModal({
       showToast('Серия отмечена просмотренной (85%)');
     }
   }, [mode, playback, currentEpId, currentTime, duration, persistProgress, showToast]);
+
+  const prefetchedNextRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (mode !== 'vod' || !playback?.next_episode) return;
+    const effDur = duration || playback.duration_sec || 0;
+    if (effDur <= 0) return;
+    if (currentTime / effDur >= 0.75) {
+      const nextId = playback.next_episode.episode_id;
+      if (prefetchedNextRef.current === nextId) return;
+      prefetchedNextRef.current = nextId;
+      void api
+        .resolveCinemaPlayback({
+          title_id: activeTitleId,
+          episode_id: nextId,
+          studio_name: selectedStudio,
+          audio_type: selectedAudioType,
+          max_height: quality,
+          profile_id: profileId,
+        })
+        .catch(() => {});
+    }
+  }, [mode, playback, currentTime, duration, activeTitleId, selectedStudio, selectedAudioType, quality, profileId]);
 
   const handleClose = useCallback(() => {
     void persistProgress(false);
@@ -1272,6 +1353,108 @@ export function VideoPlayerModal({
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
 
       bumpHud();
+      // Hotkeys help modal toggle
+      if ((e.code === 'Slash' && e.shiftKey) || e.code === 'KeyH') {
+        e.preventDefault();
+        showToast('Горячие клавиши: Space/K пауза, J/L ±10с, ←/→ ±5с (Shift ±10), ↑/↓ громкость, M mute, F fullscreen, P PiP, C субтитры, S пропуск, N/B серия, E список, [/] скорость, 0-9 позиция', 4000);
+        return;
+      }
+      if (e.code === 'KeyK') {
+        e.preventDefault();
+        togglePlay();
+        return;
+      }
+      if (e.code === 'KeyJ') {
+        e.preventDefault();
+        seekBy(-10, '−10 сек');
+        return;
+      }
+      if (e.code === 'KeyL') {
+        e.preventDefault();
+        seekBy(10, '+10 сек');
+        return;
+      }
+      if (e.code === 'ArrowLeft') {
+        e.preventDefault();
+        seekBy(e.shiftKey ? -10 : -5, e.shiftKey ? '−10 сек' : '−5 сек');
+        return;
+      }
+      if (e.code === 'ArrowRight') {
+        e.preventDefault();
+        seekBy(e.shiftKey ? 10 : 5, e.shiftKey ? '+10 сек' : '+5 сек');
+        return;
+      }
+      if (e.code === 'ArrowUp') {
+        e.preventDefault();
+        setVolume((v) => Math.min(1, v + 0.05));
+        return;
+      }
+      if (e.code === 'ArrowDown') {
+        e.preventDefault();
+        setVolume((v) => Math.max(0, v - 0.05));
+        return;
+      }
+      if (e.code === 'KeyM') {
+        e.preventDefault();
+        setMuted((m) => !m);
+        return;
+      }
+      if (e.code === 'KeyF') {
+        e.preventDefault();
+        toggleFullscreen();
+        return;
+      }
+      if (e.code === 'KeyP') {
+        e.preventDefault();
+        void togglePiP();
+        return;
+      }
+      if (e.code === 'KeyC') {
+        e.preventDefault();
+        // cycle subtitles
+        const idx = subtitleTracks.findIndex((t) => t.id === selectedSubId);
+        const next = subtitleTracks[(idx + 1) % (subtitleTracks.length + 1)];
+        setSelectedSubId(next ? next.id : 'off');
+        return;
+      }
+      if (e.code === 'KeyS') {
+        e.preventDefault();
+        handleSkipOpeningOrCredits();
+        return;
+      }
+      if (e.code === 'KeyN') {
+        e.preventDefault();
+        goToNextEpisode();
+        return;
+      }
+      if (e.code === 'KeyB') {
+        e.preventDefault();
+        goToPrevEpisode();
+        return;
+      }
+      if (e.code === 'KeyE') {
+        e.preventDefault();
+        setEpisodesDrawerOpen((o) => !o);
+        return;
+      }
+      if (e.code === 'BracketLeft') {
+        e.preventDefault();
+        setSpeed((sp) => Math.max(0.25, Math.round((sp - 0.25) * 100) / 100));
+        return;
+      }
+      if (e.code === 'BracketRight') {
+        e.preventDefault();
+        setSpeed((sp) => Math.min(2, Math.round((sp + 0.25) * 100) / 100));
+        return;
+      }
+      if (e.code.startsWith('Digit')) {
+        e.preventDefault();
+        const d = Number(e.code.replace('Digit', ''));
+        const vid = videoRef.current;
+        const dur = (vid && Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : duration) || 0;
+        if (dur > 0) seekToTargetSec((dur * d) / 10);
+        return;
+      }
       if (e.code === 'Space') {
         e.preventDefault();
         if (e.repeat) return;
@@ -1645,6 +1828,7 @@ export function VideoPlayerModal({
         onPointerUp={handleStagePointerUp}
       >
         <video
+        preload="auto"
           ref={videoRef}
           className="w-full h-full object-contain pointer-events-none"
           playsInline

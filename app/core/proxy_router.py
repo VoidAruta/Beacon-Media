@@ -19,6 +19,43 @@ VALID_PROXY_MODES: tuple[ProxyMode, ...] = ("direct", "proxy", "auto_fallback")
 ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
 FALLBACK_HTTP_STATUSES = {403, 451, 502, 503, 504, 520, 521, 522, 523, 524}
 
+_DIRECT_FAIL_CACHE: dict[str, float] = {}
+_DIRECT_FAIL_CACHE_MAX = 256
+_DIRECT_FAIL_TTL_SEC = 600.0
+
+
+def _host_of_url(url: Any) -> str | None:
+    try:
+        h = urlparse(str(url)).hostname
+    except Exception:
+        return None
+    return str(h).lower() if h else None
+
+
+def _direct_failed_recently(host: str | None) -> bool:
+    if not host:
+        return False
+    now = time.time()
+    exp = _DIRECT_FAIL_CACHE.get(host)
+    if exp is None:
+        return False
+    if exp < now:
+        _DIRECT_FAIL_CACHE.pop(host, None)
+        return False
+    return True
+
+
+def _mark_direct_failed(host: str | None) -> None:
+    if not host:
+        return
+    if len(_DIRECT_FAIL_CACHE) >= _DIRECT_FAIL_CACHE_MAX:
+        try:
+            oldest = next(iter(_DIRECT_FAIL_CACHE))
+            _DIRECT_FAIL_CACHE.pop(oldest, None)
+        except StopIteration:
+            pass
+    _DIRECT_FAIL_CACHE[host] = time.time() + _DIRECT_FAIL_TTL_SEC
+
 
 @dataclass(frozen=True)
 class ProxyRoutePolicy:
@@ -58,27 +95,27 @@ def validate_proxy_url(raw_url: str) -> str:
     """Validate http(s) / socks5(h) proxy URL strictly (allows localhost/LAN tunnels)."""
     cleaned = (raw_url or "").strip()
     if not cleaned:
-        raise ApiError(400, "INVALID_PROXY_URL", "Укажите адрес прокси (http:// или socks5://)")
+        raise ApiError(400, "INVALID_PROXY_URL", "РЈРєР°Р¶РёС‚Рµ Р°РґСЂРµСЃ РїСЂРѕРєСЃРё (http:// РёР»Рё socks5://)")
     try:
         parsed = urlparse(cleaned)
     except ValueError as exc:
-        raise ApiError(400, "INVALID_PROXY_URL", "Некорректный формат адреса прокси") from exc
+        raise ApiError(400, "INVALID_PROXY_URL", "РќРµРєРѕСЂСЂРµРєС‚РЅС‹Р№ С„РѕСЂРјР°С‚ Р°РґСЂРµСЃР° РїСЂРѕРєСЃРё") from exc
 
     scheme = (parsed.scheme or "").lower()
     if scheme not in ALLOWED_PROXY_SCHEMES:
         raise ApiError(
             400,
             "DISALLOWED_PROXY_SCHEME",
-            "Поддерживаются только схемы http://, https://, socks5:// и socks5h://",
+            "РџРѕРґРґРµСЂР¶РёРІР°СЋС‚СЃСЏ С‚РѕР»СЊРєРѕ СЃС…РµРјС‹ http://, https://, socks5:// Рё socks5h://",
         )
     if not parsed.hostname:
-        raise ApiError(400, "INVALID_PROXY_URL", "В адресе прокси отсутствует хост")
+        raise ApiError(400, "INVALID_PROXY_URL", "Р’ Р°РґСЂРµСЃРµ РїСЂРѕРєСЃРё РѕС‚СЃСѓС‚СЃС‚РІСѓРµС‚ С…РѕСЃС‚")
     try:
         port = parsed.port
     except ValueError as exc:
-        raise ApiError(400, "INVALID_PROXY_PORT", "Некорректный порт прокси") from exc
+        raise ApiError(400, "INVALID_PROXY_PORT", "РќРµРєРѕСЂСЂРµРєС‚РЅС‹Р№ РїРѕСЂС‚ РїСЂРѕРєСЃРё") from exc
     if port is not None and not (1 <= port <= 65535):
-        raise ApiError(400, "INVALID_PROXY_PORT", "Порт прокси должен быть в диапазоне 1..65535")
+        raise ApiError(400, "INVALID_PROXY_PORT", "РџРѕСЂС‚ РїСЂРѕРєСЃРё РґРѕР»Р¶РµРЅ Р±С‹С‚СЊ РІ РґРёР°РїР°Р·РѕРЅРµ 1..65535")
     return cleaned
 
 
@@ -171,6 +208,10 @@ class ProxyAwareHttpClient:
             return await self._proxy.request(method, url, **kwargs)
 
         if mode == "auto_fallback" and self._proxy is not None:
+            _host = _host_of_url(url)
+            if _direct_failed_recently(_host):
+                self.last_route = "proxy"
+                return await self._proxy.request(method, url, **kwargs)
             try:
                 self.last_route = "direct"
                 resp = await self._direct.request(method, url, **kwargs)
@@ -183,6 +224,7 @@ class ProxyAwareHttpClient:
                     resp.status_code,
                 )
                 await resp.aclose()
+                _mark_direct_failed(_host)
             except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
                 logger.info(
                     "auto_fallback: direct %s %s failed (%s), retrying via proxy",
@@ -190,6 +232,7 @@ class ProxyAwareHttpClient:
                     url,
                     exc,
                 )
+                _mark_direct_failed(_host)
             self.last_route = "proxy"
             return await self._proxy.request(method, url, **kwargs)
 
@@ -223,6 +266,10 @@ class ProxyAwareHttpClient:
             return await self._proxy.send(request, **send_kwargs)
 
         if mode == "auto_fallback" and self._proxy is not None:
+            _host = _host_of_url(request.url)
+            if _direct_failed_recently(_host):
+                self.last_route = "proxy"
+                return await self._proxy.send(request, **send_kwargs)
             try:
                 self.last_route = "direct"
                 resp = await self._direct.send(request, **send_kwargs)
@@ -234,12 +281,14 @@ class ProxyAwareHttpClient:
                     resp.status_code,
                 )
                 await resp.aclose()
+                _mark_direct_failed(_host)
             except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
                 logger.info(
                     "auto_fallback: direct stream %s failed (%s), retrying via proxy",
                     request.url,
                     exc,
                 )
+                _mark_direct_failed(_host)
             self.last_route = "proxy"
             return await self._proxy.send(request, **send_kwargs)
 
@@ -261,6 +310,12 @@ class ProxyAwareHttpClient:
             return
 
         if mode == "auto_fallback" and self._proxy is not None:
+            _host = _host_of_url(url)
+            if _direct_failed_recently(_host):
+                self.last_route = "proxy"
+                async with self._proxy.stream(method, url, **kwargs) as proxy_resp:
+                    yield proxy_resp
+                return
             req = self._direct.build_request(method, url, **kwargs)
             resp: httpx.Response | None = None
             try:
@@ -268,10 +323,12 @@ class ProxyAwareHttpClient:
                 cand = await self._direct.send(req, stream=True)
                 if cand.status_code in FALLBACK_HTTP_STATUSES:
                     await cand.aclose()
+                    _mark_direct_failed(_host)
                 else:
                     resp = cand
             except (httpx.TimeoutException, httpx.TransportError, OSError):
                 resp = None
+                _mark_direct_failed(_host)
 
             if resp is not None:
                 try:
@@ -380,7 +437,12 @@ async def resolve_source_proxy_policy(
             return ProxyRoutePolicy()
 
     keys = row.keys() if hasattr(row, "keys") else ()
-    raw_mode = str(row["proxy_mode"] or "direct").strip().lower() if "proxy_mode" in keys else "direct"
+    if "proxy_mode" in keys and row["proxy_mode"]:
+        raw_mode = str(row["proxy_mode"]).strip().lower()
+    else:
+        # When no explicit mode is stored, prefer auto_fallback if a default proxy exists.
+        _default_proxy = await resolve_default_proxy_url(db)
+        raw_mode = "auto_fallback" if _default_proxy else "direct"
     mode: ProxyMode = raw_mode if raw_mode in VALID_PROXY_MODES else "direct"  # type: ignore[assignment]
     profile_id = (
         str(row["proxy_profile_id"]).strip()
@@ -434,7 +496,7 @@ async def test_proxy_connection(
         "https://api.ipify.org?format=json",
         "https://ifconfig.me/ip",
     )
-    last_error = "Не удалось подключиться через прокси"
+    last_error = "РќРµ СѓРґР°Р»РѕСЃСЊ РїРѕРґРєР»СЋС‡РёС‚СЊСЃСЏ С‡РµСЂРµР· РїСЂРѕРєСЃРё"
     try:
         for probe_url in probe_urls:
             started = time.perf_counter()

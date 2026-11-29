@@ -86,6 +86,8 @@ export default function App() {
     candidate: TorrentCandidate;
     season?: number;
     episode?: number;
+    episodeId?: string;
+    resumePositionSec?: number;
   } | null>(null);
   const [cinemaRefreshToken, setCinemaRefreshToken] = useState(0);
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
@@ -745,6 +747,8 @@ export default function App() {
       {torrentPlay && (
         <VideoPlayerModal
           mode="torrent"
+          titleId={torrentPlay.titleId}
+          episodeId={torrentPlay.episodeId}
           torrentData={torrentPlay}
           profileId={activeProfileId}
           onClose={() => setTorrentPlay(null)}

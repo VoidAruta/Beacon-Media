@@ -145,7 +145,7 @@ class SourceCreateRequest(BaseModel):
     content_kinds: list[str] | None = None
     roles: list[str] | None = None
     config: dict[str, Any] = Field(default_factory=dict)
-    proxy_mode: Literal["direct", "proxy", "auto_fallback"] = "direct"
+    proxy_mode: Literal["direct", "proxy", "auto_fallback"] = "auto_fallback"
     proxy_profile_id: str | None = Field(default=None, max_length=64)
     proxy_media: bool = False
 

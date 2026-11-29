@@ -56,6 +56,8 @@ interface TitleDetailPageProps {
     candidate: TorrentCandidate;
     season?: number;
     episode?: number;
+    episodeId?: string;
+    resumePositionSec?: number;
   }) => void;
   onListChanged?: () => void;
 }
@@ -142,8 +144,32 @@ export function TitleDetailPage({
     } else {
       throw new Error('Некорректный адрес карточки тайтла');
     }
-    setDetail(d);
-    return d;
+    const normalized: any = { ...d };
+    if (Array.isArray(normalized.seasons)) {
+      const seasonMap = new Map();
+      for (const s of normalized.seasons as any[]) {
+        const epMap = new Map();
+        for (const ep of (s.episodes || []) as any[]) {
+          const key = `${s.season_number}-${ep.episode_number}`;
+          const prev = epMap.get(key);
+          const score = (ep.position_sec || 0) + (ep.is_completed ? 1000 : 0) + ((ep.available_audio || []).length * 10) + (ep.cache_status === 'READY' ? 50 : 0);
+          const prevScore = prev ? (prev.position_sec || 0) + (prev.is_completed ? 1000 : 0) + ((prev.available_audio || []).length * 10) + (prev.cache_status === 'READY' ? 50 : 0) : -1;
+          if (!prev || score > prevScore) epMap.set(key, ep);
+        }
+        seasonMap.set(s.season_number, {
+          season_number: s.season_number,
+          episodes: [...epMap.values()].sort((a: any, b: any) => a.episode_number - b.episode_number),
+        });
+      }
+      normalized.seasons = [...seasonMap.values()].sort((a: any, b: any) => {
+        const az = a.season_number === 0 ? 1 : 0;
+        const bz = b.season_number === 0 ? 1 : 0;
+        if (az !== bz) return az - bz;
+        return a.season_number - b.season_number;
+      });
+    }
+    setDetail(normalized);
+    return normalized;
   }, [target.titleId, target.source, target.externalId, profileId]);
 
   useEffect(() => {
@@ -169,7 +195,7 @@ export function TitleDetailPage({
 
     // Independent request #1: fetch full metadata, episodes, and related titles
     reloadDetail()
-      .then((d) => {
+      .then((d: TitleDetail) => {
         if (!active) return;
         if (!parallelStreamsStarted && d.title_id) {
           void loadStreams(d.title_id);
@@ -291,14 +317,21 @@ export function TitleDetailPage({
         return;
       }
       setPackPickerState(null);
+      const _seasonNum = detail.type === 'SERIES' ? activeSeason : undefined;
+      const _epNum = selectedFile?.episode ?? cand.episode ?? undefined;
+      const _epItem = detail.seasons
+        .flatMap((ss: any) => ss.episodes || [])
+        .find((e: any) => (_seasonNum == null || e.season_number === _seasonNum) && (_epNum == null || e.episode_number === _epNum));
       onPlayTorrent?.({
         resolved,
         titleId: detail.title_id,
         displayTitle: detail.title,
         displaySubtitle: `${cand.quality}${cand.tracker ? ` · ${cand.tracker}` : ''}`,
         candidate: cand,
-        season: detail.type === 'SERIES' ? activeSeason : undefined,
-        episode: selectedFile?.episode ?? cand.episode ?? undefined,
+        season: _seasonNum,
+        episode: _epNum,
+        episodeId: _epItem?.episode_id,
+        resumePositionSec: _epItem?.position_sec,
       });
     } catch (err) {
       setTorrentsError(
@@ -571,12 +604,18 @@ export function TitleDetailPage({
                       <span className="text-emerald-400 font-medium">Онгоинг</span>
                     </>
                   )}
-                  {previewCard.episodes_count > 0 && previewCard.type === 'SERIES' && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">{previewCard.episodes_count} сер.</span>
-                    </>
-                  )}
+                  {(() => {
+                    const _cnt =
+                      detail && detail.seasons
+                        ? detail.seasons.flatMap((ss: any) => ss.episodes || []).length
+                        : previewCard.episodes_count;
+                    return _cnt > 0 && previewCard.type === 'SERIES' ? (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="tabular-nums">{_cnt} сер.</span>
+                      </>
+                    ) : null;
+                  })()}
                   {effectivePlayableStatus === 'verified' && (
                     <>
                       <span aria-hidden="true">·</span>
