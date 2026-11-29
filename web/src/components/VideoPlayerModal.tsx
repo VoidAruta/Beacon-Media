@@ -255,6 +255,10 @@ export function VideoPlayerModal({
   const [externalMenuOpen, setExternalMenuOpen] = useState<boolean>(false);
   // Unified VOD player: TorrServer re-resolve when the user picks another file from a pack
   const [vodTorrentOverride, setVodTorrentOverride] = useState<TorrentResolveResult | null>(null);
+  // Base offset (in seconds) when fragmented AAC remux is started from ?start=<sec>
+  const [remuxBaseSec, setRemuxBaseSec] = useState<number>(0);
+  const remuxBaseSecRef = useRef<number>(0);
+  remuxBaseSecRef.current = remuxBaseSec;
 
   useEffect(() => {
     if (mode !== 'torrent' || !torrentData) return;
@@ -393,7 +397,9 @@ export function VideoPlayerModal({
       const vid = videoRef.current;
       // currentTime / duration live in refs so this callback never re-creates
       // (otherwise the 10s interval and keydown listener churn on every tick).
-      const pos = Math.floor(vid && Number.isFinite(vid.currentTime) ? vid.currentTime : currentTimeRef.current);
+      const rawVidSec =
+        vid && Number.isFinite(vid.currentTime) ? remuxBaseSecRef.current + vid.currentTime : currentTimeRef.current;
+      const pos = Math.floor(rawVidSec);
       const dur = Math.floor(
         (vid && Number.isFinite(vid.duration) && vid.duration > 0
           ? vid.duration
@@ -482,10 +488,11 @@ export function VideoPlayerModal({
       if (res.disable_subtitles_default && !localSubTrack) {
         setSelectedSubId('off');
       }
-      setDuration(res.duration_sec || 0);
+      setDuration(res.duration_sec || (titleDetail?.duration_minutes ? titleDetail.duration_minutes * 60 : 0));
       // A fresh resolve invalidates the manual TorrServer file override
       setVodTorrentOverride(null);
       setUseAudioRemux(false);
+      setRemuxBaseSec(0);
       setTorrentFilesDrawerOpen(false);
       if (res.selected_variant_id) triedVariantRef.current.add(res.selected_variant_id);
       setLoading(false);
@@ -657,7 +664,7 @@ export function VideoPlayerModal({
     [titleDetail, currentEpId],
   );
 
-  const activeStreamUrl =
+  const rawStreamUrl =
     mode === 'live'
       ? liveChannel?.stream_url || ''
       : mode === 'torrent'
@@ -669,6 +676,14 @@ export function VideoPlayerModal({
             ? vodTorrentOverride.remux_url
             : vodTorrentOverride.proxy_stream_url || vodTorrentOverride.stream_url || ''
           : playback?.stream_url || '';
+
+  const isRemuxStream = /\/torrents\/remux/.test(rawStreamUrl);
+  const activeStreamUrl = useMemo(() => {
+    if (!rawStreamUrl) return '';
+    if (!isRemuxStream || remuxBaseSec <= 0) return rawStreamUrl;
+    const sep = rawStreamUrl.includes('?') ? '&' : '?';
+    return `${rawStreamUrl}${sep}start=${Math.floor(remuxBaseSec)}`;
+  }, [rawStreamUrl, isRemuxStream, remuxBaseSec]);
 
   const handleSwitchTorrentFile = useCallback(
     async (file: TorrServerFile) => {
@@ -878,10 +893,19 @@ export function VideoPlayerModal({
         target = resume;
       }
       if (target > 0) {
-        try {
-          video.currentTime = target;
-        } catch {
-          // ignore
+        if (isRemuxStream) {
+          const wholeTarget = Math.floor(target);
+          if (Math.abs(wholeTarget - remuxBaseSecRef.current) > 2) {
+            setRemuxBaseSec(wholeTarget);
+            setCurrentTime(wholeTarget);
+            return;
+          }
+        } else {
+          try {
+            video.currentTime = target;
+          } catch {
+            // ignore
+          }
         }
       }
       video.playbackRate = speedRef.current;
@@ -1057,24 +1081,59 @@ export function VideoPlayerModal({
     }
   }, [bumpHud, persistProgress]);
 
-  const seekBy = useCallback(
-    (delta: number, toastLabel?: string) => {
+  const seekToTargetSec = useCallback(
+    (targetSec: number) => {
       const v = videoRef.current;
-      const maxDur = (v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration) || 3600;
-      const base = v && Number.isFinite(v.currentTime) ? v.currentTime : currentTime;
-      const next = Math.max(0, Math.min(maxDur, base + delta));
+      if (isRemuxStream) {
+        const base = remuxBaseSecRef.current;
+        let bufferedEnd = 0;
+        if (v && v.buffered && v.buffered.length > 0) {
+          bufferedEnd = v.buffered.end(v.buffered.length - 1);
+        }
+        const relTarget = targetSec - base;
+        if (v && relTarget >= 0 && relTarget <= Math.max(0, bufferedEnd - 1)) {
+          try {
+            v.currentTime = relTarget;
+            setCurrentTime(targetSec);
+            return;
+          } catch {
+            // fall back to stream restart with ?start=
+          }
+        }
+        const clampedStart = Math.max(0, Math.floor(targetSec));
+        setRemuxBaseSec(clampedStart);
+        setCurrentTime(clampedStart);
+        return;
+      }
       if (v) {
         try {
-          v.currentTime = next;
+          v.currentTime = targetSec;
         } catch {
           // ignore
         }
       }
-      setCurrentTime(next);
+      setCurrentTime(targetSec);
+    },
+    [isRemuxStream],
+  );
+
+  const seekBy = useCallback(
+    (delta: number, toastLabel?: string) => {
+      const v = videoRef.current;
+      const maxDur =
+        (isRemuxStream
+          ? duration
+          : v && Number.isFinite(v.duration) && v.duration > 15
+            ? v.duration
+            : duration) || 3600;
+      const base =
+        v && Number.isFinite(v.currentTime) ? remuxBaseSecRef.current + v.currentTime : currentTime;
+      const next = Math.max(0, Math.min(maxDur, base + delta));
+      seekToTargetSec(next);
       bumpHud();
       if (toastLabel) showToast(toastLabel);
     },
-    [currentTime, duration, bumpHud, showToast],
+    [isRemuxStream, currentTime, duration, seekToTargetSec, bumpHud, showToast],
   );
 
   const stepFrame = useCallback(
@@ -1521,11 +1580,10 @@ export function VideoPlayerModal({
       setHoverPct(ratio * 100);
       setHoverSec(sec);
       if (commitSeek && effDur > 0) {
-        if (videoRef.current) videoRef.current.currentTime = sec;
-        setCurrentTime(sec);
+        seekToTargetSec(sec);
       }
     },
-    [effDur],
+    [effDur, seekToTargetSec],
   );
 
   const handleBarPointerDown = useCallback(
@@ -1594,24 +1652,34 @@ export function VideoPlayerModal({
           onPause={() => setPlaying(false)}
           onTimeUpdate={() => {
             const v = videoRef.current;
-            if (v) setCurrentTime(v.currentTime);
+            if (v) setCurrentTime(remuxBaseSecRef.current + v.currentTime);
           }}
           onLoadedMetadata={() => {
             const v = videoRef.current;
+            const fallbackTitleDur = titleDetail?.duration_minutes
+              ? titleDetail.duration_minutes * 60
+              : 0;
             const knownDur = Number(
               playbackRef.current?.duration_sec ||
                 torrentResolved?.duration_sec ||
                 vodTorrentOverride?.duration_sec ||
+                fallbackTitleDur ||
                 0,
             );
-            if (v && Number.isFinite(v.duration) && v.duration > 15) {
+            if (isRemuxStream) {
+              if (knownDur > 0) {
+                setDuration(knownDur);
+              } else if (v && Number.isFinite(v.duration) && v.duration > 0) {
+                setDuration((prev) => Math.max(prev, remuxBaseSecRef.current + v.duration));
+              }
+            } else if (v && Number.isFinite(v.duration) && v.duration > 15) {
               setDuration(v.duration);
             } else if (knownDur > 0) {
               setDuration(knownDur);
             }
             // pendingSeekSecRef is intentionally NOT cleared here — seekResume() owns the
             // "pending seek wins over resume_position_sec" priority.
-            if (v && pendingSeekSecRef.current !== null && pendingSeekSecRef.current > 1) {
+            if (!isRemuxStream && v && pendingSeekSecRef.current !== null && pendingSeekSecRef.current > 1) {
               try {
                 v.currentTime = pendingSeekSecRef.current;
               } catch {
@@ -1621,12 +1689,26 @@ export function VideoPlayerModal({
           }}
           onDurationChange={() => {
             const v = videoRef.current;
+            const fallbackTitleDur = titleDetail?.duration_minutes
+              ? titleDetail.duration_minutes * 60
+              : 0;
             const knownDur = Number(
               playbackRef.current?.duration_sec ||
                 torrentResolved?.duration_sec ||
                 vodTorrentOverride?.duration_sec ||
+                fallbackTitleDur ||
                 0,
             );
+            // Fragmented MP4 remux (empty_moov) reports cumulative buffered length as v.duration.
+            // Never let it overwrite the known movie/episode duration once v.duration crosses 15s.
+            if (isRemuxStream) {
+              if (knownDur > 0) {
+                setDuration((prev) => (prev === knownDur ? prev : knownDur));
+              } else if (v && Number.isFinite(v.duration) && v.duration > 0) {
+                setDuration((prev) => Math.max(prev, remuxBaseSecRef.current + v.duration));
+              }
+              return;
+            }
             if (v && Number.isFinite(v.duration) && v.duration > 15) {
               setDuration(v.duration);
             } else if (knownDur > 0) {
