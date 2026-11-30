@@ -163,14 +163,33 @@ class StremioAddonProvider(BaseMediaProvider):
             return "DONGHUA"
         if "anime" in cat_blob or "аниме" in cat_blob or "anime" in meta_genres:
             return "ANIME"
+        if raw_type == "movie":
+            # Strictly keep Asian feature films as MOVIE
+            return "MOVIE"
         if any(w in cat_blob for w in ("dorama", "kdrama", "дорама")) or (
-            any(c in meta_country for c in ("korea", "japan", "china", "корея", "япония", "китай"))
-            and "drama" in meta_genres
+            any(
+                c in meta_country
+                for c in (
+                    "korea",
+                    "japan",
+                    "china",
+                    "taiwan",
+                    "hong kong",
+                    "thailand",
+                    "корея",
+                    "япония",
+                    "китай",
+                    "тайвань",
+                    "гонконг",
+                    "таиланд",
+                )
+            )
             and "anime" not in meta_genres
+            and "animation" not in meta_genres
+            and "documentary" not in meta_genres
+            and "reality" not in meta_genres
         ):
             return "DORAMA"
-        if raw_type == "movie":
-            return "MOVIE"
         return "SERIES"
 
     def _meta_to_dto(

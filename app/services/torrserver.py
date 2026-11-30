@@ -937,10 +937,18 @@ class TorrentResolverService:
             base_url = str(src["base_url"]) if src["base_url"] else None
 
             try:
+                from app.services.stream_models import classify_indexer_script_target
+
                 if pkey == "torznab" and hasattr(prov, "search_torrents"):
+                    script_target = classify_indexer_script_target(sname, base_url, pkey)
+                    tz_q = query_set.torznab_query(target=script_target)
+                    if script_target == "international" and not tz_q and not imdb_id and not tmdb_id:
+                        return sname, [], None
+                    if not tz_q and not imdb_id and not tmdb_id:
+                        return sname, [], None
                     items = await asyncio.wait_for(
                         prov.search_torrents(
-                            query=query_set.torznab_query(),
+                            query=tz_q,
                             imdb_id=imdb_id,
                             tmdb_id=tmdb_id,
                             content_type=content_type,
@@ -958,6 +966,8 @@ class TorrentResolverService:
 
                 if pkey == "jacred" and hasattr(prov, "search_torrents"):
                     jac_query, jac_orig = query_set.jacred_queries()
+                    if not jac_query and not jac_orig and not imdb_id and not kp_id:
+                        return sname, [], None
                     items = await asyncio.wait_for(
                         prov.search_torrents(
                             query=jac_query,
@@ -978,7 +988,11 @@ class TorrentResolverService:
                     return sname, items, None
 
                 if pkey == "torrent_rss" and hasattr(prov, "search_torrents"):
-                    rss_q = query_set.rss_query(raw_only=raw_only)
+                    raw_target = classify_indexer_script_target(sname, base_url, pkey)
+                    rss_target = "ru" if raw_target == "ru" else "international"
+                    rss_q = query_set.rss_query(raw_only=raw_only, target=rss_target)
+                    if not rss_q:
+                        return sname, [], None
                     items = await asyncio.wait_for(
                         prov.search_torrents(
                             query=rss_q,

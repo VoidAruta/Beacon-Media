@@ -81,6 +81,48 @@ async def ensure_app_settings_schema(db: Database) -> None:
                 "ALTER TABLE profiles ADD COLUMN catalog_mode TEXT NOT NULL DEFAULT 'smart'"
             )
 
+    pref_info = await db.fetchall("PRAGMA table_info(profile_title_prefs)")
+    if pref_info:
+        pref_cols = {str(r["name"]) for r in pref_info}
+        if "preferred_transport" not in pref_cols:
+            await db.execute(
+                "ALTER TABLE profile_title_prefs ADD COLUMN preferred_transport TEXT CHECK (preferred_transport IN ('torrent', 'http') OR preferred_transport IS NULL)"
+            )
+        if "preferred_source_id" not in pref_cols:
+            await db.execute(
+                "ALTER TABLE profile_title_prefs ADD COLUMN preferred_source_id TEXT"
+            )
+        if "preferred_info_hash" not in pref_cols:
+            await db.execute(
+                "ALTER TABLE profile_title_prefs ADD COLUMN preferred_info_hash TEXT"
+            )
+        if "prefer_transcode" not in pref_cols:
+            await db.execute(
+                "ALTER TABLE profile_title_prefs ADD COLUMN prefer_transcode INTEGER NOT NULL DEFAULT 0 CHECK (prefer_transcode IN (0, 1))"
+            )
+
+    await db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS title_episode_mappings (
+            title_id TEXT NOT NULL REFERENCES titles(title_id) ON DELETE CASCADE,
+            season_number INTEGER NOT NULL CHECK (season_number >= 0),
+            episode_number INTEGER NOT NULL CHECK (episode_number >= 0),
+            absolute_episode INTEGER CHECK (absolute_episode IS NULL OR absolute_episode >= 0),
+            anidb_episode_id TEXT,
+            tvdb_episode_id INTEGER,
+            air_date TEXT,
+            updated_at TEXT NOT NULL,
+            UNIQUE (title_id, season_number, episode_number)
+        )
+        """
+    )
+    await db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_title_episode_mappings_abs
+            ON title_episode_mappings(title_id, absolute_episode)
+        """
+    )
+
     # Backfill poster_url/backdrop_url from source URLs when harvester persisted titles with image_cache=None
     await db.execute(
         """

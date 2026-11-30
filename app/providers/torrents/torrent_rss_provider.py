@@ -292,7 +292,11 @@ class TorrentRssProvider(BaseMediaProvider):
         """Search Torrent RSS / Nyaa RSS and return normalized torrent StreamVariantDTOs."""
         from app.providers.audio_parser import parse_audio_and_codecs
         from app.services.metadata_enricher import build_search_query_set
-        from app.services.stream_models import StreamVariantDTO, make_variant_id
+        from app.services.stream_models import (
+            StreamVariantDTO,
+            classify_indexer_script_target,
+            make_variant_id,
+        )
 
         qs = build_search_query_set(
             {
@@ -309,8 +313,13 @@ class TorrentRssProvider(BaseMediaProvider):
         )
         sid = ctx.source_id or "src_torrent_rss"
         sname = str(ctx.source_config.get("source_name") or self.display_name)
+        raw_target = classify_indexer_script_target(sname, ctx.source_base_url, self.provider_key)
+        rss_target = "ru" if raw_target == "ru" else "international"
+        rss_q = qs.rss_query(target=rss_target)
+        if not rss_q:
+            return []
         items = await self.search_torrents(
-            query=qs.rss_query(),
+            query=rss_q,
             base_url=ctx.source_base_url,
             config=ctx.source_config,
             source_id=sid,

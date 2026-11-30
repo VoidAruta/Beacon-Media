@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import re
 import time
 from typing import Any, Literal
 
@@ -149,6 +150,94 @@ class EpisodeCandidatePool:
         return None
 
 
+_NON_LATIN_ASIAN_SCRIPT_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\u1100-\u11ff\u0e00-\u0e7f\u0600-\u06ff]"
+)
+_CYRILLIC_SCRIPT_RE = re.compile(r"[а-яА-ЯёЁ]")
+_LATIN_SCRIPT_RE = re.compile(r"[a-zA-Z]")
+
+_RU_INDEXER_TOKENS: tuple[str, ...] = (
+    "jacred",
+    "rutracker",
+    "rutor",
+    "kinozal",
+    "nnmclub",
+    "nnm-club",
+    "megapeer",
+    "selezen",
+    "bitru",
+    "toloka",
+    "bluebird",
+    "lostfilm",
+    "baibako",
+    "anilibria",
+    "aniliberty",
+    "korsar",
+    "underverse",
+)
+_INTL_INDEXER_TOKENS: tuple[str, ...] = (
+    "nyaa",
+    "animetosho",
+    "tosho",
+    "subsplease",
+    "erai-raws",
+    "1337x",
+    "rarbg",
+    "therarbg",
+    "yts",
+    "piratebay",
+    "tpb",
+    "torrentgalaxy",
+    "tgx",
+    "eztv",
+    "limetorrents",
+    "torrentio",
+    "mediafusion",
+    "stremio",
+    "bitsearch",
+    "solidtorrents",
+    "anidex",
+    "tokyotosho",
+)
+
+
+def _contains_non_latin_asian(text: str | None) -> bool:
+    return bool(text and _NON_LATIN_ASIAN_SCRIPT_RE.search(text))
+
+
+def _contains_cyrillic(text: str | None) -> bool:
+    return bool(text and _CYRILLIC_SCRIPT_RE.search(text))
+
+
+def _is_clean_latin(text: str | None) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    return bool(_LATIN_SCRIPT_RE.search(raw)) and not _contains_non_latin_asian(raw) and not _contains_cyrillic(raw)
+
+
+def classify_indexer_script_target(
+    source_name: str | None = None,
+    base_url: str | None = None,
+    provider_key: str | None = None,
+) -> Literal["ru", "international", "auto"]:
+    """Classify an indexer's expected query script ('ru' | 'international' | 'auto')."""
+    pkey = (provider_key or "").strip().lower()
+    if pkey == "jacred":
+        return "ru"
+    if pkey == "stremio_addon":
+        return "international"
+    blob = f"{source_name or ''} {base_url or ''}".casefold()
+    if any(tok in blob for tok in _RU_INDEXER_TOKENS):
+        return "ru"
+    if any(tok in blob for tok in _INTL_INDEXER_TOKENS):
+        return "international"
+    if pkey == "torrent_rss":
+        # Default torrent RSS feeds (e.g. Nyaa/AnimeTosho mirrors) are international
+        return "international"
+    return "auto"
+
+
 @dataclass(slots=True)
 class SearchQuerySet:
     """Clean, script-aware search terms & cross-platform IDs for torrent and stream providers."""
@@ -171,38 +260,89 @@ class SearchQuerySet:
     content_kind: str = "MOVIE"
     season: int | None = None
     episode: int | None = None
+    absolute_episode: int | None = None
 
     def best_latin_query(self) -> str:
-        """Return best ASCII/Latin query (never raw CJK/Hangul)."""
+        """Return best strictly Latin/ASCII query (never CJK/Hangul, never Cyrillic)."""
         for cand in (self.custom_query, self.en_title, self.romaji_title):
-            if cand and cand.strip():
-                return cand.strip()
-        return self.ru_title.strip()
-
-    def torznab_query(self) -> str:
-        """Best query for Torznab/Jackett/Prowlarr (English/Romaji preferred over CJK)."""
-        return self.best_latin_query()
-
-    def rss_query(self, *, raw_only: bool = False) -> str:
-        """Best query for Nyaa / Torrent RSS (Romaji preferred for anime/raw)."""
-        if self.custom_query.strip():
-            return self.custom_query.strip()
-        if raw_only and self.romaji_title.strip():
-            return self.romaji_title.strip()
-        for cand in (self.romaji_title, self.en_title, self.ru_title):
-            if cand and cand.strip():
-                return cand.strip()
+            cleaned = (cand or "").strip()
+            if cleaned and not _contains_non_latin_asian(cleaned) and not _contains_cyrillic(cleaned):
+                return cleaned
         return ""
 
+    def international_query(self, *, prefer_romaji: bool = False) -> str:
+        """Strictly Latin/Romaji query for international trackers (Nyaa / AnimeTosho / Stremio).
+
+        Returns '' when only Cyrillic/CJK titles exist so callers skip wasted requests.
+        """
+        cq = self.custom_query.strip()
+        if cq and not _contains_non_latin_asian(cq) and not _contains_cyrillic(cq):
+            return cq
+        order = (self.romaji_title, self.en_title) if prefer_romaji else (self.en_title, self.romaji_title)
+        for cand in order:
+            cleaned = (cand or "").strip()
+            if cleaned and not _contains_non_latin_asian(cleaned) and not _contains_cyrillic(cleaned):
+                return cleaned
+        return ""
+
+    def torznab_query(self, *, target: Literal["auto", "ru", "international"] = "auto") -> str:
+        """Script-matched query for Torznab/Jackett/Prowlarr indexers."""
+        if target == "international":
+            return self.international_query(prefer_romaji=(self.content_kind in ("ANIME", "DONGHUA")))
+        if target == "ru":
+            cq = self.custom_query.strip()
+            if cq and not _contains_non_latin_asian(cq):
+                return cq
+            for cand in (self.ru_title, self.en_title, self.romaji_title):
+                cleaned = (cand or "").strip()
+                if cleaned and not _contains_non_latin_asian(cleaned):
+                    return cleaned
+            return ""
+        # 'auto' (e.g. Jackett /all multi-tracker endpoint): prefer Latin, fall back to clean Cyrillic
+        latin = self.international_query(prefer_romaji=(self.content_kind in ("ANIME", "DONGHUA")))
+        if latin:
+            return latin
+        for cand in (self.custom_query, self.ru_title):
+            cleaned = (cand or "").strip()
+            if cleaned and not _contains_non_latin_asian(cleaned):
+                return cleaned
+        return ""
+
+    def rss_query(
+        self,
+        *,
+        raw_only: bool = False,
+        target: Literal["international", "ru"] = "international",
+    ) -> str:
+        """Best query for Nyaa / AnimeTosho / Torrent RSS (never sends Cyrillic/CJK to international feeds)."""
+        if target == "ru":
+            cq = self.custom_query.strip()
+            if cq and not _contains_non_latin_asian(cq):
+                return cq
+            for cand in (self.ru_title, self.en_title, self.romaji_title):
+                cleaned = (cand or "").strip()
+                if cleaned and not _contains_non_latin_asian(cleaned):
+                    return cleaned
+            return ""
+        # International feeds (Nyaa, AnimeTosho, SubsPlease): strictly Romaji / English Latin only
+        return self.international_query(prefer_romaji=(raw_only or self.content_kind in ("ANIME", "DONGHUA")))
+
     def jacred_queries(self) -> tuple[str, str | None]:
-        """Return (primary_ru_or_custom, secondary_latin_or_romaji) for JacRed."""
-        if self.custom_query.strip():
-            return self.custom_query.strip(), None
-        primary = self.ru_title.strip() or self.en_title.strip() or self.romaji_title.strip()
+        """Return (primary_ru_or_custom, secondary_latin_or_romaji) for Russian trackers / JacRed.
+
+        Never returns raw CJK/Hangul strings.
+        """
+        cq = self.custom_query.strip()
+        if cq and not _contains_non_latin_asian(cq):
+            return cq, None
+        ru_clean = self.ru_title.strip() if not _contains_non_latin_asian(self.ru_title) else ""
+        en_clean = self.en_title.strip() if not _contains_non_latin_asian(self.en_title) else ""
+        romaji_clean = self.romaji_title.strip() if not _contains_non_latin_asian(self.romaji_title) else ""
+
+        primary = ru_clean or en_clean or romaji_clean
         secondary: str | None = None
-        for cand in (self.en_title, self.romaji_title):
-            c = cand.strip()
-            if c and c.casefold() != primary.casefold():
-                secondary = c
+        for cand in (en_clean, romaji_clean):
+            if cand and cand.casefold() != primary.casefold():
+                secondary = cand
                 break
         return primary, secondary

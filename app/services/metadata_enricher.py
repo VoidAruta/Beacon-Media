@@ -19,6 +19,7 @@ from app.core.proxy_router import (
     resolve_default_proxy_url,
     resolve_source_proxy_policy,
 )
+from app.core.time_utils import now_iso
 from app.db.connection import Database
 from app.providers.base import TitleExternalIdsDTO
 from app.providers.metadata_catalog import (
@@ -65,15 +66,18 @@ def build_search_query_set(
     custom_query: str | None = None,
     season: int | None = None,
     episode: int | None = None,
+    absolute_episode: int | None = None,
 ) -> SearchQuerySet:
-    """Build SearchQuerySet ensuring raw Kanji/Hangul/Hanzi never become the primary search term."""
+    """Build SearchQuerySet ensuring raw Kanji/Hangul/Hanzi never become search terms."""
     raw_title = str(title_row.get("title") or "").strip()
     raw_orig = str(title_row.get("original_title") or "").strip()
     raw_romaji = str(title_row.get("romaji_title") or "").strip()
 
     ru_title = (ru_title_override or "").strip()
+    if has_non_latin_script(ru_title):
+        ru_title = ""
     if not ru_title:
-        if _CYRILLIC_RE.search(raw_title):
+        if _CYRILLIC_RE.search(raw_title) and not has_non_latin_script(raw_title):
             ru_title = raw_title
         elif not has_non_latin_script(raw_title):
             ru_title = raw_title
@@ -93,9 +97,9 @@ def build_search_query_set(
         elif romaji_title and is_clean_latin_title(romaji_title):
             en_title = romaji_title
 
-    # Fallback if ru_title was empty (e.g. raw_title was pure Kanji)
+    # Never fall back to raw CJK/Hangul for ru_title; keep it clean or empty
     if not ru_title:
-        ru_title = en_title or romaji_title or raw_title
+        ru_title = en_title or romaji_title
 
     year_val = int(title_row.get("year") or 0) or None
     ctype = "SERIES" if str(title_row.get("type") or "MOVIE").upper() == "SERIES" else "MOVIE"
@@ -120,6 +124,7 @@ def build_search_query_set(
         content_kind=ckind,
         season=season,
         episode=episode,
+        absolute_episode=absolute_episode,
     )
 
 
@@ -179,9 +184,155 @@ def _parse_anizip_payload(payload: Any) -> dict[str, Any]:
             out["en_title"] = en_t
         if romaji_t and not has_non_latin_script(romaji_t):
             out["romaji_title"] = romaji_t
-        if ru_t:
+        if ru_t and not has_non_latin_script(ru_t):
             out["ru_title"] = ru_t
+    episodes_obj = payload.get("episodes")
+    if isinstance(episodes_obj, Mapping):
+        ep_maps: list[dict[str, Any]] = []
+        for ep_key, ep_val in episodes_obj.items():
+            if not isinstance(ep_val, Mapping):
+                continue
+            raw_s = ep_val.get("seasonNumber")
+            raw_e = ep_val.get("episodeNumber")
+            raw_abs = ep_val.get("absoluteEpisodeNumber")
+            if raw_e is None and str(ep_key).isdigit():
+                raw_e = int(str(ep_key))
+            try:
+                s_num = int(raw_s) if raw_s is not None else 1
+                e_num = int(raw_e)
+            except (TypeError, ValueError):
+                continue
+            if s_num < 0 or e_num < 0:
+                continue
+            abs_num: int | None = None
+            if raw_abs is not None:
+                try:
+                    cand_abs = int(raw_abs)
+                    if cand_abs >= 0:
+                        abs_num = cand_abs
+                except (TypeError, ValueError):
+                    abs_num = None
+            tvdb_ep_id: int | None = None
+            if ep_val.get("tvdbId") is not None and str(ep_val.get("tvdbId")).strip().isdigit():
+                tvdb_ep_id = int(str(ep_val["tvdbId"]).strip())
+            anidb_eid = str(ep_val.get("anidbEid") or "").strip() or None
+            air_date = str(ep_val.get("airDate") or "").strip()[:10] or None
+            ep_maps.append(
+                {
+                    "season_number": s_num,
+                    "episode_number": e_num,
+                    "absolute_episode": abs_num,
+                    "anidb_episode_id": anidb_eid,
+                    "tvdb_episode_id": tvdb_ep_id,
+                    "air_date": air_date,
+                }
+            )
+        if ep_maps:
+            out["episode_mappings"] = ep_maps[:500]
     return out
+
+
+async def upsert_episode_mappings(
+    db: Database,
+    title_id: str,
+    mappings: list[Mapping[str, Any]],
+) -> int:
+    """Persist bidirectional (season, episode) <-> absolute_episode mappings via UPSERT."""
+    if not title_id or not mappings:
+        return 0
+    now_str = now_iso()
+    rows_to_write: list[tuple[Any, ...]] = []
+    for item in mappings:
+        try:
+            s_num = int(item["season_number"])
+            e_num = int(item["episode_number"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if s_num < 0 or e_num < 0:
+            continue
+        abs_ep = item.get("absolute_episode")
+        abs_val = int(abs_ep) if (abs_ep is not None and int(abs_ep) >= 0) else None
+        rows_to_write.append(
+            (
+                title_id,
+                s_num,
+                e_num,
+                abs_val,
+                item.get("anidb_episode_id"),
+                item.get("tvdb_episode_id"),
+                item.get("air_date"),
+                now_str,
+            )
+        )
+    if not rows_to_write:
+        return 0
+    await db.executemany(
+        """
+        INSERT INTO title_episode_mappings (
+            title_id, season_number, episode_number, absolute_episode,
+            anidb_episode_id, tvdb_episode_id, air_date, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(title_id, season_number, episode_number) DO UPDATE SET
+            absolute_episode = COALESCE(excluded.absolute_episode, title_episode_mappings.absolute_episode),
+            anidb_episode_id = COALESCE(excluded.anidb_episode_id, title_episode_mappings.anidb_episode_id),
+            tvdb_episode_id = COALESCE(excluded.tvdb_episode_id, title_episode_mappings.tvdb_episode_id),
+            air_date = COALESCE(excluded.air_date, title_episode_mappings.air_date),
+            updated_at = excluded.updated_at
+        """,
+        rows_to_write,
+    )
+    return len(rows_to_write)
+
+
+async def resolve_absolute_episode(
+    db: Database,
+    title_id: str,
+    season_number: int | None,
+    episode_number: int | None,
+) -> int | None:
+    """Fast lookup (season, episode) -> absolute_episode via UNIQUE(title_id, season_number, episode_number)."""
+    if not title_id or season_number is None or episode_number is None:
+        return None
+    try:
+        row = await db.fetchone(
+            """
+            SELECT absolute_episode
+            FROM title_episode_mappings
+            WHERE title_id = ? AND season_number = ? AND episode_number = ?
+            LIMIT 1
+            """,
+            (title_id, int(season_number), int(episode_number)),
+        )
+        if row is not None and row["absolute_episode"] is not None:
+            return int(row["absolute_episode"])
+    except Exception:
+        pass
+    return None
+
+
+async def resolve_season_episode_from_absolute(
+    db: Database,
+    title_id: str,
+    absolute_episode: int | None,
+) -> tuple[int, int] | None:
+    """Fast reverse lookup absolute_episode -> (season_number, episode_number) via idx_title_episode_mappings_abs."""
+    if not title_id or absolute_episode is None or int(absolute_episode) < 0:
+        return None
+    try:
+        row = await db.fetchone(
+            """
+            SELECT season_number, episode_number
+            FROM title_episode_mappings
+            WHERE title_id = ? AND absolute_episode = ?
+            LIMIT 1
+            """,
+            (title_id, int(absolute_episode)),
+        )
+        if row is not None:
+            return int(row["season_number"]), int(row["episode_number"])
+    except Exception:
+        pass
+    return None
 
 
 async def ensure_playback_ids(
@@ -250,6 +401,7 @@ async def ensure_playback_ids(
 
     neg_key = f"neg:{title_id}"
     if (has_imdb and not needs_latin) or _NEGATIVE_ENRICH_CACHE.get(neg_key):
+        abs_ep = await resolve_absolute_episode(db, title_id, season, episode)
         qs = build_search_query_set(
             title_row,
             ext_ids,
@@ -259,6 +411,7 @@ async def ensure_playback_ids(
             custom_query=custom_query,
             season=season,
             episode=episode,
+            absolute_episode=abs_ep,
         )
         return ext_ids, qs
 
@@ -438,6 +591,11 @@ async def ensure_playback_ids(
                 romaji_override = parsed_az["romaji_title"]
             if parsed_az.get("ru_title") and not ru_title_override:
                 ru_title_override = parsed_az["ru_title"]
+            if parsed_az.get("episode_mappings"):
+                try:
+                    await upsert_episode_mappings(db, title_id, parsed_az["episode_mappings"])
+                except Exception as exc:
+                    logger.debug("Persist Ani.zip episode mappings failed for %s: %s", title_id, exc)
 
     # Cache positive aliases in RAM (24h)
     if en_title_override or romaji_override or ru_title_override:
@@ -469,6 +627,7 @@ async def ensure_playback_ids(
         if not (updated_ext and updated_ext.imdb_id):
             _NEGATIVE_ENRICH_CACHE.set(neg_key, True)
 
+    abs_ep = await resolve_absolute_episode(db, title_id, season, episode)
     qs = build_search_query_set(
         title_row,
         updated_ext,
@@ -478,5 +637,6 @@ async def ensure_playback_ids(
         custom_query=custom_query,
         season=season,
         episode=episode,
+        absolute_episode=abs_ep,
     )
     return updated_ext, qs

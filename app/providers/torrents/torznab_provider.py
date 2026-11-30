@@ -301,7 +301,11 @@ class TorznabProvider(BaseMediaProvider):
         """Search Torznab indexer and return normalized torrent StreamVariantDTOs."""
         from app.providers.audio_parser import parse_audio_and_codecs
         from app.services.metadata_enricher import build_search_query_set
-        from app.services.stream_models import StreamVariantDTO, make_variant_id
+        from app.services.stream_models import (
+            StreamVariantDTO,
+            classify_indexer_script_target,
+            make_variant_id,
+        )
 
         qs = build_search_query_set(
             {
@@ -318,8 +322,14 @@ class TorznabProvider(BaseMediaProvider):
         )
         sid = ctx.source_id or "src_torznab"
         sname = str(ctx.source_config.get("source_name") or self.display_name)
+        script_target = classify_indexer_script_target(sname, ctx.source_base_url, self.provider_key)
+        tz_query = qs.torznab_query(target=script_target)
+        if script_target == "international" and not tz_query and not qs.imdb_id and not qs.tmdb_id:
+            return []
+        if not tz_query and not qs.imdb_id and not qs.tmdb_id:
+            return []
         items = await self.search_torrents(
-            query=qs.torznab_query(),
+            query=tz_query,
             imdb_id=qs.imdb_id,
             tmdb_id=qs.tmdb_id,
             content_type=qs.content_type,

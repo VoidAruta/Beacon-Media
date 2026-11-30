@@ -1,9 +1,13 @@
 """PC Cinema Web API (/api/web/v1/cinema/*): worlds, calendar, lists, voiceover resolve & progress."""
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
+import logging
 import re
 import secrets
+import time
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -22,8 +26,12 @@ from app.core.content_filter import (
     matches_display_filters,
 )
 from app.core.errors import ApiError
+from app.core.proxy_router import resolve_source_proxy_policy
 from app.core.time_utils import now_iso, to_iso_utc, utc_now
-from app.providers.metadata_catalog import get_title_external_ids
+from app.providers.metadata_catalog import (
+    get_title_external_ids,
+    upsert_catalog_titles,
+)
 from app.services.catalog_sync import (
     federated_fetch_catalog_page,
     federated_search_titles,
@@ -34,6 +42,15 @@ from app.services.playback_service import PlaybackService
 from app.services.recommender import apply_title_event_delta
 from app.services.torrserver import TorrentResolverService
 from app.services.watcher import check_new_episodes_once
+
+logger = logging.getLogger("beacon.web.cinema")
+
+LAZY_HYDRATION_BLOCKING_TIMEOUT_SEC = 2.2
+LAZY_HYDRATION_UPSTREAM_TIMEOUT_SEC = 6.0
+LAZY_HYDRATION_COOLDOWN_SEC = 120.0
+_HYDRATION_COOLDOWN_MAX = 256
+_HYDRATION_IN_FLIGHT: dict[str, asyncio.Task[bool]] = {}
+_HYDRATION_COOLDOWN: dict[str, float] = {}
 
 router = APIRouter(
     prefix="/api/web/v1/cinema",
@@ -986,21 +1003,167 @@ def _extract_franchise_prefix(title_text: str | None) -> str:
     return " ".join(words[:3]).strip()
 
 
-@router.get("/titles/{title_id}")
-async def cinema_title_detail(
+def _has_partial_card_metadata(title_row: Any) -> bool:
+    """Return True when card already has poster and episodes (or description for MOVIE)."""
+    has_poster = bool(
+        str(title_row["poster_url"] or "").strip()
+        or str(title_row["poster_source_url"] or "").strip()
+    )
+    if not has_poster:
+        return False
+    is_series = str(title_row["type"] or "").upper() == "SERIES"
+    if is_series:
+        return int(title_row["episodes_count"] or 0) > 0
+    return bool(str(title_row["short_description"] or "").strip())
+
+
+def _is_hydration_in_cooldown(title_id: str) -> bool:
+    exp = _HYDRATION_COOLDOWN.get(title_id)
+    if exp is None:
+        return False
+    if exp < time.monotonic():
+        _HYDRATION_COOLDOWN.pop(title_id, None)
+        return False
+    return True
+
+
+def _mark_hydration_cooldown(title_id: str) -> None:
+    if len(_HYDRATION_COOLDOWN) >= _HYDRATION_COOLDOWN_MAX:
+        try:
+            oldest = next(iter(_HYDRATION_COOLDOWN))
+            _HYDRATION_COOLDOWN.pop(oldest, None)
+        except StopIteration:
+            pass
+    _HYDRATION_COOLDOWN[title_id] = time.monotonic() + LAZY_HYDRATION_COOLDOWN_SEC
+
+
+async def _run_title_hydration(
+    db: Any,
+    registry: Any,
+    *,
     title_id: str,
-    request: Request,
-    profile_id: str | None = Query(default=None),
-) -> dict[str, Any]:
-    db = request.app.state.db
-    pid = await _resolve_profile_id(request, profile_id)
-    title_id = await _materialize_or_404(request, title_id)
+    source_id: str,
+    provider_key: str,
+    external_id: str,
+) -> bool:
+    """Fetch fresh title details & episodes from upstream provider and persist to SQLite."""
+    if not provider_key or provider_key == "seed_demo" or not external_id:
+        return False
+    provider = registry.get(provider_key) if registry is not None else None
+    if provider is None or not hasattr(provider, "get_title_details"):
+        return False
 
-    harvester = getattr(request.app.state, "catalog_harvester", None)
-    if harvester is not None:
-        harvester.enqueue_realtime(title_id)
+    cfg: dict[str, Any] = {}
+    try:
+        src_row = await db.fetchone(
+            "SELECT config_json, proxy_mode, proxy_profile_id, proxy_media FROM sources WHERE source_id = ?",
+            (source_id,),
+        )
+        if src_row is not None:
+            raw_cfg = src_row["config_json"]
+            if raw_cfg:
+                parsed_cfg = json.loads(str(raw_cfg))
+                if isinstance(parsed_cfg, dict):
+                    cfg.update(parsed_cfg)
+            proxy_policy = await resolve_source_proxy_policy(db, src_row)
+            cfg["_proxy_policy"] = proxy_policy.to_config_dict()
+    except Exception:
+        pass
 
-    title_row = await db.fetchone(
+    try:
+        sig = inspect.signature(provider.get_title_details)
+        accepts_cfg = "config" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        coro = (
+            provider.get_title_details(external_id, config=cfg)
+            if accepts_cfg
+            else provider.get_title_details(external_id)
+        )
+        detail = await asyncio.wait_for(coro, timeout=LAZY_HYDRATION_UPSTREAM_TIMEOUT_SEC)
+        if detail is None:
+            return False
+        cnt = await upsert_catalog_titles(
+            db,
+            None,
+            [detail],
+            source_id=source_id,
+            cache_images=False,
+        )
+        if cnt > 0:
+            await db.execute(
+                """
+                UPDATE titles
+                SET poster_url = poster_source_url
+                WHERE title_id = ?
+                  AND (poster_url IS NULL OR trim(poster_url) = '')
+                  AND poster_source_url IS NOT NULL
+                  AND trim(poster_source_url) != ''
+                """,
+                (title_id,),
+            )
+            return True
+    except Exception as exc:
+        logger.debug("Lazy hydration skipped for %s (%s): %s", title_id, provider_key, exc)
+    return False
+
+
+async def _hydrate_title_singleflight(
+    db: Any,
+    registry: Any,
+    title_row: Any,
+    *,
+    block_timeout: float,
+) -> bool:
+    """Per-title single-flight lazy hydration with strict blocking timeout (<= 2.5s)."""
+    title_id = str(title_row["title_id"])
+    task = _HYDRATION_IN_FLIGHT.get(title_id)
+    if task is None or task.done():
+        if _is_hydration_in_cooldown(title_id):
+            return False
+        source_id = str(title_row["source_id"] or "")
+        provider_key = str(title_row["provider_key"] or "")
+        external_id = str(title_row["external_id"] or "")
+        if not provider_key or provider_key == "seed_demo" or not external_id:
+            return False
+
+        task = asyncio.create_task(
+            _run_title_hydration(
+                db,
+                registry,
+                title_id=title_id,
+                source_id=source_id,
+                provider_key=provider_key,
+                external_id=external_id,
+            )
+        )
+        _HYDRATION_IN_FLIGHT[title_id] = task
+
+        def _cleanup(done_task: asyncio.Task[bool], tid: str = title_id) -> None:
+            if _HYDRATION_IN_FLIGHT.get(tid) is done_task:
+                _HYDRATION_IN_FLIGHT.pop(tid, None)
+            _mark_hydration_cooldown(tid)
+            try:
+                done_task.exception()
+            except BaseException:
+                pass
+
+        task.add_done_callback(_cleanup)
+
+    if block_timeout <= 0:
+        return False
+
+    clamped_timeout = min(float(block_timeout), 2.5)
+    try:
+        return bool(await asyncio.wait_for(asyncio.shield(task), timeout=clamped_timeout))
+    except asyncio.TimeoutError:
+        return False
+    except Exception:
+        return False
+
+
+async def _fetch_cinema_title_row(db: Any, pid: str, title_id: str) -> Any:
+    return await db.fetchone(
         """
         SELECT t.*, s.provider_key, s.name AS source_name,
                pts.watch_state, pts.web_list_status, pts.user_rating,
@@ -1014,8 +1177,41 @@ async def cinema_title_detail(
         """,
         (pid, title_id),
     )
+
+
+@router.get("/titles/{title_id}")
+async def cinema_title_detail(
+    title_id: str,
+    request: Request,
+    profile_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    db = request.app.state.db
+    pid = await _resolve_profile_id(request, profile_id)
+    title_id = await _materialize_or_404(request, title_id)
+
+    title_row = await _fetch_cinema_title_row(db, pid, title_id)
     if title_row is None:
         raise ApiError(404, "TITLE_NOT_FOUND", f"РўР°Р№С‚Р» '{title_id}' РЅРµ РЅР°Р№РґРµРЅ")
+
+    harvester = getattr(request.app.state, "catalog_harvester", None)
+    if _has_partial_card_metadata(title_row):
+        # Card already has poster + episodes/description: refresh strictly in background (0ms delay)
+        if harvester is not None:
+            harvester.enqueue_realtime(title_id)
+    elif _allow_network_providers(request):
+        # Missing poster or episodes: single-flight lazy hydration capped at <= 2.5s
+        hydrated = await _hydrate_title_singleflight(
+            db,
+            request.app.state.provider_registry,
+            title_row,
+            block_timeout=LAZY_HYDRATION_BLOCKING_TIMEOUT_SEC,
+        )
+        if hydrated:
+            refreshed_row = await _fetch_cinema_title_row(db, pid, title_id)
+            if refreshed_row is not None:
+                title_row = refreshed_row
+        elif harvester is not None:
+            harvester.enqueue_realtime(title_id)
 
     ep_rows = await db.fetchall(
         """

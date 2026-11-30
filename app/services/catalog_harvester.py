@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from datetime import datetime, timezone
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -277,7 +278,8 @@ class CatalogHarvester:
     async def _run_realtime_item(self, title_id: str) -> int:
         row = await self.db.fetchone(
             """
-            SELECT t.title_id, t.source_id, t.external_id, s.provider_key
+            SELECT t.title_id, t.source_id, t.external_id,
+                   s.provider_key, s.config_json, s.proxy_mode, s.proxy_profile_id, s.proxy_media
             FROM titles t
             JOIN sources s ON s.source_id = t.source_id
             WHERE t.title_id = ?
@@ -289,11 +291,23 @@ class CatalogHarvester:
         provider = self.registry.get(str(row["provider_key"]))
         if provider is None:
             return 0
+        cfg = _parse_cfg(row["config_json"])
         try:
-            detail = await asyncio.wait_for(
-                provider.get_title_details(str(row["external_id"])),
-                timeout=6.0,
+            proxy_policy = await resolve_source_proxy_policy(self.db, row)
+            cfg["_proxy_policy"] = proxy_policy.to_config_dict()
+        except Exception:
+            pass
+        try:
+            sig = inspect.signature(provider.get_title_details)
+            accepts_cfg = "config" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
+            coro = (
+                provider.get_title_details(str(row["external_id"]), config=cfg)
+                if accepts_cfg
+                else provider.get_title_details(str(row["external_id"]))
+            )
+            detail = await asyncio.wait_for(coro, timeout=6.0)
             if detail is not None:
                 cnt = await upsert_catalog_titles(
                     self.db,

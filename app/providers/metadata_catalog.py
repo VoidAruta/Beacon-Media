@@ -601,19 +601,37 @@ class TmdbCatalogProvider(BaseMediaProvider):
             if owns:
                 await client.aclose()
 
+    _DORAMA_ORIGIN_COUNTRIES: frozenset[str] = frozenset({"KR", "JP", "CN", "TW", "HK", "TH"})
+    _DORAMA_ORIGIN_LANGS: frozenset[str] = frozenset({"ko", "ja", "zh", "th"})
+    # Exclude Animation (16), Documentary (99), News (10763), Reality (10764), Talk (10767)
+    _NON_DORAMA_TV_GENRES: frozenset[int] = frozenset({16, 99, 10763, 10764, 10767})
+
     def _classify_tmdb_kind(
-        self, media_type: str, genres: list[dict[str, Any]], origin_countries: list[str]
+        self,
+        media_type: str,
+        genres: list[dict[str, Any]],
+        origin_countries: list[str],
+        *,
+        original_language: str | None = None,
     ) -> Literal["MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"]:
-        if media_type == "movie":
+        content_type: Literal["MOVIE", "SERIES"] = "MOVIE" if media_type == "movie" else "SERIES"
+        if content_type != "SERIES":
+            # Strictly keep Asian feature films (KR/JP/CN/TW/HK/TH) as MOVIE
             return "MOVIE"
         genre_ids = {int(g.get("id", 0)) for g in genres if g.get("id") is not None}
         countries = {str(c).upper() for c in origin_countries}
+        lang = (original_language or "").strip().lower()
+        if "-" in lang:
+            lang = lang.split("-", 1)[0]
         if 16 in genre_ids:
-            if "CN" in countries or "TW" in countries:
+            if (countries & {"CN", "TW", "HK"}) or lang == "zh":
                 return "DONGHUA"
-            if "JP" in countries:
+            if "JP" in countries or lang == "ja":
                 return "ANIME"
-        if countries & {"KR", "JP", "CN"} and 18 in genre_ids and 16 not in genre_ids:
+        # Apply DORAMA rule strictly for content_type == "SERIES" (live-action Asian series)
+        if (countries & self._DORAMA_ORIGIN_COUNTRIES or lang in self._DORAMA_ORIGIN_LANGS) and not (
+            genre_ids & self._NON_DORAMA_TV_GENRES
+        ):
             return "DORAMA"
         return "SERIES"
 
@@ -636,7 +654,10 @@ class TmdbCatalogProvider(BaseMediaProvider):
             ]
         country_label = ", ".join(origin_countries[:2]) or "Мир"
 
-        kind = self._classify_tmdb_kind(media_type, genres, origin_countries)
+        orig_lang_raw = str(data.get("original_language") or "").strip().lower() or None
+        kind = self._classify_tmdb_kind(
+            media_type, genres, origin_countries, original_language=orig_lang_raw
+        )
         title_str = str(
             data.get("title")
             or data.get("name")
@@ -648,7 +669,6 @@ class TmdbCatalogProvider(BaseMediaProvider):
         release_date_raw = data.get("release_date") or data.get("first_air_date")
         release_date_str = str(release_date_raw).strip() if release_date_raw else None
         year = _parse_year(release_date_str, 2024)
-        orig_lang_raw = str(data.get("original_language") or "").strip().lower() or None
         vote_count = int(data.get("vote_count") or 0)
         popularity = float(data.get("popularity") or 0.0)
 
@@ -876,8 +896,8 @@ class TmdbCatalogProvider(BaseMediaProvider):
                 listing = await self._request_json("tv/on_the_air", {"page": req_page}, config=cfg)
         elif kind_up == "DORAMA":
             params_d: dict[str, Any] = {
-                "with_origin_country": "KR|JP|CN",
-                "with_genres": "18",
+                "with_origin_country": "KR|JP|CN|TW",
+                "without_genres": "16,99,10763,10764,10767",
                 "sort_by": "popularity.desc",
                 "page": req_page,
             }

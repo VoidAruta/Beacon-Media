@@ -222,8 +222,14 @@ class JacRedProvider(BaseMediaProvider):
         root = (base_url or str(cfg.get("base_url") or "https://jacred.xyz")).strip().rstrip("/")
         api_key = str(cfg.get("api_key") or "").strip()
 
+        from app.services.stream_models import _contains_non_latin_asian
+
         q_ru = (query or "").strip()
         q_orig = (original_title or "").strip()
+        if _contains_non_latin_asian(q_ru):
+            q_ru = ""
+        if _contains_non_latin_asian(q_orig):
+            q_orig = ""
         clean_imdb = ""
         if imdb_id and str(imdb_id).strip():
             raw_imdb = str(imdb_id).strip()

@@ -22,6 +22,7 @@ FALLBACK_HTTP_STATUSES = {403, 451, 502, 503, 504, 520, 521, 522, 523, 524}
 _DIRECT_FAIL_CACHE: dict[str, float] = {}
 _DIRECT_FAIL_CACHE_MAX = 256
 _DIRECT_FAIL_TTL_SEC = 600.0
+DIRECT_CONNECT_TIMEOUT_SEC = 2.5
 
 
 def _host_of_url(url: Any) -> str | None:
@@ -55,6 +56,34 @@ def _mark_direct_failed(host: str | None) -> None:
         except StopIteration:
             pass
     _DIRECT_FAIL_CACHE[host] = time.time() + _DIRECT_FAIL_TTL_SEC
+
+
+def clear_direct_fail_cache() -> None:
+    """Clear the 10-minute RAM cache of domains unreachable via direct route."""
+    _DIRECT_FAIL_CACHE.clear()
+
+
+def is_host_in_direct_fail_cache(host_or_url: str) -> bool:
+    """Return True if host (or URL's host) is currently cached as direct-unreachable."""
+    host = _host_of_url(host_or_url) if "://" in host_or_url else host_or_url.strip().lower()
+    return _direct_failed_recently(host)
+
+
+def _clamp_direct_timeout(raw_timeout: Any) -> httpx.Timeout:
+    """Ensure auto_fallback direct probes fail fast on connect (<= 2.5s)."""
+    if isinstance(raw_timeout, httpx.Timeout):
+        conn = raw_timeout.connect
+        eff_conn = min(conn, DIRECT_CONNECT_TIMEOUT_SEC) if conn is not None else DIRECT_CONNECT_TIMEOUT_SEC
+        return httpx.Timeout(
+            connect=eff_conn,
+            read=raw_timeout.read,
+            write=raw_timeout.write,
+            pool=raw_timeout.pool,
+        )
+    if isinstance(raw_timeout, (int, float)) and raw_timeout > 0:
+        val = float(raw_timeout)
+        return httpx.Timeout(val, connect=min(val, DIRECT_CONNECT_TIMEOUT_SEC))
+    return httpx.Timeout(12.0, connect=DIRECT_CONNECT_TIMEOUT_SEC)
 
 
 @dataclass(frozen=True)
@@ -150,7 +179,7 @@ def create_http_client(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> httpx.AsyncClient:
     """Create an httpx.AsyncClient with trust_env=False and optional explicit proxy."""
-    eff_timeout = timeout if timeout is not None else httpx.Timeout(15.0, connect=3.5)
+    eff_timeout = timeout if timeout is not None else httpx.Timeout(15.0, connect=DIRECT_CONNECT_TIMEOUT_SEC)
     eff_limits = limits or httpx.Limits(max_connections=20, max_keepalive_connections=8)
     eff_headers = {"User-Agent": "BeaconMedia/1.0"}
     if headers:
@@ -214,7 +243,9 @@ class ProxyAwareHttpClient:
                 return await self._proxy.request(method, url, **kwargs)
             try:
                 self.last_route = "direct"
-                resp = await self._direct.request(method, url, **kwargs)
+                direct_kwargs = dict(kwargs)
+                direct_kwargs["timeout"] = _clamp_direct_timeout(kwargs.get("timeout"))
+                resp = await self._direct.request(method, url, **direct_kwargs)
                 if resp.status_code not in FALLBACK_HTTP_STATUSES:
                     return resp
                 logger.info(
@@ -316,7 +347,9 @@ class ProxyAwareHttpClient:
                 async with self._proxy.stream(method, url, **kwargs) as proxy_resp:
                     yield proxy_resp
                 return
-            req = self._direct.build_request(method, url, **kwargs)
+            direct_kwargs = dict(kwargs)
+            direct_kwargs["timeout"] = _clamp_direct_timeout(kwargs.get("timeout"))
+            req = self._direct.build_request(method, url, **direct_kwargs)
             resp: httpx.Response | None = None
             try:
                 self.last_route = "direct"
