@@ -293,6 +293,7 @@ class PlaybackResolveResponse(BaseModel):
     available_audio: list[dict[str, Any]] = Field(default_factory=list)
     quality_variants: list[dict[str, Any]] = Field(default_factory=list)
     alternative_streams: list[dict[str, Any]] = Field(default_factory=list)
+    playback_options: dict[str, Any] | None = None
     torrent_meta: dict[str, Any] | None = None
 
 

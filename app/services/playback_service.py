@@ -506,6 +506,10 @@ class PlaybackService:
         variant_id: str | None = None,
         studio_key: str | None = None,
         audio_type: str | None = None,
+        preferred_transport: str | None = None,
+        preferred_source_id: str | None = None,
+        preferred_info_hash: str | None = None,
+        include_torrents: bool | None = None,
         prefer_remux: bool = False,
     ) -> dict[str, Any]:
         caps = capabilities or {}
@@ -625,6 +629,10 @@ class PlaybackService:
             and not variant_id
             and not studio_key
             and not audio_type
+            and not preferred_transport
+            and not preferred_source_id
+            and not preferred_info_hash
+            and include_torrents is None
             and not prefer_remux
         ):
             cached_rows = await db.fetchall(
@@ -729,6 +737,10 @@ class PlaybackService:
             variant_id=variant_id,
             studio_key=studio_key,
             audio_type=audio_type,
+            preferred_transport=preferred_transport,
+            preferred_source_id=preferred_source_id,
+            preferred_info_hash=preferred_info_hash,
+            include_torrents=include_torrents,
             prefer_remux=prefer_remux,
             force_refresh=force_refresh,
             variant_pool_cache=variant_pool_cache,
@@ -736,22 +748,6 @@ class PlaybackService:
         if agg_result is not None:
             sel_v = agg_result.selected_variant
             use_proxy_agg = bool(agg_result.use_proxy)
-            if (
-                sel_v.transport == "http"
-                and require_tv_compat
-                and agg_result.stream_format == "HLS"
-                and not use_proxy_agg
-                and agg_result.stream_url.startswith(("http://", "https://"))
-            ):
-                needs_filter = await _evaluate_hls_codec_need(
-                    registry.http_client,
-                    agg_result.stream_url,
-                    agg_result.headers,
-                    settings,
-                )
-                if needs_filter:
-                    use_proxy_agg = True
-
             resolved_agg = ResolvedStreamDTO(
                 upstream_url=agg_result.stream_url,
                 fallback_upstream_url=agg_result.fallback_url,
@@ -768,6 +764,23 @@ class PlaybackService:
                 credits_start_sec=agg_result.credits_start_sec,
                 subtitles=list(agg_result.subtitles),
             )
+            if (
+                sel_v.transport == "http"
+                and require_tv_compat
+                and agg_result.stream_format == "HLS"
+                and not use_proxy_agg
+                and agg_result.stream_url.startswith(("http://", "https://"))
+            ):
+                try:
+                    resolved_agg = await _evaluate_hls_codec_need(
+                        registry.http_client,
+                        resolved_agg,
+                        require_tv_compat=require_tv_compat,
+                        max_height=effective_height,
+                    )
+                except IncompatibleCodecError:
+                    resolved_agg.use_proxy = True
+                    resolved_agg.needs_codec_filter = True
             winning_src = sel_v.source_id or "stream_aggregator"
 
             try:
@@ -885,10 +898,20 @@ class PlaybackService:
                 "duration_sec": agg_result.duration_sec or int(ep_row["duration_sec"] or 0),
                 "selected_variant_id": sel_v.variant_id,
                 "selected_studio_key": sel_v.studio_key,
+                "selected_info_hash": (
+                    sel_v.info_hash
+                    or (agg_result.torrent_meta.get("info_hash") if agg_result.torrent_meta else None)
+                ),
+                "remux_active": bool(
+                    agg_result.torrent_meta.get("remux_active", False)
+                    if agg_result.torrent_meta
+                    else False
+                ),
                 "transport": sel_v.transport,
                 "available_audio": agg_result.available_audio,
                 "quality_variants": agg_result.quality_variants,
                 "alternative_streams": agg_result.quality_variants,
+                "playback_options": agg_result.playback_options,
                 "torrent_meta": agg_result.torrent_meta,
                 "source_stats": agg_result.source_stats,
             }
@@ -1302,6 +1325,7 @@ class PlaybackService:
             available_audio=list(bundle.get("available_audio") or []),
             quality_variants=list(bundle.get("quality_variants") or []),
             alternative_streams=list(bundle.get("alternative_streams") or []),
+            playback_options=bundle.get("playback_options"),
             torrent_meta=bundle.get("torrent_meta"),
         )
 

@@ -257,6 +257,10 @@ class TitlePrefPutRequest(BaseModel):
     studio_name: str | None = Field(default=None, max_length=120)
     audio_type: Literal["DUB", "SUB", "ORIGINAL"] = "DUB"
     max_height: int = Field(default=1080, ge=360, le=2160)
+    preferred_transport: Literal["torrent", "http"] | None = None
+    preferred_source_id: str | None = Field(default=None, max_length=120)
+    preferred_info_hash: str | None = Field(default=None, max_length=64)
+    prefer_transcode: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1133,7 +1137,7 @@ async def get_profile_title_pref(
     await _require_profile(request, profile_id)
     row = await db.fetchone(
         """
-        SELECT studio_name, audio_type, max_height, updated_at
+        SELECT *
         FROM profile_title_prefs
         WHERE profile_id = ? AND title_id = ?
         """,
@@ -1146,14 +1150,23 @@ async def get_profile_title_pref(
             "studio_name": None,
             "audio_type": "DUB",
             "max_height": 1080,
+            "preferred_transport": None,
+            "preferred_source_id": None,
+            "preferred_info_hash": None,
+            "prefer_transcode": False,
             "updated_at": None,
         }
+    keys = row.keys()
     return {
         "profile_id": profile_id,
         "title_id": title_id,
         "studio_name": row["studio_name"],
         "audio_type": str(row["audio_type"]),
         "max_height": int(row["max_height"]),
+        "preferred_transport": row["preferred_transport"] if "preferred_transport" in keys else None,
+        "preferred_source_id": row["preferred_source_id"] if "preferred_source_id" in keys else None,
+        "preferred_info_hash": row["preferred_info_hash"] if "preferred_info_hash" in keys else None,
+        "prefer_transcode": bool(int(row["prefer_transcode"] or 0)) if "prefer_transcode" in keys else False,
         "updated_at": str(row["updated_at"]),
     }
 
@@ -1183,25 +1196,57 @@ async def put_profile_title_pref(
 
     now = now_iso()
     cleaned_studio = body.studio_name.strip() if body.studio_name and body.studio_name.strip() else None
+    cleaned_source_id = body.preferred_source_id.strip() if body.preferred_source_id and body.preferred_source_id.strip() else None
+    cleaned_info_hash = body.preferred_info_hash.strip().lower() if body.preferred_info_hash and body.preferred_info_hash.strip() else None
+    prefer_transcode_int = (1 if body.prefer_transcode else 0) if body.prefer_transcode is not None else None
+
     await db.execute(
         """
         INSERT INTO profile_title_prefs (
-            profile_id, title_id, studio_name, audio_type, max_height, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
+            profile_id, title_id, studio_name, audio_type, max_height,
+            preferred_transport, preferred_source_id, preferred_info_hash, prefer_transcode,
+            updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?)
         ON CONFLICT(profile_id, title_id) DO UPDATE SET
             studio_name = COALESCE(excluded.studio_name, profile_title_prefs.studio_name),
             audio_type = excluded.audio_type,
             max_height = excluded.max_height,
+            preferred_transport = COALESCE(excluded.preferred_transport, profile_title_prefs.preferred_transport),
+            preferred_source_id = COALESCE(excluded.preferred_source_id, profile_title_prefs.preferred_source_id),
+            preferred_info_hash = COALESCE(excluded.preferred_info_hash, profile_title_prefs.preferred_info_hash),
+            prefer_transcode = CASE WHEN ? IS NULL THEN profile_title_prefs.prefer_transcode ELSE ? END,
             updated_at = excluded.updated_at
         """,
-        (profile_id, title_id, cleaned_studio, body.audio_type, body.max_height, now),
+        (
+            profile_id,
+            title_id,
+            cleaned_studio,
+            body.audio_type,
+            body.max_height,
+            body.preferred_transport,
+            cleaned_source_id,
+            cleaned_info_hash,
+            prefer_transcode_int,
+            now,
+            prefer_transcode_int,
+            prefer_transcode_int,
+        ),
     )
+    saved = await db.fetchone(
+        "SELECT * FROM profile_title_prefs WHERE profile_id = ? AND title_id = ?",
+        (profile_id, title_id),
+    )
+    keys = saved.keys() if saved is not None else ()
     return {
         "profile_id": profile_id,
         "title_id": title_id,
-        "studio_name": cleaned_studio,
-        "audio_type": body.audio_type,
-        "max_height": body.max_height,
+        "studio_name": saved["studio_name"] if saved is not None else cleaned_studio,
+        "audio_type": str(saved["audio_type"]) if saved is not None else body.audio_type,
+        "max_height": int(saved["max_height"]) if saved is not None else body.max_height,
+        "preferred_transport": saved["preferred_transport"] if saved is not None and "preferred_transport" in keys else body.preferred_transport,
+        "preferred_source_id": saved["preferred_source_id"] if saved is not None and "preferred_source_id" in keys else cleaned_source_id,
+        "preferred_info_hash": saved["preferred_info_hash"] if saved is not None and "preferred_info_hash" in keys else cleaned_info_hash,
+        "prefer_transcode": bool(int(saved["prefer_transcode"] or 0)) if saved is not None and "prefer_transcode" in keys else bool(body.prefer_transcode or False),
         "updated_at": now,
     }
 

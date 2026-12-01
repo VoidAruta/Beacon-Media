@@ -172,11 +172,20 @@ def parse_torrent_metadata(
     return {
         "quality": quality,
         "resolution_height": detected_height or 720,
+        "source_type": parsed_audio.source_type,
+        "hdr_formats": list(parsed_audio.hdr_formats),
+        "video_codec": parsed_audio.video_codec,
+        "bit_depth": parsed_audio.bit_depth,
+        "is_hi10p": parsed_audio.is_hi10p,
+        "is_dv_p5": parsed_audio.is_dv_p5,
         "is_raw_original": parsed_audio.is_raw_original,
         "audio_tags": list(parsed_audio.audio_tags),
         "video_codecs": list(parsed_audio.video_codecs),
         "studio_key": parsed_audio.studio_key,
         "studio_name": parsed_audio.studio_name,
+        "audio_studio_key": parsed_audio.studio_key,
+        "audio_studio_name": parsed_audio.studio_name,
+        "audio_mode": parsed_audio.audio_mode,
         "audio_type": parsed_audio.audio_type,
         "language": parsed_audio.language,
         "studios": list(parsed_audio.studios),
@@ -202,6 +211,13 @@ class TorrentCandidateDTO:
     peers: int = 0
     quality: str = "1080p"
     resolution_height: int = 1080
+    source_type: str = "UNKNOWN"
+    video_codec: str = "UNKNOWN"
+    bit_depth: int = 8
+    hdr_formats: list[str] = field(default_factory=list)
+    audio_mode: str = "DUB"
+    is_hi10p: bool = False
+    is_dv_p5: bool = False
     audio_tags: list[str] = field(default_factory=list)
     video_codecs: list[str] = field(default_factory=list)
     is_raw_original: bool = False

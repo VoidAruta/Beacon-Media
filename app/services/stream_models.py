@@ -35,6 +35,14 @@ class StreamVariantDTO:
     quality_label: str = "1080p"
     video_codecs: tuple[str, ...] = ()
     container: str = "unknown"  # hls | mp4 | mkv | webm | unknown
+    source_type: str = "UNKNOWN"  # REMUX | BLURAY | BDRIP | WEB-DL | WEBRIP | HDTV | DVDRIP | CAM | UNKNOWN
+    video_codec: str = "UNKNOWN"  # H264 | HEVC | AV1 | VP9 | UNKNOWN
+    bit_depth: int = 8  # 8 | 10
+    hdr_formats: tuple[str, ...] = ()  # ("DV", "HDR10+", "HDR10", "HLG", "HDR")
+    audio_mode: str = "DUB"  # DUB | MVO | DVO | AVO | SUB | ORIGINAL
+    is_hi10p: bool = False
+    is_dv_p5: bool = False
+    tracker: str = ""
 
     # Activation payload
     stream_url: str | None = None
@@ -76,14 +84,22 @@ class StreamVariantDTO:
             "source_id": self.source_id,
             "source_name": self.source_name,
             "provider_key": self.provider_key,
+            "tracker": self.tracker,
             "audio_id": self.audio_id,
             "studio_key": self.studio_key,
             "studio_name": self.studio_name,
             "audio_type": self.audio_type,
+            "audio_mode": self.audio_mode,
             "language": self.language,
             "resolution_height": self.resolution_height,
             "quality": self.quality_label,
+            "source_type": self.source_type,
+            "video_codec": self.video_codec,
+            "bit_depth": self.bit_depth,
+            "hdr_formats": list(self.hdr_formats),
             "video_codecs": list(self.video_codecs),
+            "is_hi10p": self.is_hi10p,
+            "is_dv_p5": self.is_dv_p5,
             "container": self.container,
             "info_hash": self.info_hash,
             "file_idx": self.file_idx,
@@ -107,8 +123,8 @@ class AudioGroupDTO:
     audio_type: Literal["DUB", "SUB", "ORIGINAL"]
     language: str
     label: str
-    transports: list[Literal["http", "torrent"]]
-    qualities: list[int]
+    transports: list[Literal["http", "torrent"]] | tuple[str, ...]
+    qualities: list[int] | tuple[int, ...]
     best_variant_id: str
     best_score: float = 0.0
 
@@ -127,6 +143,97 @@ class AudioGroupDTO:
 
 
 @dataclass(slots=True)
+class PlaybackQualityNodeDTO:
+    """Resolution node inside a voiceover branch of PlaybackOptionsTree."""
+
+    height: int
+    quality_label: str
+    is_selected: bool
+    best_variant_id: str
+    releases: list[dict[str, Any]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "height": self.height,
+            "quality_label": self.quality_label,
+            "is_selected": self.is_selected,
+            "best_variant_id": self.best_variant_id,
+            "releases": list(self.releases),
+        }
+
+
+@dataclass(slots=True)
+class PlaybackVoiceoverNodeDTO:
+    """Voiceover / studio branch inside PlaybackOptionsTree."""
+
+    audio_id: str
+    studio_key: str
+    studio_name: str
+    audio_label: str
+    audio_type: Literal["DUB", "SUB", "ORIGINAL"]
+    audio_mode: str
+    language: str
+    is_selected: bool
+    best_variant_id: str
+    best_score: float
+    transports: tuple[str, ...]
+    max_height: int
+    qualities: list[PlaybackQualityNodeDTO]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "audio_id": self.audio_id,
+            "studio_key": self.studio_key,
+            "studio_name": self.studio_name,
+            "audio_label": self.audio_label,
+            "audio_type": self.audio_type,
+            "audio_mode": self.audio_mode,
+            "language": self.language,
+            "is_selected": self.is_selected,
+            "best_variant_id": self.best_variant_id,
+            "transports": list(self.transports),
+            "max_height": self.max_height,
+            "qualities": [q.to_dict() for q in self.qualities],
+        }
+
+
+@dataclass(slots=True)
+class PlaybackOptionsTreeDTO:
+    """Hierarchical PlaybackOptionsTree (Voiceover -> Quality -> Release) for the web/TV player."""
+
+    strategy: Literal["torrent_first", "hybrid", "direct_first"]
+    torrents_enabled: bool
+    torrents_searched: bool
+    can_search_torrents: bool
+    selected_variant_id: str
+    selected_audio_id: str
+    selected_studio_key: str
+    selected_transport: Literal["http", "torrent"]
+    selected_resolution: int
+    total_variants: int
+    transports_summary: dict[str, dict[str, Any]]
+    voiceovers: list[PlaybackVoiceoverNodeDTO]
+    source_stats: dict[str, dict[str, Any]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "strategy": self.strategy,
+            "torrents_enabled": self.torrents_enabled,
+            "torrents_searched": self.torrents_searched,
+            "can_search_torrents": self.can_search_torrents,
+            "selected_variant_id": self.selected_variant_id,
+            "selected_audio_id": self.selected_audio_id,
+            "selected_studio_key": self.selected_studio_key,
+            "selected_transport": self.selected_transport,
+            "selected_resolution": self.selected_resolution,
+            "total_variants": self.total_variants,
+            "transports_summary": self.transports_summary,
+            "voiceovers": [v.to_dict() for v in self.voiceovers],
+            "source_stats": self.source_stats,
+        }
+
+
+@dataclass(slots=True)
 class EpisodeCandidatePool:
     """Tier-1 RAM cache entry holding all discovered variants for one (title_id, episode_id)."""
 
@@ -135,9 +242,11 @@ class EpisodeCandidatePool:
     season_number: int
     episode_number: int
     variants: list[StreamVariantDTO]
-    source_stats: list[dict[str, Any]]
+    source_stats: dict[str, dict[str, Any]]
     created_mono: float
     expires_mono: float
+    strategy: str = "torrent_first"
+    torrents_searched: bool = True
 
     def is_expired(self, now_mono: float | None = None) -> bool:
         cur = time.monotonic() if now_mono is None else now_mono

@@ -268,18 +268,36 @@ async def remux_torrserver_audio_aac(
     hash: str = Query(..., min_length=8, max_length=128),
     index: int = Query(default=1, ge=1, le=5000),
     start: float = Query(default=0.0, ge=0.0, le=86400.0),
+    audio_index: int = Query(default=0, ge=0, le=32),
 ) -> StreamingResponse:
-    """On-the-fly FFmpeg remux (copy video, transcode audio AC3/DTS/Opus -> stereo AAC) for browser playback."""
+    """On-the-fly FFmpeg remux (copy video, transcode audio AC3/DTS/Opus -> stereo AAC) with ARM64 safeguards."""
+    from urllib.parse import urlparse, urlunparse
+
+    from app.services.remux_guard import (
+        REMUX_GUARD,
+        RemuxBusyError,
+        build_ffmpeg_remux_args,
+        scrub_url_credentials,
+        terminate_process_group,
+        validate_http_url,
+        validate_strict_info_hash,
+    )
+
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         raise ApiError(501, "FFMPEG_NOT_AVAILABLE", "FFmpeg не установлен в системе")
 
-    ih = extract_info_hash(hash) or hash.strip()
+    ih = validate_strict_info_hash(hash)
+    if not ih:
+        raise ApiError(400, "INVALID_INFO_HASH", "Некорректный info_hash торрента (ожидается 40-символьный SHA1 hex)")
+
     db = request.app.state.db
     ts_cfg = await get_torrserver_config(db)
     ts_url = str(ts_cfg.get("url") or "").strip()
     if not ts_url:
         raise ApiError(400, "TORRSERVER_NOT_CONFIGURED", "TorrServer не настроен")
+    if not validate_http_url(ts_url):
+        raise ApiError(400, "INVALID_TORRSERVER_URL", "Некорректный URL TorrServer (ожидается http/https)")
 
     client_helper = TorrServerClient(
         ts_url,
@@ -287,65 +305,58 @@ async def remux_torrserver_audio_aac(
         password=str(ts_cfg.get("password") or ""),
     )
     src_url = client_helper.build_stream_url(ih, file_index=index, play=True)
-    # Only embed Basic Auth for local ffmpeg input if configured (never returned to browser)
-    if client_helper.username or client_helper.password:
-        from urllib.parse import urlparse, urlunparse
+    if not validate_http_url(src_url):
+        raise ApiError(400, "INVALID_TORRSERVER_URL", "Некорректный URL потока TorrServer")
 
+    # Only embed Basic Auth for local ffmpeg input if configured (never returned to browser or logged)
+    if client_helper.username or client_helper.password:
         p = urlparse(src_url)
         creds = f"{quote(client_helper.username, safe='')}:{quote(client_helper.password, safe='')}@"
         src_url = urlunparse((p.scheme, f"{creds}{p.netloc}", p.path, p.params, p.query, p.fragment))
 
-    ffmpeg_args: list[str] = [
+    client_host = (request.client.host if request.client else "") or "local"
+    stream_key = f"{client_host}:{ih}:{index}"
+
+    try:
+        session_id = await REMUX_GUARD.acquire(stream_key)
+    except RemuxBusyError:
+        raise ApiError(
+            503,
+            "REMUX_BUSY",
+            "Сервер ремукса занят (достигнут лимит активных потоков). Попробуйте позже.",
+            retryable=True,
+            retry_after_sec=3,
+        ) from None
+
+    ffmpeg_args = build_ffmpeg_remux_args(
         ffmpeg_bin,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-fflags",
-        "+genpts+discardcorrupt",
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_on_network_error",
-        "1",
-        "-reconnect_delay_max",
-        "5",
-        "-rw_timeout",
-        "20000000",
-    ]
-    if start > 0.5:
-        ffmpeg_args.extend(["-ss", f"{start:.3f}"])
-    ffmpeg_args.extend(
-        [
-            "-i",
-            src_url,
-            "-map",
-            "0:v:0?",
-            "-map",
-            "0:a:0?",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-threads",
-            "2",
-            "-ac",
-            "2",
-            "-b:a",
-            "192k",
-            "-movflags",
-            "frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
-            "pipe:1",
-        ]
+        src_url,
+        start=start,
+        audio_index=audio_index,
     )
 
-    proc = await asyncio.create_subprocess_exec(
-        *ffmpeg_args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *ffmpeg_args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+    except Exception as exc:
+        await REMUX_GUARD.release(session_id)
+        raise ApiError(500, "FFMPEG_START_FAILED", f"Не удалось запустить FFmpeg: {exc}") from exc
+
+    if not REMUX_GUARD.attach_process(session_id, proc):
+        await terminate_process_group(proc)
+        raise ApiError(
+            409,
+            "REMUX_SUPERSEDED",
+            "Запрос ремукса заменён новым запросом перемотки",
+            retryable=True,
+        )
+
+    stall_timeout = REMUX_GUARD.stall_timeout_sec
 
     async def _stream_ffmpeg() -> AsyncIterator[bytes]:
         try:
@@ -353,27 +364,34 @@ async def remux_torrserver_audio_aac(
             while True:
                 if await request.is_disconnected():
                     break
-                chunk = await proc.stdout.read(65536)
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=stall_timeout)
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "FFmpeg remux stalled for %.1fs on %s/%s; terminating",
+                        stall_timeout,
+                        ih,
+                        index,
+                    )
+                    break
                 if not chunk:
                     break
                 yield chunk
         finally:
-            if proc.returncode is None:
-                proc.terminate()
+            await REMUX_GUARD.release(session_id)
+            if proc.returncode not in (None, 0, -15, -9) and proc.stderr is not None:
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
-                    proc.kill()
-            if proc.returncode not in (None, 0, -15) and proc.stderr is not None:
-                try:
-                    err_bytes = await proc.stderr.read(1024)
+                    err_bytes = await asyncio.wait_for(proc.stderr.read(1024), timeout=0.5)
                     if err_bytes:
+                        cleaned_err = scrub_url_credentials(
+                            err_bytes.decode("utf-8", errors="replace").strip()
+                        )
                         logger.warning(
                             "FFmpeg remux exited with rc=%s for %s/%s: %s",
                             proc.returncode,
                             ih,
                             index,
-                            err_bytes.decode("utf-8", errors="replace").strip(),
+                            cleaned_err,
                         )
                 except Exception:
                     pass

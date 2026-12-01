@@ -85,10 +85,29 @@ class CinemaPlaybackResolveRequest(BaseModel):
     studio_key: str | None = Field(default=None, max_length=80)
     variant_id: str | None = Field(default=None, max_length=120)
     audio_type: Literal["DUB", "SUB", "ORIGINAL"] | None = None
+    preferred_transport: Literal["torrent", "http"] | None = None
+    include_torrents: bool | None = None
     max_height: int = Field(default=1080, ge=360, le=2160)
     prefer_remux: bool = False
+    prefer_transcode: bool | None = None
     force_refresh: bool = False
     profile_id: str | None = None
+
+
+def _serialize_title_pref_row(row: Any) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    keys = row.keys()
+    return {
+        "studio_name": row["studio_name"],
+        "audio_type": str(row["audio_type"]),
+        "max_height": int(row["max_height"]),
+        "preferred_transport": row["preferred_transport"] if "preferred_transport" in keys else None,
+        "preferred_source_id": row["preferred_source_id"] if "preferred_source_id" in keys else None,
+        "preferred_info_hash": row["preferred_info_hash"] if "preferred_info_hash" in keys else None,
+        "prefer_transcode": bool(int(row["prefer_transcode"] or 0)) if "prefer_transcode" in keys else False,
+        "updated_at": str(row["updated_at"]),
+    }
 
 
 class CinemaProgressRequest(BaseModel):
@@ -1241,7 +1260,7 @@ async def cinema_title_detail(
 
     title_pref_row = await db.fetchone(
         """
-        SELECT studio_name, audio_type, max_height, updated_at
+        SELECT *
         FROM profile_title_prefs
         WHERE profile_id = ? AND title_id = ?
         """,
@@ -1393,16 +1412,7 @@ async def cinema_title_detail(
                     else None
                 )
             ),
-            "title_pref": (
-                {
-                    "studio_name": title_pref_row["studio_name"],
-                    "audio_type": str(title_pref_row["audio_type"]),
-                    "max_height": int(title_pref_row["max_height"]),
-                    "updated_at": str(title_pref_row["updated_at"]),
-                }
-                if title_pref_row
-                else None
-            ),
+            "title_pref": _serialize_title_pref_row(title_pref_row),
             "seasons": [
                 {"season_number": s, "episodes": sorted(eps, key=lambda e: int(e["episode_number"]))}
                 for s, eps in sorted(seasons_map.items(), key=lambda kv: (1 if kv[0] == 0 else 0, kv[0]))
@@ -1474,7 +1484,7 @@ async def cinema_title_streams(
     )
     title_pref_row = await db.fetchone(
         """
-        SELECT studio_name, audio_type, max_height, updated_at
+        SELECT *
         FROM profile_title_prefs
         WHERE profile_id = ? AND title_id = ?
         """,
@@ -1501,16 +1511,7 @@ async def cinema_title_streams(
             if (title_pref_row and title_pref_row["studio_name"])
             else (str(pref_row["studio_name"]) if pref_row else None)
         ),
-        "title_pref": (
-            {
-                "studio_name": title_pref_row["studio_name"],
-                "audio_type": str(title_pref_row["audio_type"]),
-                "max_height": int(title_pref_row["max_height"]),
-                "updated_at": str(title_pref_row["updated_at"]),
-            }
-            if title_pref_row
-            else None
-        ),
+        "title_pref": _serialize_title_pref_row(title_pref_row),
         "match_info": {
             "source": ext.get("match_source")
             or (
@@ -1622,11 +1623,33 @@ async def cinema_resolve_playback(
     requested_studio_key = body.studio_key.strip() if body.studio_key and body.studio_key.strip() else None
     requested_variant_id = body.variant_id.strip() if body.variant_id and body.variant_id.strip() else None
 
+    saved_pref = await db.fetchone(
+        "SELECT * FROM profile_title_prefs WHERE profile_id = ? AND title_id = ?",
+        (pid, body.title_id),
+    )
+    saved_pref_keys = saved_pref.keys() if saved_pref is not None else ()
+    saved_transport = (
+        str(saved_pref["preferred_transport"])
+        if saved_pref is not None and "preferred_transport" in saved_pref_keys and saved_pref["preferred_transport"]
+        else None
+    )
+    saved_source_id = (
+        str(saved_pref["preferred_source_id"])
+        if saved_pref is not None and "preferred_source_id" in saved_pref_keys and saved_pref["preferred_source_id"]
+        else None
+    )
+    saved_info_hash = (
+        str(saved_pref["preferred_info_hash"])
+        if saved_pref is not None and "preferred_info_hash" in saved_pref_keys and saved_pref["preferred_info_hash"]
+        else None
+    )
+    saved_prefer_transcode = (
+        bool(int(saved_pref["prefer_transcode"] or 0))
+        if saved_pref is not None and "prefer_transcode" in saved_pref_keys
+        else False
+    )
+
     if not effective_studio and not requested_studio_key and not requested_variant_id:
-        saved_pref = await db.fetchone(
-            "SELECT studio_name, audio_type FROM profile_title_prefs WHERE profile_id = ? AND title_id = ?",
-            (pid, body.title_id),
-        )
         if saved_pref and saved_pref["studio_name"]:
             effective_studio = str(saved_pref["studio_name"])
             if not chosen_audio_type and saved_pref["audio_type"]:
@@ -1662,6 +1685,24 @@ async def cinema_resolve_playback(
             )
         preferred_override = [effective_studio]
 
+    effective_transport = body.preferred_transport or (None if requested_variant_id else saved_transport)
+    effective_source_id = (
+        None
+        if (requested_variant_id or (body.preferred_transport and body.preferred_transport != saved_transport))
+        else saved_source_id
+    )
+    effective_info_hash = (
+        None
+        if (requested_variant_id or body.preferred_transport == "http")
+        else saved_info_hash
+    )
+    if body.prefer_remux:
+        effective_prefer_remux = True
+    elif body.prefer_transcode is not None:
+        effective_prefer_remux = bool(body.prefer_transcode)
+    else:
+        effective_prefer_remux = saved_prefer_transcode
+
     stream_tracker = getattr(request.app.state, "stream_tracker", None)
     if stream_tracker is not None:
         stream_tracker.mark_active(body.title_id)
@@ -1681,14 +1722,18 @@ async def cinema_resolve_playback(
         variant_id=requested_variant_id,
         studio_key=requested_studio_key,
         audio_type=chosen_audio_type,
-        prefer_remux=body.prefer_remux,
+        preferred_transport=effective_transport,
+        preferred_source_id=effective_source_id,
+        preferred_info_hash=effective_info_hash,
+        include_torrents=body.include_torrents,
+        prefer_remux=effective_prefer_remux,
     )
     title_full = bundle["title_row"]
     ep_row = bundle["ep_row"]
     resolved = bundle["resolved"]
     stream_id = bundle["stream_id"]
 
-    # Persist per-profile per-title voiceover & quality preference for cross-device continuity
+    # Persist per-profile per-title sticky preferences (migration 011 schema) for cross-episode continuity
     saved_studio = (
         resolved.studio_name
         if (requested_variant_id or requested_studio_key)
@@ -1701,18 +1746,66 @@ async def cinema_resolve_playback(
     )
     if saved_audio_type not in ("DUB", "SUB", "ORIGINAL"):
         saved_audio_type = "DUB"
+
+    resolved_transport = str(bundle.get("transport") or "http")
+    explicit_switch = bool(requested_variant_id or body.preferred_transport)
+    persisted_transport = (
+        resolved_transport
+        if explicit_switch and resolved_transport in ("torrent", "http")
+        else (saved_transport or (resolved_transport if resolved_transport in ("torrent", "http") else None))
+    )
+    persisted_source_id = (
+        str(bundle.get("winning_source_id") or "") or None
+        if explicit_switch or not saved_source_id
+        else saved_source_id
+    )
+    if resolved_transport == "torrent":
+        persisted_info_hash = (
+            str(bundle.get("selected_info_hash") or "") or saved_info_hash
+            if explicit_switch or not saved_info_hash
+            else saved_info_hash
+        )
+    elif explicit_switch:
+        persisted_info_hash = None
+    else:
+        persisted_info_hash = saved_info_hash
+
+    if body.prefer_transcode is not None:
+        persisted_prefer_transcode = 1 if body.prefer_transcode else 0
+    elif body.prefer_remux:
+        persisted_prefer_transcode = 1
+    else:
+        persisted_prefer_transcode = 1 if saved_prefer_transcode else 0
+
     await db.execute(
         """
         INSERT INTO profile_title_prefs (
-            profile_id, title_id, studio_name, audio_type, max_height, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
+            profile_id, title_id, studio_name, audio_type, max_height,
+            preferred_transport, preferred_source_id, preferred_info_hash, prefer_transcode,
+            updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(profile_id, title_id) DO UPDATE SET
             studio_name = COALESCE(excluded.studio_name, profile_title_prefs.studio_name),
             audio_type = excluded.audio_type,
             max_height = excluded.max_height,
+            preferred_transport = excluded.preferred_transport,
+            preferred_source_id = excluded.preferred_source_id,
+            preferred_info_hash = excluded.preferred_info_hash,
+            prefer_transcode = excluded.prefer_transcode,
             updated_at = excluded.updated_at
         """,
-        (pid, body.title_id, saved_studio, saved_audio_type, body.max_height, now_str),
+        (
+            pid,
+            body.title_id,
+            saved_studio,
+            saved_audio_type,
+            body.max_height,
+            persisted_transport,
+            persisted_source_id,
+            persisted_info_hash,
+            persisted_prefer_transcode,
+            now_str,
+        ),
     )
 
     prog = await db.fetchone(
@@ -1785,6 +1878,7 @@ async def cinema_resolve_playback(
         "duration_sec": int(bundle.get("duration_sec") or ep_row["duration_sec"] or 0),
         "quality_variants": bundle.get("quality_variants") or [],
         "alternative_streams": bundle.get("alternative_streams") or [],
+        "playback_options": bundle.get("playback_options"),
         "torrent_meta": bundle.get("torrent_meta"),
         "resume_position_sec": resume_sec,
         "intro_start_sec": ep_row["intro_start_sec"],

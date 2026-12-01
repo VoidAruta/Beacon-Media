@@ -35,6 +35,7 @@ from app.providers.registry import (
 )
 from app.services.catalog_harvester import CatalogHarvester
 from app.services.catalog_sync import TransientCatalogStore
+from app.services.remux_guard import shutdown_active_remux_processes
 from app.services.ui_builder import ensure_web_dist_built, needs_web_dist_build
 from app.services.watcher import maintenance_loop, watcher_loop
 
@@ -201,6 +202,8 @@ def create_app(
             # Graceful shutdown well within Beacon's 5-second SIGTERM budget (< 1s)
             catalog_harvester.stop()
             await offline_cache.stop()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(shutdown_active_remux_processes(), timeout=1.5)
             await ws_manager.close_all()
             for task in bg_tasks:
                 task.cancel()

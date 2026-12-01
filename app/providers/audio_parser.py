@@ -44,16 +44,65 @@ _NAMED_STUDIOS: tuple[
     ("animevost", "AnimeVost", "DUB", "ru", _wb(r"animevost|анимевост")),
     ("kodik", "Kodik", "DUB", "ru", _wb(r"kodik|кодик")),
     ("amber", "Amber", "DUB", "ru", _wb(r"amber[\s._\-]+studio")),
-    # Dorama RU studios
-    ("softbox", "SoftBox", "DUB", "ru", _wb(r"softbox|софтбокс")),
+    # Dorama RU studios & FSGs (strict word boundaries to prevent title false positives)
+    ("softbox", "SoftBox", "DUB", "ru", _wb(r"softbox(?:[\s._\-]+tv)?|софтбокс")),
     ("steponee", "StepOnee", "DUB", "ru", _wb(r"steponee|степони")),
-    ("highhopes", "HighHopes", "DUB", "ru", _wb(r"highhopes|high[\s._\-]+hopes")),
+    ("highhopes", "HighHopes", "DUB", "ru", _wb(r"highhopes|high[\s._\-]+hopes|хай[\s._\-]*хоупс")),
     ("greentea", "GreenTea", "DUB", "ru", _wb(r"greentea|green[\s._\-]+tea")),
-    ("dublik", "DubLik", "DUB", "ru", _wb(r"dublik(?:[\s._\-]+tv)?|дублик")),
+    ("dublik", "DubLik", "DUB", "ru", _wb(r"dublik(?:[\s._\-]+tv)?|дублик(?:[\s._\-]+тв)?")),
     ("lightbreeze", "Light Breeze", "DUB", "ru", _wb(r"light[\s._\-]+breeze")),
     ("ultradox", "Ультрадокс", "DUB", "ru", _wb(r"ultradox|ультрадокс")),
     ("tvg", "TVG", "DUB", "ru", _wb(r"tvg")),
-    ("mania_sub", "ФСГ Мания", "SUB", "ru", _wb(r"фсг[\s._\-]+мания|mania[\s._\-]+sub")),
+    ("doramaland", "Doramaland", "DUB", "ru", _wb(r"doramaland|дорамалэнд")),
+    (
+        "mania_sub",
+        "ФСГ Мания",
+        "SUB",
+        "ru",
+        _wb(r"(?:фсг|fsg)[\s._\-]+(?:мания|mania)|mania[\s._\-]+(?:sub|фсг|fsg)|мания[\s._\-]+(?:саб|суб)"),
+    ),
+    (
+        "cardinals_sub",
+        "FSG Cardinals",
+        "SUB",
+        "ru",
+        _wb(r"(?:фсг|fsg)[\s._\-]+(?:cardinals|кардиналс)|cardinals[\s._\-]+(?:sub|фсг|fsg)"),
+    ),
+    (
+        "bears_sub",
+        "FSG Bears",
+        "SUB",
+        "ru",
+        _wb(r"(?:фсг|fsg)[\s._\-]+(?:bears|беарс|биарс)|bears[\s._\-]+(?:sub|фсг|fsg)"),
+    ),
+    (
+        "zipper_sub",
+        "FSG Zipper",
+        "SUB",
+        "ru",
+        _wb(r"(?:фсг|fsg)[\s._\-]+(?:zipper|зиппер)|zipper[\s._\-]+(?:sub|фсг|fsg)"),
+    ),
+    (
+        "alliance_sub",
+        "FSG Альянс",
+        "SUB",
+        "ru",
+        _wb(r"(?:фсг|fsg)[\s._\-]+(?:альянс|alliance)|альянс[\s._\-]+(?:саб|суб|фсг|fsg)"),
+    ),
+    (
+        "azaleas_sub",
+        "ФСГ Азалии",
+        "SUB",
+        "ru",
+        _wb(r"(?:фсг|fsg)[\s._\-]+(?:азалии|azaleas)"),
+    ),
+    (
+        "fireflies_sub",
+        "FSG Fireflies",
+        "SUB",
+        "ru",
+        _wb(r"(?:фсг|fsg)[\s._\-]+(?:fireflies|светлячки)"),
+    ),
     # Movies & Series RU studios
     ("lostfilm", "LostFilm", "DUB", "ru", _wb(r"lostfilm|лостфильм")),
     ("hdrezka", "HDRezka Studio", "DUB", "ru", _wb(r"hdrezka(?:[\s._\-]+studio)?|резка[\s._\-]+студио")),
@@ -105,19 +154,38 @@ _LANG_MARKERS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
 )
 
 # ---------------------------------------------------------------------------
-# Video codecs & dynamic range (strictly separated from audio_tags!)
+# Video codecs, dynamic range, bit depth & release source (PTT/RTN style)
+# Strictly separated from audio_tags!
 # ---------------------------------------------------------------------------
 _VIDEO_CODEC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Dolby Vision", _wb(r"dolby[\s._\-]*vision|dovi|dv")),
     ("HDR10+", re.compile(r"(?<![a-z0-9])hdr10\+(?![a-z0-9])", re.IGNORECASE)),
     ("HDR10", _wb(r"hdr10")),
+    ("HLG", _wb(r"hlg")),
     ("HDR", _wb(r"hdr")),
     ("HEVC", _wb(r"hevc|x265|h\.?265")),
     ("AV1", _wb(r"av1")),
+    ("VP9", _wb(r"vp9|vp09")),
     ("AVC", _wb(r"x264|h\.?264|avc1?")),
-    ("10bit", _wb(r"10[\s._\-]?bit|10bit|hi10p?")),
-    ("REMUX", _wb(r"bdremux|remux")),
+    ("10bit", _wb(r"10[\s._\-]?bit|10bit|hi10p?|main[\s._\-]?10")),
+    ("REMUX", _wb(r"bdremux|uhd[\s._\-]?remux|remux")),
 )
+
+_SOURCE_TYPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("REMUX", _wb(r"bdremux|uhd[\s._\-]?remux|remux")),
+    ("BLURAY", _wb(r"blu[\s._\-]?ray|bdmv|uhd[\s._\-]?bd")),
+    ("BDRIP", _wb(r"bdrip|bd[\s._\-]?rip|brrip|bdr")),
+    ("WEB-DL", _wb(r"web[\s._\-]?dl|webdl|amzn[\s._\-]?web|nf[\s._\-]?web|dsnp[\s._\-]?web|atvp[\s._\-]?web")),
+    ("WEBRIP", _wb(r"web[\s._\-]?rip|webrip")),
+    ("HDTV", _wb(r"hdtv(?:rip)?|satrip|iptvrip|tvrip")),
+    ("DVDRIP", _wb(r"dvd[\s._\-]?rip|dvdrip|dvd9|dvd5")),
+    ("CAM", _wb(r"camrip|hdcam|telesync|hdts|ts[\s._\-]?rip|telecine")),
+)
+
+_HI10P_RE = _wb(r"hi10p?")
+_BIT10_RE = _wb(r"10[\s._\-]?bit|10bit|hi10p?|main[\s._\-]?10|yuv420p10\w*")
+_DV_P5_EXPLICIT_RE = _wb(r"dv[\s._\-]?p5|dovi[\s._\-]?p5|profile[\s._\-]?5|dv[\s._\-]?profile[\s._\-]?5")
+_DV_COMPAT_PROFILE_RE = _wb(r"dv[\s._\-]?p[78]|dovi[\s._\-]?p[78]|profile[\s._\-]?[78](?:\.1)?")
 
 # ---------------------------------------------------------------------------
 # Resolution extraction (strict word boundaries; no false matches on HDRezka/HDHub/WEBRip)
@@ -144,7 +212,7 @@ _PROVIDER_NOISE_RE = _wb(r"hdhub|yastream|penguplay|torrentio|mediafusion|comet|
 
 @dataclass(slots=True)
 class ParsedAudioInfo:
-    """Structured voiceover, language, and separated video codec metadata."""
+    """Structured PTT/RTN voiceover, language, and separated video release metadata."""
 
     studio_key: str
     studio_name: str
@@ -154,6 +222,22 @@ class ParsedAudioInfo:
     video_codecs: tuple[str, ...]
     is_raw_original: bool
     studios: list[tuple[str, str]]
+    resolution_height: int = 0
+    source_type: str = "UNKNOWN"
+    hdr_formats: tuple[str, ...] = ()
+    video_codec: str = "UNKNOWN"
+    bit_depth: int = 8
+    is_hi10p: bool = False
+    is_dv_p5: bool = False
+    audio_mode: str = "DUB"
+
+    @property
+    def audio_studio_key(self) -> str:
+        return self.studio_key
+
+    @property
+    def audio_studio_name(self) -> str:
+        return self.studio_name
 
 
 def extract_resolution_height(text: str, default: int = 720) -> int:
@@ -195,6 +279,16 @@ def quality_label_for_height(height: int, *, is_raw: bool = False) -> str:
     return "RAW / Original" if is_raw else "SD"
 
 
+def extract_source_type(text: str) -> str:
+    """Extract normalized release source type (REMUX, BLURAY, BDRIP, WEB-DL, WEBRIP, HDTV, DVDRIP, CAM, UNKNOWN)."""
+    if not text:
+        return "UNKNOWN"
+    for label, pat in _SOURCE_TYPE_PATTERNS:
+        if pat.search(text):
+            return label
+    return "UNKNOWN"
+
+
 def extract_video_codecs(text: str) -> tuple[str, ...]:
     """Extract video codec / HDR / bit-depth markers strictly separated from audio tags."""
     if not text:
@@ -210,6 +304,67 @@ def extract_video_codecs(text: str) -> tuple[str, ...]:
             seen.add(label)
             found.append(label)
     return tuple(found)
+
+
+def extract_video_release_details(
+    text: str,
+    *,
+    video_codecs: Sequence[str] | None = None,
+) -> dict[str, object]:
+    """Extract structured PTT/RTN video details: source_type, video_codec, hdr_formats, bit_depth, is_hi10p, is_dv_p5."""
+    blob = text or ""
+    extracted = extract_video_codecs(blob)
+    codecs_tuple = tuple(dict.fromkeys([*(video_codecs or ()), *extracted]))
+    upper_set = {c.upper() for c in codecs_tuple}
+
+    source_type = extract_source_type(blob)
+
+    # Canonical video codec (HEVC / AV1 / VP9 / H264 / UNKNOWN)
+    if "AV1" in upper_set:
+        video_codec = "AV1"
+    elif "HEVC" in upper_set or "H265" in upper_set or "H.265" in upper_set or "X265" in upper_set:
+        video_codec = "HEVC"
+    elif "VP9" in upper_set:
+        video_codec = "VP9"
+    elif "AVC" in upper_set or "H264" in upper_set or "H.264" in upper_set or "X264" in upper_set:
+        video_codec = "H264"
+    else:
+        video_codec = "UNKNOWN"
+
+    # HDR formats tuple: ("DV", "HDR10+", "HDR10", "HLG", "HDR")
+    hdr_list: list[str] = []
+    has_dv = "DOLBY VISION" in upper_set or "DV" in upper_set or "DOVI" in upper_set
+    if has_dv:
+        hdr_list.append("DV")
+    if "HDR10+" in upper_set:
+        hdr_list.append("HDR10+")
+    elif "HDR10" in upper_set:
+        hdr_list.append("HDR10")
+    elif "HDR" in upper_set:
+        hdr_list.append("HDR")
+    if "HLG" in upper_set:
+        hdr_list.append("HLG")
+    hdr_formats = tuple(hdr_list)
+
+    bit_depth = 10 if ("10BIT" in upper_set or "10-BIT" in upper_set or bool(_BIT10_RE.search(blob))) else 8
+    is_hi10p = bool(_HI10P_RE.search(blob)) or (video_codec == "H264" and bit_depth == 10)
+
+    # DV Profile 5 detection: explicit P5 OR Dolby Vision without HDR10/HDR10+/HDR/P7/P8 fallback layer
+    has_hdr_fallback = any(h in ("HDR10+", "HDR10", "HDR", "HLG") for h in hdr_formats) or bool(
+        _DV_COMPAT_PROFILE_RE.search(blob)
+    )
+    is_dv_p5 = bool(
+        has_dv and (bool(_DV_P5_EXPLICIT_RE.search(blob)) or not has_hdr_fallback)
+    )
+
+    return {
+        "source_type": source_type,
+        "video_codec": video_codec,
+        "hdr_formats": hdr_formats,
+        "bit_depth": bit_depth,
+        "is_hi10p": is_hi10p,
+        "is_dv_p5": is_dv_p5,
+    }
 
 
 def normalize_studio_key(studio_name: str | None) -> str:
@@ -252,12 +407,14 @@ def parse_audio_and_codecs(
     preferred: Sequence[str] | None = None,
     default_studio: str = "Русская озвучка",
 ) -> ParsedAudioInfo:
-    """Parse normalized studio, audio_type, language, audio_tags, and separated video_codecs."""
+    """Parse normalized studio, audio_type, language, audio_tags, and separated PTT/RTN video metadata."""
     voice_list = [str(v).strip() for v in (voices or ()) if str(v).strip()]
     blob = " ".join(part for part in (text or "", " ".join(voice_list), category or "") if part).strip()
     clean_for_audio = _PROVIDER_NOISE_RE.sub(" ", blob)
 
     video_codecs = extract_video_codecs(blob)
+    video_meta = extract_video_release_details(blob, video_codecs=video_codecs)
+    detected_height = extract_resolution_height(blob, default=0)
     is_raw = bool(_RAW_MARKERS_RE.search(blob)) or bool(category and _wb(r"raws?").search(category))
 
     # 1. Detect all named studios (word-boundary safe)
@@ -425,6 +582,20 @@ def parse_audio_and_codecs(
             chosen_key = normalize_studio_key(default_studio)
             chosen_lang = detected_langs[0] if detected_langs else "ru"
 
+    # 5. Determine fine-grained audio_mode (DUB / MVO / DVO / AVO / SUB / ORIGINAL)
+    if audio_type == "SUB":
+        audio_mode = "SUB"
+    elif audio_type == "ORIGINAL":
+        audio_mode = "ORIGINAL"
+    elif has_mvo and not has_dub:
+        audio_mode = "MVO"
+    elif has_dvo and not has_dub:
+        audio_mode = "DVO"
+    elif has_avo and not has_dub:
+        audio_mode = "AVO"
+    else:
+        audio_mode = "DUB"
+
     return ParsedAudioInfo(
         studio_key=chosen_key,
         studio_name=chosen_name,
@@ -434,4 +605,12 @@ def parse_audio_and_codecs(
         video_codecs=video_codecs,
         is_raw_original=is_raw,
         studios=studios,
+        resolution_height=detected_height,
+        source_type=str(video_meta["source_type"]),
+        hdr_formats=tuple(video_meta["hdr_formats"]),  # type: ignore[arg-type]
+        video_codec=str(video_meta["video_codec"]),
+        bit_depth=int(video_meta["bit_depth"]),  # type: ignore[arg-type]
+        is_hi10p=bool(video_meta["is_hi10p"]),
+        is_dv_p5=bool(video_meta["is_dv_p5"]),
+        audio_mode=audio_mode,
     )

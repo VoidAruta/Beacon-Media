@@ -259,8 +259,26 @@ def test_score_variant_exact_studio_vs_language_and_http_vs_torrent() -> None:
         source_priorities=priorities,
     )
 
-    # Equal voiceover + 1080p: instant HTTP beats torrent
-    assert s_http_lf > s_tor_lf
+    # Hybrid Torrent-First for MOVIE/SERIES: live torrent (seeders >= 3) beats HTTP at equal voiceover+1080p
+    assert s_tor_lf > s_http_lf
+    # Direct-First for ANIME: HTTP beats torrent at equal voiceover+1080p
+    s_http_anime = score_variant(
+        http_lostfilm_1080,
+        preferred_voiceovers=["LostFilm"],
+        target_height=1080,
+        ui_mode="web_full",
+        content_kind="ANIME",
+        source_priorities=priorities,
+    )
+    s_tor_anime = score_variant(
+        tor_lostfilm_1080,
+        preferred_voiceovers=["LostFilm"],
+        target_height=1080,
+        ui_mode="web_full",
+        content_kind="ANIME",
+        source_priorities=priorities,
+    )
+    assert s_http_anime > s_tor_anime
     # Desired voiceover 1080p torrent beats wrong voiceover HTTP 1080p
     assert s_tor_lf > s_http_other
     # Desired voiceover 1080p torrent beats desired voiceover HTTP 480p
@@ -1102,9 +1120,11 @@ def test_score_variant_web_full_prefers_avc_over_hevc_10bit() -> None:
     s_dv = score_variant(dv_title_1080, ui_mode="web_full", content_type="SERIES")
 
     assert s_avc - s_hevc == pytest.approx(60.0, abs=0.5)
-    assert s_avc - s_dv == pytest.approx(60.0, abs=0.5)
+    # Standalone Dolby Vision (Profile 5, no HDR10 fallback) gets -110 web_full penalty (+12 WEB-DL = -98 net vs unknown AVC)
+    assert s_avc - s_dv == pytest.approx(98.0, abs=0.5)
+    assert s_hevc > s_dv
 
-    # In android_tv (hardware HEVC/DV decoder), no -60 penalty applies
+    # In android_tv (hardware HEVC/DV decoder), no codec penalty applies
     s_avc_tv = score_variant(avc_1080, ui_mode="android_tv", content_type="SERIES")
     s_hevc_tv = score_variant(hevc_10bit_1080, ui_mode="android_tv", content_type="SERIES")
     assert s_avc_tv == pytest.approx(s_hevc_tv, abs=0.5)
