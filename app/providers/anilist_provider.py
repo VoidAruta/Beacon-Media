@@ -19,6 +19,9 @@ from app.providers.base import (
     ResolvedStreamDTO,
     StreamNotFoundError,
     clamp_catalog_limit,
+    is_future_air_date,
+    release_episode_sort_key,
+    utc_today_iso,
 )
 
 logger = logging.getLogger("beacon.provider.anilist")
@@ -332,42 +335,68 @@ class AniListCatalogProvider(BaseMediaProvider):
 
         title_id = f"ttl_anilist_{al_id_int}"
         episodes_list: list[EpisodeDTO] = []
+        today_iso = utc_today_iso()
         anizip_eps = (anizip or {}).get("episodes") if isinstance(anizip, dict) else None
         if not is_movie and isinstance(anizip_eps, dict):
-            parsed_eps: list[tuple[int, dict[str, Any]]] = []
+            parsed_by_se: dict[tuple[int, int], tuple[str, dict[str, Any]]] = {}
             for k, v in anizip_eps.items():
                 if not isinstance(v, dict):
                     continue
+                s_raw = v.get("seasonNumber")
+                if s_raw is not None:
+                    try:
+                        s_num = max(0, int(s_raw))
+                    except (TypeError, ValueError):
+                        s_num = 0 if str(k).upper().startswith("S") else 1
+                else:
+                    s_num = 0 if str(k).upper().startswith("S") else 1
                 ep_num_raw = v.get("episodeNumber") or v.get("episode") or k
-                if str(ep_num_raw).isdigit():
-                    parsed_eps.append((int(ep_num_raw), v))
-            parsed_eps.sort(key=lambda pair: pair[0])
-            for ep_num, ep_obj in parsed_eps[:200]:
+                if not str(ep_num_raw).isdigit():
+                    continue
+                ep_num = int(ep_num_raw)
+                if ep_num <= 0:
+                    continue
+                air_raw = str(v.get("airDate") or v.get("airDateUtc") or "").strip()
+                air_date = air_raw[:10] if len(air_raw) >= 10 else None
+                if is_future_air_date(air_date, today_iso=today_iso):
+                    continue
+                se_key = (s_num, ep_num)
+                if se_key not in parsed_by_se:
+                    parsed_by_se[se_key] = (str(k), v)
+            sorted_eps = sorted(
+                parsed_by_se.items(),
+                key=lambda item: release_episode_sort_key(item[0][0], item[0][1]),
+            )
+            for (s_num, ep_num), (_raw_k, ep_obj) in sorted_eps[:500]:
                 ep_titles = ep_obj.get("title") if isinstance(ep_obj.get("title"), dict) else {}
                 ep_name = (
                     str(ep_titles.get("ru") or ep_titles.get("en") or ep_titles.get("x-jat") or "").strip()
                     or f"Серия {ep_num}"
                 )
                 runtime_min = int(ep_obj.get("runtime") or ep_obj.get("length") or duration_min or 24)
-                air_date = str(ep_obj.get("airDate") or ep_obj.get("airDateUtc") or "")[:10] or None
+                air_raw = str(ep_obj.get("airDate") or ep_obj.get("airDateUtc") or "").strip()
+                air_date = air_raw[:10] if len(air_raw) >= 10 else None
                 episodes_list.append(
                     EpisodeDTO(
-                        episode_id=f"ep_{title_id}_s01_e{ep_num:03d}",
-                        season_number=1,
+                        episode_id=f"ep_{title_id}_s{s_num:02d}_e{ep_num:02d}",
+                        season_number=s_num,
                         episode_number=ep_num,
                         title=ep_name[:180],
                         subtitle=None,
                         duration_sec=max(60, runtime_min * 60),
                         air_date=air_date,
-                        external_episode_id=f"anilist:{al_id_int}:1:{ep_num}",
+                        external_episode_id=f"anilist:{al_id_int}:{s_num}:{ep_num}",
                         available_audio=[AudioTrackDTO("Оригинал", "Japanese (Original)", "ORIGINAL", orig_lang)],
                     )
                 )
-        elif not is_movie and episodes_total > 0:
-            for ep_num in range(1, min(episodes_total, 26) + 1):
+        elif not is_movie:
+            next_air = item.get("nextAiringEpisode") if isinstance(item.get("nextAiringEpisode"), dict) else {}
+            next_ep_num = int(next_air.get("episode") or 0) if next_air else 0
+            aired_eps = max(0, next_ep_num - 1) if next_ep_num > 0 else episodes_total
+            for ep_num in range(1, min(aired_eps, 500) + 1):
                 episodes_list.append(
                     EpisodeDTO(
-                        episode_id=f"ep_{title_id}_s01_e{ep_num:03d}",
+                        episode_id=f"ep_{title_id}_s01_e{ep_num:02d}",
                         season_number=1,
                         episode_number=ep_num,
                         title=f"Серия {ep_num}",
@@ -378,6 +407,7 @@ class AniListCatalogProvider(BaseMediaProvider):
                     )
                 )
 
+        real_seasons = {ep.season_number for ep in episodes_list if ep.season_number > 0}
         return MediaTitleDTO(
             title_id=title_id,
             type=content_type,
@@ -387,7 +417,7 @@ class AniListCatalogProvider(BaseMediaProvider):
             romaji_title=romaji,
             year=year,
             duration_minutes=duration_min,
-            seasons_count=0 if is_movie else 1,
+            seasons_count=0 if is_movie else max(1, len(real_seasons)),
             country_label=country_label,
             genres_label=", ".join(genres[:4]) if genres else "Аниме",
             rating=rating,

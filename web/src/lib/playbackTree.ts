@@ -6,6 +6,7 @@ import type {
   QualityVariantItem,
   ResolvedPlayback,
   StreamVariantNode,
+  TitleDetail,
   TorrentCandidate,
   TorrentFileNode,
 } from '../types';
@@ -375,6 +376,35 @@ export function pickNextFailoverCandidate(
   return { action: 'exhausted', reason: 'no_candidates' };
 }
 
+export function sortTitleSeasons(
+  seasons: TitleDetail['seasons'] | null | undefined,
+): TitleDetail['seasons'] {
+  if (!seasons || seasons.length === 0) return [];
+  return [...seasons]
+    .sort((a, b) => {
+      const aSpec = Number(a.season_number) === 0 ? 1 : 0;
+      const bSpec = Number(b.season_number) === 0 ? 1 : 0;
+      if (aSpec !== bSpec) return aSpec - bSpec;
+      return Number(a.season_number) - Number(b.season_number);
+    })
+    .map((s) => ({
+      ...s,
+      episodes: [...(s.episodes || [])].sort(
+        (a, b) => Number(a.episode_number) - Number(b.episode_number),
+      ),
+    }));
+}
+
+export function countTitleEpisodes(
+  seasons: TitleDetail['seasons'] | null | undefined,
+  fallbackCount: number = 0,
+): number {
+  if (!seasons || seasons.length === 0) return fallbackCount;
+  const mainSeasons = seasons.filter((s) => Number(s.season_number) > 0);
+  const targetSeasons = mainSeasons.length > 0 ? mainSeasons : seasons;
+  return targetSeasons.reduce((sum, s) => sum + (s.episodes?.length || 0), 0);
+}
+
 /**
  * Find a matching video file inside an already-mounted multi-file torrent pack
  * so episode switching (Next/Prev or Episodes Drawer) happens instantaneously
@@ -386,6 +416,7 @@ export function findMatchingTorrentPackFile(
     episodeId?: string | null;
     seasonNumber?: number | null;
     episodeNumber?: number | null;
+    absoluteEpisode?: number | null;
   },
 ): TorrentFileNode | null {
   if (!files || files.length === 0) return null;
@@ -400,7 +431,11 @@ export function findMatchingTorrentPackFile(
 
   const targetEp = target.episodeNumber != null ? Number(target.episodeNumber) : null;
   const targetSeason = target.seasonNumber != null ? Number(target.seasonNumber) : null;
+  const targetAbsEp = target.absoluteEpisode != null ? Number(target.absoluteEpisode) : null;
   if (targetEp == null || !Number.isFinite(targetEp) || targetEp <= 0) return null;
+
+  const hasTargetSeasonTag =
+    targetSeason != null && targetSeason > 0 && pool.some((f) => f.season === targetSeason);
 
   // Priority 2: exact (season, episode)
   if (targetSeason != null) {
@@ -408,6 +443,26 @@ export function findMatchingTorrentPackFile(
       (f) => f.season != null && f.episode != null && f.season === targetSeason && f.episode === targetEp,
     );
     if (exactSE) return exactSE;
+  }
+
+  // Priority 2b: continuous multi-season pack (e.g. S02E01 -> Ep 13)
+  if (
+    !hasTargetSeasonTag &&
+    targetSeason != null &&
+    targetSeason > 1 &&
+    targetAbsEp != null &&
+    Number.isFinite(targetAbsEp) &&
+    targetAbsEp > targetEp
+  ) {
+    const absStructured = pool.find(
+      (f) => f.episode != null && f.episode === targetAbsEp && (f.season == null || f.season <= 1),
+    );
+    if (absStructured) return absStructured;
+    const paddedAbs = String(targetAbsEp).padStart(2, '0');
+    const absERegex = new RegExp(`(?:^|[^0-9a-z])(?:E|EP|Episode|Серия)[._\\s-]*0?${targetAbsEp}(?:[^0-9]|$)`, 'i');
+    const absDashRegex = new RegExp(`(?:\\s-\\s|\\[)${paddedAbs}(?:\\s|\\]|\\.|v\\d)`, 'i');
+    const absByName = pool.find((f) => absERegex.test(f.name || f.path) || absDashRegex.test(f.name || f.path));
+    if (absByName) return absByName;
   }
 
   // Priority 3: single-season / absolute episode match when season is 1 or unspecified on files

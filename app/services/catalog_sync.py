@@ -25,7 +25,16 @@ from app.core.proxy_router import resolve_source_proxy_policy
 from app.core.time_utils import now_iso
 from app.db.connection import Database
 from app.media.image_cache import ImageCacheService
-from app.providers.base import MAX_CATALOG_BATCH_LIMIT, EpisodeDTO, MediaTitleDTO, clamp_catalog_limit
+from app.providers.base import (
+    MAX_CATALOG_BATCH_LIMIT,
+    EpisodeDTO,
+    MediaTitleDTO,
+    clamp_catalog_limit,
+    count_released_episodes,
+    released_episodes_count_sql,
+)
+
+_RELEASED_EPISODES_COUNT_SQL = released_episodes_count_sql("t")
 from app.providers.metadata_catalog import upsert_catalog_titles
 from app.providers.registry import ProviderRegistry
 from app.services.catalog_harvester import is_db_over_soft_limit
@@ -343,7 +352,12 @@ def serialize_federated_card(
     is_materialized: bool = False,
 ) -> dict[str, Any]:
     s = sqlite_row or {}
-    ep_count = int(s.get("episodes_count") or len(dto.episodes) or (1 if dto.type == "MOVIE" else 0))
+    dto_eps_count = count_released_episodes(dto.episodes, content_type=dto.type)
+    ep_count = int(
+        s["episodes_count"]
+        if "episodes_count" in s and s["episodes_count"] is not None
+        else (dto_eps_count or (1 if dto.type == "MOVIE" else 0))
+    )
     primary_source_id = str(s.get("source_id") or (sources[0]["source_id"] if sources else ""))
     primary_provider_key = str(s.get("provider_key") or (sources[0]["provider_key"] if sources else ""))
     orig_lang = infer_original_language(
@@ -608,7 +622,7 @@ async def _load_sqlite_overlays(
                     f"""
                     SELECT t.*, s.provider_key, s.name AS source_name,
                            pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
-                           (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
+                           {_RELEASED_EPISODES_COUNT_SQL} AS episodes_count
                     FROM titles t
                     JOIN sources s ON s.source_id = t.source_id
                     LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
@@ -622,7 +636,7 @@ async def _load_sqlite_overlays(
                     SELECT t.*, s.provider_key, s.name AS source_name,
                            NULL AS watch_state, NULL AS web_list_status,
                            NULL AS current_episode_id, NULL AS new_episode_id,
-                           (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
+                           {_RELEASED_EPISODES_COUNT_SQL} AS episodes_count
                     FROM titles t
                     JOIN sources s ON s.source_id = t.source_id
                     WHERE s.enabled = 1 AND t.title_id IN ({_sql_placeholders(len(chunk))})

@@ -41,6 +41,7 @@ from app.providers.audio_parser import (
     quality_label_for_height,
 )
 from app.providers.base import (
+    BaseMediaProvider,
     PlaybackContextDTO,
     TitleExternalIdsDTO,
     is_tv_incompatible_release,
@@ -320,7 +321,7 @@ def score_variant(
     if req_sk:
         req_sk_norm = _normalize_studio_token(req_sk)
         if v_studio_key == req_sk or (req_sk_norm and v_studio_norm == req_sk_norm):
-            score += 500.0
+            score += 1100.0
             audio_matched_exact = True
             if req_at and v_audio_type == req_at:
                 score += 20.0
@@ -333,9 +334,10 @@ def score_variant(
             pref_low = pref.casefold()
             pref_norm = _normalize_studio_token(pref)
             pref_canon = _canonical_studio_key_for_pref(pref).casefold()
+            exact_bonus = 1000.0 if idx == 0 else (450.0 - min(idx * 10.0, 60.0))
             if pref_low in ("original", "оригинал", "raw", "ja", "japanese"):
                 if v_audio_type == "ORIGINAL":
-                    score += 500.0 - min(idx * 5.0, 40.0)
+                    score += exact_bonus
                     audio_matched_exact = True
                     break
                 continue
@@ -344,7 +346,7 @@ def score_variant(
                 or (pref_canon and v_studio_key == pref_canon)
                 or (pref_norm and v_studio_norm and (pref_norm == v_studio_norm or pref_norm in v_studio_norm))
             ):
-                score += 500.0 - min(idx * 5.0, 40.0)
+                score += exact_bonus
                 audio_matched_exact = True
                 break
 
@@ -925,12 +927,18 @@ class UnifiedStreamAggregator:
         raw_url = str(getattr(res, "upstream_url", "") or getattr(res, "stream_url", "") or "").strip()
         if not raw_url:
             return out
-        studio_raw = str(getattr(res, "studio_name", "") or source_name or "Русская озвучка")
+        res_studio = str(getattr(res, "studio_name", "") or "").strip()
+        studio_raw = res_studio or source_name or "Русская озвучка"
         parsed = parse_audio_and_codecs(
             f"{studio_raw} {getattr(res, 'audio_label', '') or ''}",
             voices=[studio_raw],
             preferred=preferred_voiceovers,
             default_studio=studio_raw,
+        )
+        display_studio = (
+            res_studio
+            if res_studio and res_studio.casefold() not in ("русская озвучка", "unknown")
+            else parsed.studio_name
         )
         fmt = str(getattr(res, "format", "HLS") or "HLS").upper()
         container = "mp4" if fmt == "MP4" or ".mp4" in raw_url.lower().split("?")[0] else "hls"
@@ -949,7 +957,7 @@ class UnifiedStreamAggregator:
                 source_name=source_name,
                 provider_key=provider_key,
                 studio_key=parsed.studio_key,
-                studio_name=parsed.studio_name,
+                studio_name=display_studio,
                 audio_type=resolved_audio_type,  # type: ignore[arg-type]
                 language=parsed.language,
                 resolution_height=height,
@@ -1025,12 +1033,15 @@ class UnifiedStreamAggregator:
         if prefer_anime_original_no_subs:
             return any(v.audio_type == "ORIGINAL" for v in variants)
         if preferred_voiceovers:
-            pref_norms = [_normalize_studio_token(p) for p in preferred_voiceovers if _normalize_studio_token(p)]
-            if pref_norms:
+            top_pref = str(preferred_voiceovers[0] or "").strip()
+            top_norm = _normalize_studio_token(top_pref)
+            top_canon = _normalize_studio_token(_canonical_studio_key_for_pref(top_pref)) if top_pref else ""
+            top_tokens = [t for t in (top_norm, top_canon) if t]
+            if top_tokens:
                 for v in variants:
                     vn = _normalize_studio_token(v.studio_name)
                     vk = _normalize_studio_token(v.studio_key)
-                    for pn in pref_norms[:3]:
+                    for pn in top_tokens:
                         if pn == vn or pn == vk or (len(pn) >= 4 and (pn in vn or vn in pn)):
                             return True
                 return False
@@ -1375,13 +1386,16 @@ class UnifiedStreamAggregator:
                             )
 
                             found: list[StreamVariantDTO] = []
-                            if pkey == "stremio_addon" and hasattr(provider, "collect_variants"):
+                            has_custom_collect = (
+                                type(provider).collect_variants is not BaseMediaProvider.collect_variants
+                            )
+                            if pkey == "stremio_addon" and has_custom_collect:
                                 found = await provider.collect_variants(
                                     ctx,
                                     source_name=sname,
                                     include_torrents=stremio_include_torrents,
                                 )
-                            elif hasattr(provider, "collect_variants"):
+                            elif has_custom_collect:
                                 found = await provider.collect_variants(ctx)
                             else:
                                 if hasattr(provider, "resolve_for_title"):
@@ -1939,6 +1953,11 @@ class UnifiedStreamAggregator:
                 tried_torrent_keys.add(t_dedup)
                 torrent_attempts += 1
 
+                abs_ep = (
+                    await resolve_absolute_episode(db, title_id, season_num, episode_num)
+                    if content_type == "SERIES" and season_num > 1
+                    else None
+                )
                 try:
                     resolved_ts = await resolve_torrent_with_torrserver(
                         db,
@@ -1947,6 +1966,7 @@ class UnifiedStreamAggregator:
                         poster=str(title_row.get("poster_url") or "") or None,
                         season=season_num if content_type == "SERIES" else None,
                         episode=episode_num if content_type == "SERIES" else None,
+                        absolute_episode=abs_ep,
                         file_idx=cand.file_idx if cand.file_idx_base == 0 else None,
                         selected_file_id=cand.file_idx if cand.file_idx_base == 1 else None,
                         http_client=shared_hc,

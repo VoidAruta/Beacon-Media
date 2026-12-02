@@ -19,7 +19,11 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatDuration, KIND_LABELS, LIST_STATUS_LABELS } from '../lib/api';
-import { groupTorrentCandidatesByVoiceover } from '../lib/playbackTree';
+import {
+  countTitleEpisodes,
+  groupTorrentCandidatesByVoiceover,
+  sortTitleSeasons,
+} from '../lib/playbackTree';
 import type {
   MatchCandidate,
   TitleCard,
@@ -205,9 +209,12 @@ export function TitleDetailPage({
         if (!parallelStreamsStarted && d.title_id) {
           void loadStreams(d.title_id);
         }
-        if (d.seasons.length > 0) {
+        const orderedSeasons = sortTitleSeasons(d.seasons);
+        if (orderedSeasons.length > 0) {
           setActiveSeason((prev) =>
-            d.seasons.some((s) => s.season_number === prev) ? prev : d.seasons[0].season_number,
+            orderedSeasons.some((s) => s.season_number === prev)
+              ? prev
+              : orderedSeasons[0].season_number,
           );
         }
         // Prioritize server-side per-profile title preference for cross-device sync (PC <-> Mobile <-> TV)
@@ -542,14 +549,15 @@ export function TitleDetailPage({
       : detail?.available_studios || [];
   const effectivePlayableStatus =
     streamsInfo?.playable_status || detail?.playable_status || previewCard.playable_status;
-  const seasonObj = detail
-    ? detail.seasons.find((s) => s.season_number === activeSeason) || detail.seasons[0]
+  const sortedSeasons = useMemo(() => sortTitleSeasons(detail?.seasons), [detail?.seasons]);
+  const seasonObj = sortedSeasons.length > 0
+    ? sortedSeasons.find((s) => s.season_number === activeSeason) || sortedSeasons[0]
     : undefined;
-  const primaryEpisode = detail
-    ? detail.seasons
+  const primaryEpisode = sortedSeasons.length > 0
+    ? sortedSeasons
         .flatMap((s) => s.episodes)
-        .find((e) => e.episode_id === (detail.new_episode_id || detail.current_episode_id)) ||
-      detail.seasons[0]?.episodes[0]
+        .find((e) => e.episode_id === (detail?.new_episode_id || detail?.current_episode_id)) ||
+      sortedSeasons[0]?.episodes[0]
     : undefined;
   const hasResume = Boolean(
     primaryEpisode && (primaryEpisode.position_sec > 15 || previewCard.watch_state === 'IN_PROGRESS'),
@@ -627,9 +635,9 @@ export function TitleDetailPage({
                   )}
                   {(() => {
                     const _cnt =
-                      detail && detail.seasons
-                        ? detail.seasons.flatMap((ss: any) => ss.episodes || []).length
-                        : previewCard.episodes_count;
+                      sortedSeasons.length > 0
+                        ? countTitleEpisodes(sortedSeasons, detail?.episodes_count ?? previewCard.episodes_count)
+                        : (detail?.episodes_count ?? previewCard.episodes_count);
                     return _cnt > 0 && previewCard.type === 'SERIES' ? (
                       <>
                         <span aria-hidden="true">·</span>
@@ -1249,12 +1257,12 @@ export function TitleDetailPage({
               ))}
             </div>
           </section>
-        ) : detail && detail.type === 'SERIES' && detail.seasons.length > 0 && (
+        ) : detail && detail.type === 'SERIES' && sortedSeasons.length > 0 && (
           <section className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-lg font-semibold text-white mr-2">Сезоны и серии</h2>
-                {detail.seasons.map((s) => (
+                {sortedSeasons.map((s) => (
                   <button
                     key={s.season_number}
                     type="button"
@@ -1265,7 +1273,7 @@ export function TitleDetailPage({
                         : 'bg-[#181C23] border border-white/[0.08] text-slate-300 hover:text-white'
                     }`}
                   >
-                    Сезон {s.season_number}
+                    {s.season_number === 0 ? 'Спешлы' : `Сезон ${s.season_number}`}
                   </button>
                 ))}
               </div>

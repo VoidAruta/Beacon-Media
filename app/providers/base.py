@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 import httpx
@@ -158,6 +160,85 @@ class EpisodeDTO:
     air_date: str | None = None
     available_audio: list[AudioTrackDTO] = field(default_factory=list)
     subtitles: list[dict[str, str]] = field(default_factory=list)
+
+
+_AIR_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def utc_today_iso() -> str:
+    """Return today's UTC calendar date as YYYY-MM-DD."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def is_future_air_date(air_date: str | None, *, today_iso: str | None = None) -> bool:
+    """Return True when air_date encodes a valid YYYY-MM-DD strictly in the future."""
+    if not air_date:
+        return False
+    raw = str(air_date).strip()
+    if not _AIR_DATE_RE.match(raw):
+        return False
+    ref = today_iso or utc_today_iso()
+    return raw[:10] > ref
+
+
+def release_episode_sort_key(season_number: int, episode_number: int) -> tuple[int, int, int]:
+    """Numerical release-order sort key: regular seasons 1..N first, specials (season 0) last."""
+    s_num = int(season_number)
+    e_num = int(episode_number)
+    return (1 if s_num == 0 else 0, s_num, e_num)
+
+
+def count_released_episodes(
+    episodes: Sequence[EpisodeDTO | Mapping[str, Any]],
+    *,
+    content_type: str = "SERIES",
+    today_iso: str | None = None,
+) -> int:
+    """Count distinct released/actual episodes (excluding future air dates, duplicates, and specials when regular seasons exist)."""
+    ref = today_iso or utc_today_iso()
+    seen_all: set[tuple[int, int]] = set()
+    seen_main: set[tuple[int, int]] = set()
+    for ep in episodes:
+        if isinstance(ep, Mapping):
+            s_num = int(ep.get("season_number") or 0)
+            e_num = int(ep.get("episode_number") or 0)
+            air_d = ep.get("air_date")
+        else:
+            s_num = int(ep.season_number)
+            e_num = int(ep.episode_number)
+            air_d = ep.air_date
+        if is_future_air_date(str(air_d) if air_d else None, today_iso=ref):
+            continue
+        key = (s_num, e_num)
+        seen_all.add(key)
+        if s_num > 0:
+            seen_main.add(key)
+    if str(content_type).upper() == "MOVIE":
+        return 1 if (seen_all or episodes) else 0
+    if seen_main:
+        return len(seen_main)
+    return len(seen_all)
+
+
+def released_episodes_count_sql(title_alias: str = "t") -> str:
+    """Correlated SQLite subquery counting distinct aired episodes (season > 0 preferred, no future dates)."""
+    return (
+        "(SELECT CASE "
+        f"WHEN {title_alias}.type = 'MOVIE' THEN COUNT(DISTINCT ex.season_number || ':' || ex.episode_number) "
+        "WHEN EXISTS ("
+        "SELECT 1 FROM episodes ex2 "
+        f"WHERE ex2.title_id = {title_alias}.title_id AND ex2.season_number > 0 "
+        "AND (ex2.air_date IS NULL OR trim(ex2.air_date) = '' OR substr(trim(ex2.air_date), 1, 10) <= date('now'))"
+        ") THEN COUNT(DISTINCT CASE "
+        "WHEN ex.season_number > 0 "
+        "AND (ex.air_date IS NULL OR trim(ex.air_date) = '' OR substr(trim(ex.air_date), 1, 10) <= date('now')) "
+        "THEN ex.season_number || ':' || ex.episode_number END) "
+        "ELSE COUNT(DISTINCT CASE "
+        "WHEN ex.air_date IS NULL OR trim(ex.air_date) = '' OR substr(trim(ex.air_date), 1, 10) <= date('now') "
+        "THEN ex.season_number || ':' || ex.episode_number END) "
+        "END "
+        f"FROM episodes ex WHERE ex.title_id = {title_alias}.title_id)"
+    )
 
 
 @dataclass

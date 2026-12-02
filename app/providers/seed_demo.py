@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.providers.audio_parser import normalize_studio_key
 from app.providers.base import (
     AudioTrackDTO,
     BaseMediaProvider,
@@ -12,6 +13,7 @@ from app.providers.base import (
     ResolvedStreamDTO,
     StreamNotFoundError,
 )
+from app.services.stream_models import StreamVariantDTO, make_variant_id
 
 # Public standard H.264 8-bit SDR + AAC-LC 2.0 HLS test streams (Apple / Mux)
 DEMO_HLS_1080 = "https://test-streams.mux.dev/x36xhzz/url_0/193039199_mp4_h264_aac_hd_7.m3u8"
@@ -854,6 +856,52 @@ class SeedDemoProvider(BaseMediaProvider):
         if not t:
             return []
         return [ep for ep in t.episodes if ep.season_number == season]
+
+    async def collect_variants(self, ctx: PlaybackContextDTO) -> list[StreamVariantDTO]:
+        """Expose all demo voiceover tracks across 1080p/720p/480p for unified pool selection."""
+        if (
+            ctx.title_source_id
+            and ctx.title_source_id != "src_seed_demo"
+            and ctx.external_episode_id not in self._ep_audio
+        ):
+            return []
+        if ctx.external_episode_id not in self._ep_audio and ctx.title_source_id not in ("", "src_seed_demo"):
+            return []
+        tracks = self._ep_audio.get(ctx.external_episode_id) or [
+            AudioTrackDTO("Русская озвучка", "Русская озвучка", "DUB", "ru")
+        ]
+        src_id = ctx.source_id or ctx.title_source_id or "src_seed_demo"
+        out: list[StreamVariantDTO] = []
+        for track in tracks:
+            s_key = normalize_studio_key(track.studio_name)
+            for height, url in ((1080, DEMO_HLS_1080), (720, DEMO_HLS_720), (480, DEMO_HLS_480)):
+                out.append(
+                    StreamVariantDTO(
+                        variant_id=make_variant_id(
+                            "http",
+                            src_id,
+                            f"{ctx.external_episode_id}:{track.studio_name}:{track.audio_type}:{height}",
+                        ),
+                        transport="http",
+                        source_id=src_id,
+                        source_name=self.display_name,
+                        provider_key=self.provider_key,
+                        studio_key=s_key,
+                        studio_name=track.studio_name,
+                        audio_type=track.audio_type,
+                        language=track.language,
+                        resolution_height=height,
+                        quality_label=f"{height}p",
+                        video_codecs=("h264",),
+                        video_codec="H264",
+                        container="hls",
+                        stream_url=url,
+                        headers={"User-Agent": "BeaconTV/1.0"},
+                        raw_title=f"{self.display_name} {track.studio_name} {height}p",
+                        use_proxy=True,
+                    )
+                )
+        return out
 
     async def resolve_for_title(self, ctx: PlaybackContextDTO) -> ResolvedStreamDTO:
         if (

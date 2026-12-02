@@ -670,6 +670,7 @@ class TorrServerClient:
         *,
         season: int | None = None,
         episode: int | None = None,
+        absolute_episode: int | None = None,
         preferred_file_idx: int | None = None,
         file_idx_base: int = 0,
     ) -> TorrServerFileDTO | None:
@@ -705,11 +706,29 @@ class TorrServerClient:
         non_sample = [f for f in pool if not _SAMPLE_RE.search(f.path)] or pool
 
         if episode is not None and episode > 0:
+            has_target_season = season is not None and season > 0 and any(
+                f.season == season for f in non_sample
+            )
             # 1. Exact season + episode match
             if season is not None and season > 0:
                 exact = [f for f in non_sample if f.season == season and f.episode == episode]
                 if exact:
                     return max(exact, key=lambda x: x.length)
+            # 1b. Multi-season anime/donghua pack using continuous absolute numbering (e.g. S02E01 -> Ep 13)
+            if (
+                not has_target_season
+                and season is not None
+                and season > 1
+                and absolute_episode is not None
+                and absolute_episode > episode
+            ):
+                abs_match = [
+                    f
+                    for f in non_sample
+                    if f.episode == absolute_episode and (f.season is None or f.season <= 1)
+                ]
+                if abs_match:
+                    return max(abs_match, key=lambda x: x.length)
             # 2. Episode match with unspecified season (single-season packs / doramas / anime)
             ep_only = [
                 f
@@ -718,10 +737,21 @@ class TorrServerClient:
             ]
             if ep_only:
                 return max(ep_only, key=lambda x: x.length)
-            # 3. Fallback: Nth naturally sorted video file in pack if pack has >= episode video files
+            # 3. Fallback: Nth naturally sorted video file in pack (using absolute_episode if single pack covers S2+)
             sorted_by_name = sorted(non_sample, key=lambda x: _natural_sort_key(x.path))
-            if 1 <= episode <= len(sorted_by_name):
-                return sorted_by_name[episode - 1]
+            target_ordinal = (
+                absolute_episode
+                if (
+                    not has_target_season
+                    and season is not None
+                    and season > 1
+                    and absolute_episode is not None
+                    and absolute_episode > episode
+                )
+                else episode
+            )
+            if 1 <= target_ordinal <= len(sorted_by_name):
+                return sorted_by_name[target_ordinal - 1]
 
         # Movie or single-file default: largest non-sample video file
         return max(non_sample, key=lambda x: x.length)
@@ -747,6 +777,7 @@ async def resolve_torrent_with_torrserver(
     poster: str | None = None,
     season: int | None = None,
     episode: int | None = None,
+    absolute_episode: int | None = None,
     file_idx: int | None = None,
     selected_file_id: int | None = None,
     http_client: httpx.AsyncClient | None = None,
@@ -798,6 +829,7 @@ async def resolve_torrent_with_torrserver(
             files,
             season=season,
             episode=episode,
+            absolute_episode=absolute_episode,
             preferred_file_idx=selected_file_id,
             file_idx_base=1,
         )
@@ -806,6 +838,7 @@ async def resolve_torrent_with_torrserver(
             files,
             season=season,
             episode=episode,
+            absolute_episode=absolute_episode,
             preferred_file_idx=file_idx,
             file_idx_base=0,
         )

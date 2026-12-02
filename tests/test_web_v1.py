@@ -408,3 +408,109 @@ async def test_spa_static_serving_fallback_and_reserved_api_404(tmp_path: Path):
                 assert r_bad.status_code == 404, f"{bad_path} returned {r_bad.status_code}"
                 assert "application/json" in r_bad.headers.get("content-type", "")
                 assert "BEACON_SPA_OK" not in r_bad.text
+
+
+async def test_episode_release_order_count_filtering_and_next_prev(
+    app_instance,
+    client: httpx.AsyncClient,
+) -> None:
+    db = app_instance.state.db
+    now_str = "2026-01-01T00:00:00Z"
+    tid = "ttl_ep_order_test"
+    await db.execute(
+        """
+        INSERT INTO titles (
+            title_id, source_id, external_id, type, content_kind,
+            title, year, duration_minutes, seasons_count, country_label,
+            genres_label, rating, short_tagline, short_description,
+            series_status, search_text, playable_status, created_at, updated_at
+        ) VALUES (?, ?, ?, 'SERIES', 'ANIME', ?, 2025, 24, 2, 'Япония', 'Аниме', 8.5, 't', 'd', 'ONGOING', 'test', 'verified', ?, ?)
+        """,
+        (tid, "src_seed_demo", "ep_order_999", "Тест порядка серий", now_str, now_str),
+    )
+
+    # Seed Season 0 special, numeric episodes 1, 2, 10, Season 2 Ep 1, and future 2099 ep
+    rows = [
+        ("ep_ttl_ep_order_test_s00_e01", 0, 1, "Спешл", "2025-01-05", "9001:1:1"),
+        ("ep_ttl_ep_order_test_s01_e10", 1, 10, "Серия 10", "2025-03-10", "9001:1:1"),
+        ("ep_ttl_ep_order_test_s01_e02", 1, 2, "Серия 2", "2025-01-17", "9001:1:1"),
+        ("ep_ttl_ep_order_test_s01_e01", 1, 1, "Серия 1", "2025-01-10", "9001:1:1"),
+        ("ep_ttl_ep_order_test_s02_e01", 2, 1, "Сезон 2 Серия 1", "2026-01-01", "9001:1:1"),
+        ("ep_ttl_ep_order_test_s02_e02", 2, 2, "Будущая серия", "2099-02-13", "9001:1:1"),
+    ]
+    for eid, s_n, e_n, e_title, air_d, ext_ep in rows:
+        await db.execute(
+            """
+            INSERT INTO episodes (
+                title_id, episode_id, season_number, episode_number,
+                title, duration_sec, air_date, external_episode_id,
+                available_audio_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 1440, ?, ?, ?, ?, ?)
+            """,
+            (
+                tid,
+                eid,
+                s_n,
+                e_n,
+                e_title,
+                air_d,
+                ext_ep,
+                '[{"studio_name": "AniLibria", "audio_label": "AniLibria", "audio_type": "DUB", "language": "ru"}]',
+                now_str,
+                now_str,
+            ),
+        )
+
+    detail_resp = await client.get(f"/api/web/v1/cinema/titles/{tid}?profile_id=prof_main_web")
+    assert detail_resp.status_code == 200
+    detail = detail_resp.json()
+    # Count excludes duplicate (1, 2), future 2099-02-13, and Season 0 special
+    assert detail["episodes_count"] == 4
+    # Seasons ordered strictly [1, 2, 0] with specials (0) last
+    assert [s["season_number"] for s in detail["seasons"]] == [1, 2, 0]
+    # Episodes sorted numerically: [1, 2, 10], never [1, 10, 2]
+    assert [e["episode_number"] for e in detail["seasons"][0]["episodes"]] == [1, 2, 10]
+    assert [e["episode_number"] for e in detail["seasons"][1]["episodes"]] == [1]
+    assert [e["episode_number"] for e in detail["seasons"][2]["episodes"]] == [1]
+
+    # S01E01 -> prev=None (not S00E01!), next=S01E02
+    r1 = await client.post(
+        "/api/web/v1/cinema/playback/resolve",
+        json={"profile_id": "prof_main_web", "title_id": tid, "episode_id": "ep_ttl_ep_order_test_s01_e01"},
+    )
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["prev_episode"] is None
+    assert b1["next_episode"]["season_number"] == 1
+    assert b1["next_episode"]["episode_number"] == 2
+
+    # S01E02 -> next=S01E10 (no stall on duplicate)
+    r2 = await client.post(
+        "/api/web/v1/cinema/playback/resolve",
+        json={"profile_id": "prof_main_web", "title_id": tid, "episode_id": b1["next_episode"]["episode_id"]},
+    )
+    assert r2.status_code == 200
+    b2 = r2.json()
+    assert b2["next_episode"]["season_number"] == 1
+    assert b2["next_episode"]["episode_number"] == 10
+
+    # S01E10 -> next=S02E01
+    r3 = await client.post(
+        "/api/web/v1/cinema/playback/resolve",
+        json={"profile_id": "prof_main_web", "title_id": tid, "episode_id": "ep_ttl_ep_order_test_s01_e10"},
+    )
+    assert r3.status_code == 200
+    b3 = r3.json()
+    assert b3["next_episode"]["season_number"] == 2
+    assert b3["next_episode"]["episode_number"] == 1
+
+    # S02E01 -> next=S00E01 (specials at end), NOT unreleased 2099-02-13 S02E02
+    r4 = await client.post(
+        "/api/web/v1/cinema/playback/resolve",
+        json={"profile_id": "prof_main_web", "title_id": tid, "episode_id": "ep_ttl_ep_order_test_s02_e01"},
+    )
+    assert r4.status_code == 200
+    b4 = r4.json()
+    assert b4["next_episode"]["season_number"] == 0
+    assert b4["next_episode"]["episode_number"] == 1
+

@@ -1369,3 +1369,141 @@ def test_auto_torrent_fallback_accepts_sqlite_row() -> None:
     conn.close()
 
 
+def test_requested_studioband_beats_aniliberty_wave1_in_direct_first() -> None:
+    aniliberty_1080 = StreamVariantDTO(
+        variant_id="v_aniliberty_1080",
+        transport="http",
+        source_id="src_aniliberty",
+        source_name="AniLiberty",
+        provider_key="aniliberty",
+        studio_key="anilibria",
+        studio_name="AniLiberty",
+        audio_type="DUB",
+        language="ru",
+        resolution_height=1080,
+        quality_label="1080p",
+        video_codecs=("h264",),
+        container="hls",
+        stream_url="https://cdn.example/ani.m3u8",
+    )
+    studioband_720_tor = StreamVariantDTO(
+        variant_id="v_sb_720_tor",
+        transport="torrent",
+        source_id="src_jacred",
+        source_name="JacRed",
+        provider_key="jacred",
+        studio_key="studioband",
+        studio_name="StudioBand",
+        audio_type="DUB",
+        language="ru",
+        resolution_height=720,
+        quality_label="720p",
+        video_codecs=("hevc",),
+        video_codec="HEVC",
+        container="mkv",
+        seeders=2,
+        info_hash="1111111111111111111111111111111111111111",
+    )
+
+    assert not UnifiedStreamAggregator._wave1_satisfies_preferences(
+        [aniliberty_1080],
+        preferred_voiceovers=["StudioBand", "AniLibria"],
+        requested_audio_type="DUB",
+    )
+
+    s_ani = score_variant(
+        aniliberty_1080,
+        preferred_voiceovers=["StudioBand", "AniLibria"],
+        requested_audio_type="DUB",
+        target_height=1080,
+        ui_mode="web_full",
+        content_type="SERIES",
+        content_kind="ANIME",
+    )
+    s_sb = score_variant(
+        studioband_720_tor,
+        preferred_voiceovers=["StudioBand", "AniLibria"],
+        requested_audio_type="DUB",
+        target_height=1080,
+        ui_mode="web_full",
+        content_type="SERIES",
+        content_kind="ANIME",
+    )
+    assert s_sb > s_ani
+
+
+def test_tmdb_anilist_episode_bounds_and_torrserver_absolute_season2() -> None:
+    from app.providers.anilist_provider import AniListCatalogProvider
+    from app.providers.metadata_catalog import TmdbCatalogProvider
+    from app.services.torrserver import TorrServerClient, TorrServerFileDTO
+
+    tmdb = TmdbCatalogProvider()
+    tmdb_dto = tmdb._dto_from_tmdb_detail(
+        {
+            "id": 220850,
+            "name": "Практикуя ци",
+            "status": "Returning Series",
+            "first_air_date": "2023-01-01",
+            "seasons": [
+                {"season_number": 0, "episode_count": 5},
+                {"season_number": 1, "episode_count": 420},
+                {"season_number": 2, "episode_count": 12, "air_date": "2099-01-01"},
+            ],
+            "last_episode_to_air": {"season_number": 1, "episode_number": 280, "air_date": "2026-01-01"},
+        },
+        "tv",
+    )
+    assert tmdb_dto is not None
+    assert len(tmdb_dto.episodes) == 280
+    assert all(ep.season_number == 1 for ep in tmdb_dto.episodes)
+
+    anilist = AniListCatalogProvider()
+    al_dto = anilist._dto_from_media(
+        {
+            "id": 154587,
+            "format": "TV",
+            "countryOfOrigin": "JP",
+            "title": {"romaji": "Sousou no Frieren"},
+            "startDate": {"year": 2023},
+        },
+        anizip={
+            "episodes": {
+                "S1": {"seasonNumber": 0, "episodeNumber": 1, "title": {"en": "Special 1"}, "airDate": "2023-10-01"},
+                "10": {"seasonNumber": 1, "episodeNumber": 10, "title": {"en": "Ep 10"}, "airDate": "2023-11-10"},
+                "1": {"seasonNumber": 1, "episodeNumber": 1, "title": {"en": "Ep 1"}, "airDate": "2023-09-29"},
+                "2": {"seasonNumber": 1, "episodeNumber": 2, "title": {"en": "Ep 2"}, "airDate": "2023-10-06"},
+                "99": {"seasonNumber": 1, "episodeNumber": 99, "title": {"en": "Future"}, "airDate": "2099-05-01"},
+            }
+        },
+    )
+    assert al_dto is not None
+    assert [(ep.season_number, ep.episode_number) for ep in al_dto.episodes] == [
+        (1, 1),
+        (1, 2),
+        (1, 10),
+        (0, 1),
+    ]
+
+    pack_files = [
+        TorrServerFileDTO(
+            id=i,
+            path=f"Show/{i:02d}.mkv",
+            name=f"{i:02d}.mkv",
+            length=500_000_000,
+            season=None,
+            episode=i,
+            is_video=True,
+        )
+        for i in range(1, 25)
+    ]
+    picked = TorrServerClient.pick_episode_file(
+        pack_files,
+        season=2,
+        episode=1,
+        absolute_episode=13,
+    )
+    assert picked is not None
+    assert picked.id == 13
+
+
+

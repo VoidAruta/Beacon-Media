@@ -43,6 +43,7 @@ import {
   formatReleaseTechSummary,
   normalizePlaybackOptionsTree,
   pickNextFailoverCandidate,
+  sortTitleSeasons,
 } from '../lib/playbackTree';
 import type {
   AudioGroupNode,
@@ -1586,10 +1587,14 @@ export function VideoPlayerModal({
       // Stage 4: instant episode switch inside an active multi-file torrent pack
       // without re-querying trackers when TorrServer already has the matching video file.
       if (mode === 'vod' && torrentCtx && torrentCtx.files.length > 1) {
+        const flatEpisodes = sortTitleSeasons(titleDetail?.seasons).flatMap((s) => s.episodes);
+        const regularFlat = flatEpisodes.filter((e) => e.season_number > 0);
+        const absIdx = regularFlat.findIndex((e) => e.episode_id === target.episode_id);
         const matchedFile = findMatchingTorrentPackFile(torrentCtx.files, {
           episodeId: target.episode_id,
           seasonNumber: target.season_number,
           episodeNumber: target.episode_number,
+          absoluteEpisode: absIdx >= 0 ? absIdx + 1 : undefined,
         });
         if (matchedFile && matchedFile.id !== torrentCtx.selectedFileId) {
           skipNextAutoResolveRef.current = target.episode_id;
@@ -1598,7 +1603,6 @@ export function VideoPlayerModal({
           setStreamError(null);
           showToast(`${label} · мгновенный переход в раздаче`);
 
-          const flatEpisodes = (titleDetail?.seasons || []).flatMap((s) => s.episodes);
           const targetIdx = flatEpisodes.findIndex((e) => e.episode_id === target.episode_id);
           const targetEpMeta = targetIdx >= 0 ? flatEpisodes[targetIdx] : null;
           const nextEpMeta =
@@ -2254,7 +2258,7 @@ export function VideoPlayerModal({
     [updateScrubFromPointer],
   );
 
-  const drawerSeasons = titleDetail?.seasons || [];
+  const drawerSeasons = useMemo(() => sortTitleSeasons(titleDetail?.seasons), [titleDetail?.seasons]);
   const activeDrawerSeason =
     drawerSeasons.find((s) => s.season_number === drawerSeasonNum) || drawerSeasons[0] || null;
   const hasSeriesPicker =
@@ -3619,7 +3623,7 @@ export function VideoPlayerModal({
                         : 'bg-white/[0.06] text-slate-300 hover:bg-white/12 hover:text-white'
                     }`}
                   >
-                    Сезон {s.season_number}
+                    {s.season_number === 0 ? 'Спешлы' : `Сезон ${s.season_number}`}
                   </button>
                 );
               })}

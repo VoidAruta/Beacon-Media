@@ -28,6 +28,12 @@ from app.core.content_filter import (
 from app.core.errors import ApiError
 from app.core.proxy_router import resolve_source_proxy_policy
 from app.core.time_utils import now_iso, to_iso_utc, utc_now
+from app.providers.base import (
+    count_released_episodes,
+    is_future_air_date,
+    released_episodes_count_sql,
+    utc_today_iso,
+)
 from app.providers.metadata_catalog import (
     get_title_external_ids,
     upsert_catalog_titles,
@@ -38,7 +44,17 @@ from app.services.catalog_sync import (
     hydrate_title_by_ref,
     materialize_title_if_needed,
 )
-from app.services.playback_service import PlaybackService
+from app.services.playback_service import PlaybackService, find_adjacent_episodes
+
+_RELEASED_EPISODES_COUNT_SQL = released_episodes_count_sql("t")
+_LATEST_AIRED_EPISODE_SQL = """(
+    SELECT e2.episode_id FROM episodes e2
+    WHERE e2.title_id = t.title_id
+      AND (e2.air_date IS NULL OR trim(e2.air_date) = '' OR substr(trim(e2.air_date), 1, 10) <= date('now'))
+    ORDER BY CASE WHEN e2.season_number = 0 THEN 1 ELSE 0 END ASC,
+             e2.season_number DESC, e2.episode_number DESC
+    LIMIT 1
+)"""
 from app.services.recommender import apply_title_event_delta
 from app.services.torrserver import TorrentResolverService
 from app.services.watcher import check_new_episodes_once
@@ -293,11 +309,11 @@ async def cinema_home(
 
     # New episodes shelf: ONLY titles actively followed/watched by this user that received a new episode
     new_ep_rows = await db.fetchall(
-        """
+        f"""
         SELECT t.*, s.provider_key, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
                e.episode_id AS latest_episode_id, e.season_number AS latest_season,
                e.episode_number AS latest_episode, e.title AS latest_episode_title,
-               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+               {_RELEASED_EPISODES_COUNT_SQL} AS episodes_count,
                (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
         FROM profile_title_state pts
         JOIN titles t ON t.title_id = pts.title_id
@@ -305,7 +321,7 @@ async def cinema_home(
         JOIN episodes e ON e.title_id = t.title_id
           AND e.episode_id = COALESCE(
               pts.new_episode_id,
-              (SELECT e2.episode_id FROM episodes e2 WHERE e2.title_id = t.title_id ORDER BY e2.season_number DESC, e2.episode_number DESC LIMIT 1)
+              {_LATEST_AIRED_EPISODE_SQL}
           )
         WHERE pts.profile_id = ?
           AND pts.watch_state = 'NEW_EPISODE_AVAILABLE'
@@ -330,11 +346,11 @@ async def cinema_home(
 
     # Continue watching for web profile
     cw_rows = await db.fetchall(
-        """
+        f"""
         SELECT t.*, s.provider_key, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
                wp.position_sec, wp.duration_sec AS ep_duration_sec,
                e.season_number, e.episode_number, e.title AS episode_title,
-               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+               {_RELEASED_EPISODES_COUNT_SQL} AS episodes_count,
                (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
         FROM profile_title_state pts
         JOIN titles t ON t.title_id = pts.title_id
@@ -367,9 +383,9 @@ async def cinema_home(
 
     # Featured spotlight + world rows
     all_rows = await db.fetchall(
-        """
+        f"""
         SELECT t.*, s.provider_key, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
-               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+               {_RELEASED_EPISODES_COUNT_SQL} AS episodes_count,
                (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
         FROM titles t
         JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
@@ -764,7 +780,7 @@ async def cinema_catalog(
         rows = await db.fetchall(
             f"""
             SELECT t.*, s.provider_key, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
-                   (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+                   {_RELEASED_EPISODES_COUNT_SQL} AS episodes_count,
                    (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
             FROM titles t
             JOIN sources s ON s.source_id = t.source_id
@@ -908,7 +924,7 @@ async def cinema_calendar(
     ongoing_rows = await db.fetchall(
         f"""
         SELECT t.*, pts.watch_state, pts.web_list_status, pts.current_episode_id, pts.new_episode_id,
-               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
+               {_RELEASED_EPISODES_COUNT_SQL} AS episodes_count
         FROM titles t
         JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
         LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
@@ -934,14 +950,14 @@ async def cinema_calendar(
                e.episode_id AS latest_episode_id, e.season_number AS latest_season,
                e.episode_number AS latest_episode, e.title AS latest_episode_title,
                e.air_date AS latest_episode_air_date,
-               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count
+               {_RELEASED_EPISODES_COUNT_SQL} AS episodes_count
         FROM titles t
         JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
         LEFT JOIN profile_title_state pts ON pts.profile_id = ? AND pts.title_id = t.title_id
         JOIN episodes e ON e.title_id = t.title_id
           AND e.episode_id = COALESCE(
               pts.new_episode_id,
-              (SELECT e2.episode_id FROM episodes e2 WHERE e2.title_id = t.title_id ORDER BY e2.season_number DESC, e2.episode_number DESC LIMIT 1)
+              {_LATEST_AIRED_EPISODE_SQL}
           )
         WHERE (pts.watch_state = 'NEW_EPISODE_AVAILABLE' OR t.series_status = 'ONGOING'){kind_sql}
         ORDER BY CASE WHEN pts.watch_state = 'NEW_EPISODE_AVAILABLE' THEN 0 ELSE 1 END,
@@ -1183,11 +1199,11 @@ async def _hydrate_title_singleflight(
 
 async def _fetch_cinema_title_row(db: Any, pid: str, title_id: str) -> Any:
     return await db.fetchone(
-        """
+        f"""
         SELECT t.*, s.provider_key, s.name AS source_name,
                pts.watch_state, pts.web_list_status, pts.user_rating,
                pts.current_episode_id, pts.new_episode_id,
-               (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+               {_RELEASED_EPISODES_COUNT_SQL} AS episodes_count,
                (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
         FROM titles t
         LEFT JOIN sources s ON s.source_id = t.source_id
@@ -1291,7 +1307,7 @@ async def cinema_title_detail(
             f"""
             SELECT t.*, s.provider_key, pts.watch_state, pts.web_list_status,
                    pts.current_episode_id, pts.new_episode_id,
-                   (SELECT COUNT(*) FROM episodes ex WHERE ex.title_id = t.title_id) AS episodes_count,
+                   {_RELEASED_EPISODES_COUNT_SQL} AS episodes_count,
                    (SELECT COUNT(*) FROM cached_episodes ce WHERE ce.title_id = t.title_id AND ce.status = 'READY') AS cached_episodes_count
             FROM titles t
             JOIN sources s ON s.source_id = t.source_id AND s.enabled = 1
@@ -1306,8 +1322,14 @@ async def cinema_title_detail(
         )
         related_cards = [_serialize_title_card(rr) for rr in rel_rows]
 
+    today_iso = utc_today_iso()
     best_by_key: dict[tuple[int, int], tuple[int, Any]] = {}
     for er in ep_rows:
+        has_activity = bool(er["position_sec"] or er["is_completed"] or er["cache_status"])
+        air_raw = er["air_date"] if "air_date" in er.keys() else None
+        if not has_activity and str(title_row["type"] or "SERIES") != "MOVIE":
+            if is_future_air_date(str(air_raw) if air_raw else None, today_iso=today_iso):
+                continue
         try:
             _at = json.loads(str(er["available_audio_json"]))
         except Exception:
@@ -1375,6 +1397,18 @@ async def cinema_title_detail(
         )
 
     card = _serialize_title_card(title_row)
+    card["episodes_count"] = count_released_episodes(
+        [
+            {
+                "season_number": int(er["season_number"]),
+                "episode_number": int(er["episode_number"]),
+                "air_date": er["air_date"] if "air_date" in er.keys() else None,
+            }
+            for er in ep_rows
+        ],
+        content_type=str(title_row["type"] or "SERIES"),
+        today_iso=today_iso,
+    )
     card.update(
         {
             "source_name": title_row["source_name"],
@@ -1820,28 +1854,7 @@ async def cinema_resolve_playback(
 
     s_num = int(ep_row["season_number"])
     e_num = int(ep_row["episode_number"])
-    next_ep = await db.fetchone(
-        """
-        SELECT episode_id, season_number, episode_number, title
-        FROM episodes
-        WHERE title_id = ?
-          AND ((season_number = ? AND episode_number > ?) OR season_number > ?)
-        ORDER BY season_number ASC, episode_number ASC
-        LIMIT 1
-        """,
-        (body.title_id, s_num, e_num, s_num),
-    )
-    prev_ep = await db.fetchone(
-        """
-        SELECT episode_id, season_number, episode_number, title
-        FROM episodes
-        WHERE title_id = ?
-          AND ((season_number = ? AND episode_number < ?) OR season_number < ?)
-        ORDER BY season_number DESC, episode_number DESC
-        LIMIT 1
-        """,
-        (body.title_id, s_num, e_num, s_num),
-    )
+    prev_ep, next_ep = await find_adjacent_episodes(db, body.title_id, s_num, e_num)
 
     real_available_audio = bundle.get("available_audio")
     effective_available_audio = real_available_audio if real_available_audio else available_audio

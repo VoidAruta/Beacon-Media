@@ -748,7 +748,17 @@ async def proxy_hls_entry(
             return _streaming_response_from_upstream(resp, chunk_size=settings.proxy_chunk_size)
 
         # Read small HLS playlist text (strict 2 MB cap)
-        playlist_text = await _read_bounded_playlist(resp)
+        try:
+            playlist_text = await _read_bounded_playlist(resp)
+        except httpx.HTTPError as exc:
+            await resp.aclose()
+            raise ApiError(
+                502,
+                "UPSTREAM_TIMEOUT",
+                f"Upstream playlist read failed: {type(exc).__name__}",
+                retryable=True,
+                retry_after_sec=3,
+            ) from exc
 
         if is_master_playlist(playlist_text):
             variant = select_best_h264_variant(
@@ -757,12 +767,21 @@ async def proxy_hls_entry(
             allow_var_priv = settings.allow_private_upstream or await _is_trusted_source_origin(
                 db, cache.get("source_id"), variant.url
             )
-            media_resp, media_final_url = await _safe_fetch_text(
-                http_client,
-                variant.url,
-                _extract_headers(cache.get("upstream_headers_json")),
-                allow_private=allow_var_priv,
-            )
+            try:
+                media_resp, media_final_url = await _safe_fetch_text(
+                    http_client,
+                    variant.url,
+                    _extract_headers(cache.get("upstream_headers_json")),
+                    allow_private=allow_var_priv,
+                )
+            except httpx.HTTPError as exc:
+                raise ApiError(
+                    502,
+                    "UPSTREAM_MEDIA_PLAYLIST_TIMEOUT",
+                    f"Variant playlist fetch failed: {type(exc).__name__}",
+                    retryable=True,
+                    retry_after_sec=3,
+                ) from exc
             if media_resp.status_code in (403, 410) and attempt == 0:
                 refreshed = await _re_resolve_stream_cache(request, cache, requested_height)
                 if refreshed is not None:

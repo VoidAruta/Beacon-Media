@@ -18,6 +18,9 @@ from app.providers.base import (
     ResolvedStreamDTO,
     StreamNotFoundError,
     clamp_catalog_limit,
+    is_future_air_date,
+    release_episode_sort_key,
+    utc_today_iso,
 )
 
 logger = logging.getLogger("beacon.provider.tvmaze")
@@ -193,22 +196,28 @@ class TVmazeCatalogProvider(BaseMediaProvider):
         title_id = f"ttl_tvmaze_{sid}"
         episodes_list: list[EpisodeDTO] = []
         seasons_seen: set[int] = set()
+        seen_se: set[tuple[int, int]] = set()
+        today_iso = utc_today_iso()
         embedded = show.get("_embedded") or {}
         raw_eps = embedded.get("episodes") if isinstance(embedded, dict) else None
         if isinstance(raw_eps, list):
-            for ep in raw_eps[:250]:
+            for ep in raw_eps[:500]:
                 if not isinstance(ep, dict):
                     continue
-                s_num = int(ep.get("season") or 1)
+                s_num = int(ep.get("season") if ep.get("season") is not None else 1)
                 e_num = int(ep.get("number") or 0)
-                if e_num <= 0:
+                if e_num <= 0 or (s_num, e_num) in seen_se:
                     continue
-                seasons_seen.add(s_num)
-                ep_dur = int(ep.get("runtime") or runtime or 45)
                 ep_air = str(ep.get("airdate") or "").strip() or None
+                if is_future_air_date(ep_air, today_iso=today_iso):
+                    continue
+                seen_se.add((s_num, e_num))
+                if s_num > 0:
+                    seasons_seen.add(s_num)
+                ep_dur = int(ep.get("runtime") or runtime or 45)
                 episodes_list.append(
                     EpisodeDTO(
-                        episode_id=f"ep_{title_id}_s{s_num:02d}_e{e_num:03d}",
+                        episode_id=f"ep_{title_id}_s{s_num:02d}_e{e_num:02d}",
                         season_number=s_num,
                         episode_number=e_num,
                         title=str(ep.get("name") or f"Серия {e_num}")[:180],
@@ -219,6 +228,7 @@ class TVmazeCatalogProvider(BaseMediaProvider):
                         available_audio=[AudioTrackDTO("Оригинал", raw_lang.title() or "Original", "ORIGINAL", orig_lang)],
                     )
                 )
+            episodes_list.sort(key=lambda ep: release_episode_sort_key(ep.season_number, ep.episode_number))
 
         next_ep_at: str | None = None
         next_ep = embedded.get("nextepisode") if isinstance(embedded, dict) else None

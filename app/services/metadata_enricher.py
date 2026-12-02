@@ -305,6 +305,22 @@ async def resolve_absolute_episode(
         )
         if row is not None and row["absolute_episode"] is not None:
             return int(row["absolute_episode"])
+        s_num = int(season_number)
+        e_num = int(episode_number)
+        if s_num > 1 and e_num > 0:
+            prior_row = await db.fetchone(
+                """
+                SELECT COUNT(DISTINCT season_number || ':' || episode_number) AS prior_cnt
+                FROM episodes
+                WHERE title_id = ?
+                  AND season_number >= 1
+                  AND season_number < ?
+                  AND episode_number > 0
+                """,
+                (title_id, s_num),
+            )
+            if prior_row is not None and int(prior_row["prior_cnt"] or 0) > 0:
+                return int(prior_row["prior_cnt"]) + e_num
     except Exception:
         pass
     return None

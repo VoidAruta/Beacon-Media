@@ -30,7 +30,11 @@ from app.providers.base import (
     ProviderError,
     ResolvedStreamDTO,
     has_russian_audio_marker,
+    is_future_air_date,
     is_tv_incompatible_release,
+    release_episode_sort_key,
+    released_episodes_count_sql,
+    utc_today_iso,
 )
 from app.providers.metadata_catalog import (
     get_title_external_ids,
@@ -164,6 +168,54 @@ def _inspect_master_variants(master_text: str) -> list[HlsVariant]:
             )
         idx += 1
     return variants
+
+
+async def find_adjacent_episodes(
+    db: Database,
+    title_id: str,
+    season_number: int,
+    episode_number: int,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return deduplicated (prev_ep, next_ep) sorted by release order (season 0 specials last)."""
+    rows = await db.fetchall(
+        """
+        SELECT episode_id, season_number, episode_number, title, air_date
+        FROM episodes
+        WHERE title_id = ?
+        """,
+        (title_id,),
+    )
+    today_iso = utc_today_iso()
+    cur_key = (int(season_number), int(episode_number))
+    by_se: dict[tuple[int, int], dict[str, Any]] = {}
+    for raw in rows:
+        s_val = int(raw["season_number"])
+        e_val = int(raw["episode_number"])
+        se_key = (s_val, e_val)
+        air_raw = raw["air_date"] if "air_date" in raw.keys() else None
+        if se_key != cur_key and is_future_air_date(str(air_raw) if air_raw else None, today_iso=today_iso):
+            continue
+        item = {
+            "episode_id": str(raw["episode_id"]),
+            "season_number": s_val,
+            "episode_number": e_val,
+            "title": str(raw["title"] or f"Серия {e_val}"),
+        }
+        prev_best = by_se.get(se_key)
+        canonical_id = f"ep_{title_id}_s{s_val:02d}_e{e_val:02d}"
+        if prev_best is None or item["episode_id"] == canonical_id:
+            by_se[se_key] = item
+
+    ordered = [
+        by_se[k]
+        for k in sorted(by_se.keys(), key=lambda se: release_episode_sort_key(se[0], se[1]))
+    ]
+    idx = next((i for i, ep in enumerate(ordered) if (ep["season_number"], ep["episode_number"]) == cur_key), -1)
+    if idx < 0:
+        return None, None
+    prev_ep = ordered[idx - 1] if idx > 0 else None
+    next_ep = ordered[idx + 1] if idx + 1 < len(ordered) else None
+    return prev_ep, next_ep
 
 
 async def _evaluate_hls_codec_need(
@@ -717,7 +769,11 @@ class PlaybackService:
         from app.services.stream_aggregator import UnifiedStreamAggregator
 
         ep_count_row = await db.fetchone(
-            "SELECT COUNT(*) AS cnt FROM episodes WHERE title_id = ?",
+            f"""
+            SELECT {released_episodes_count_sql("t")} AS cnt
+            FROM titles t
+            WHERE t.title_id = ?
+            """,
             (title_id,),
         )
         total_eps_count = int(ep_count_row["cnt"]) if ep_count_row else 0
@@ -1262,20 +1318,7 @@ class PlaybackService:
             next_episode = None
         else:
             display_subtitle = f"Сезон {season_num} • Серия {ep_num}"
-            next_row = await db.fetchone(
-                """
-                SELECT episode_id, season_number, episode_number
-                FROM episodes
-                WHERE title_id = ?
-                  AND (
-                      (season_number = ? AND episode_number > ?)
-                      OR season_number > ?
-                  )
-                ORDER BY season_number ASC, episode_number ASC
-                LIMIT 1
-                """,
-                (req.title_id, season_num, ep_num, season_num),
-            )
+            _prev_row, next_row = await find_adjacent_episodes(db, req.title_id, season_num, ep_num)
             if next_row is None:
                 is_season_finale = True
                 is_series_finale = True
@@ -1283,7 +1326,7 @@ class PlaybackService:
             else:
                 nxt_season = int(next_row["season_number"])
                 nxt_ep = int(next_row["episode_number"])
-                is_new_season = nxt_season > season_num
+                is_new_season = nxt_season != season_num
                 is_season_finale = is_new_season
                 is_series_finale = False
                 next_episode = NextEpisodeInfo(

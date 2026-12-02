@@ -325,10 +325,12 @@ class CatalogHarvester:
 
     async def _probe_playable_title(self, title_id: str) -> str:
         """Silently verify a real stream on enabled extractors/bridges (no fake 'verified' from mere addon presence)."""
+        from app.providers.base import released_episodes_count_sql
+
         row = await self.db.fetchone(
-            """
+            f"""
             SELECT t.*,
-                   (SELECT COUNT(*) FROM episodes e WHERE e.title_id = t.title_id) AS episodes_count
+                   {released_episodes_count_sql("t")} AS episodes_count
             FROM titles t
             WHERE t.title_id = ?
             """,

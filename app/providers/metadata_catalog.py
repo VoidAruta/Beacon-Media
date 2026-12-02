@@ -31,6 +31,9 @@ from app.providers.base import (
     StreamNotFoundError,
     TitleExternalIdsDTO,
     clamp_catalog_limit,
+    is_future_air_date,
+    release_episode_sort_key,
+    utc_today_iso,
 )
 
 logger = logging.getLogger("beacon.metadata_catalog")
@@ -488,6 +491,20 @@ async def upsert_catalog_titles(
                 )
             ]
 
+        today_iso = utc_today_iso()
+        if t.type != "MOVIE":
+            dedup_eps: dict[tuple[int, int], EpisodeDTO] = {}
+            for ep in episodes:
+                if is_future_air_date(ep.air_date, today_iso=today_iso):
+                    continue
+                se_key = (int(ep.season_number), int(ep.episode_number))
+                if se_key not in dedup_eps:
+                    dedup_eps[se_key] = ep
+            episodes = sorted(
+                dedup_eps.values(),
+                key=lambda ep: release_episode_sort_key(ep.season_number, ep.episode_number),
+            )
+
         for ep in episodes:
             expected_ep_id = (
                 f"ep_{resolved_title_id}_movie"
@@ -507,6 +524,11 @@ async def upsert_catalog_titles(
                     available_audio_json, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(title_id, episode_id) DO UPDATE SET
+                    season_number = excluded.season_number,
+                    episode_number = excluded.episode_number,
+                    title = CASE WHEN COALESCE(excluded.title, '') != '' THEN excluded.title ELSE episodes.title END,
+                    duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE episodes.duration_sec END,
+                    air_date = COALESCE(excluded.air_date, episodes.air_date),
                     intro_start_sec = COALESCE(excluded.intro_start_sec, episodes.intro_start_sec),
                     intro_end_sec = COALESCE(excluded.intro_end_sec, episodes.intro_end_sec),
                     credits_start_sec = COALESCE(excluded.credits_start_sec, episodes.credits_start_sec),
@@ -739,13 +761,25 @@ class TmdbCatalogProvider(BaseMediaProvider):
                     available_audio=list(default_audio_tracks),
                 )
             )
-        else:
-            # Multi-season: materialize every real season (season_number >= 1) from TMDB detail
-            seasons_raw = data.get("seasons") if isinstance(data.get("seasons"), list) else []
+        elif series_status != "ANNOUNCED":
+            # Multi-season: materialize aired regular seasons (season_number >= 1) in release order
+            today_iso = utc_today_iso()
+            seasons_raw = [
+                s for s in (data.get("seasons") if isinstance(data.get("seasons"), list) else [])
+                if isinstance(s, dict)
+            ]
+            seasons_raw.sort(key=lambda s: int(s.get("season_number") or 0))
+            last_ep = data.get("last_episode_to_air") or {}
+            try:
+                last_s = int(last_ep.get("season_number") or 0)
+            except (TypeError, ValueError):
+                last_s = 0
+            try:
+                last_e = int(last_ep.get("episode_number") or 0)
+            except (TypeError, ValueError):
+                last_e = 0
             generated = 0
             for season in seasons_raw:
-                if not isinstance(season, dict):
-                    continue
                 try:
                     s_num = int(season.get("season_number") or 0)
                     ep_total = int(season.get("episode_count") or 0)
@@ -753,6 +787,13 @@ class TmdbCatalogProvider(BaseMediaProvider):
                     continue
                 if s_num < 1 or ep_total <= 0:
                     continue
+                if is_future_air_date(season.get("air_date"), today_iso=today_iso):
+                    continue
+                if last_s >= 1:
+                    if s_num > last_s:
+                        continue
+                    if s_num == last_s and last_e > 0:
+                        ep_total = min(ep_total, last_e)
                 for ep_n in range(1, ep_total + 1):
                     if generated >= TMDB_MAX_EPISODES_PER_TITLE:
                         break
@@ -771,11 +812,10 @@ class TmdbCatalogProvider(BaseMediaProvider):
                     generated += 1
                 if generated >= TMDB_MAX_EPISODES_PER_TITLE:
                     break
-            if not episodes:
+            if not episodes and last_e > 0:
                 # Fallback for listings without a seasons array: infer from last_episode_to_air
-                last_ep = data.get("last_episode_to_air") or {}
-                s_num = int(last_ep.get("season_number") or 1)
-                e_cnt = max(1, min(int(last_ep.get("episode_number") or 1), 24))
+                s_num = max(1, last_s or 1)
+                e_cnt = max(1, min(last_e, TMDB_MAX_EPISODES_PER_TITLE))
                 for ep_n in range(1, e_cnt + 1):
                     episodes.append(
                         EpisodeDTO(
@@ -1052,11 +1092,19 @@ class TmdbCatalogProvider(BaseMediaProvider):
             raw_id = external_id
         data = await self._request_json(f"tv/{raw_id}/season/{season}")
         title_id = f"ttl_tmdb_tv_{raw_id}"
+        today_iso = utc_today_iso()
+        raw_eps = [ep for ep in (data.get("episodes") or []) if isinstance(ep, dict)]
+        raw_eps.sort(key=lambda ep: int(ep.get("episode_number") or 0))
         eps: list[EpisodeDTO] = []
-        for ep in data.get("episodes") or []:
+        seen_ep_nums: set[int] = set()
+        for ep in raw_eps:
             ep_num = int(ep.get("episode_number") or 0)
-            if ep_num <= 0:
+            if ep_num <= 0 or ep_num in seen_ep_nums:
                 continue
+            ep_air = str(ep.get("air_date") or "").strip() or None
+            if is_future_air_date(ep_air, today_iso=today_iso):
+                continue
+            seen_ep_nums.add(ep_num)
             dur_min = int(ep.get("runtime") or 45)
             eps.append(
                 EpisodeDTO(
@@ -1066,7 +1114,7 @@ class TmdbCatalogProvider(BaseMediaProvider):
                     title=str(ep.get("name") or f"Серия {ep_num}"),
                     subtitle=None,
                     duration_sec=dur_min * 60,
-                    air_date=ep.get("air_date"),
+                    air_date=ep_air,
                     external_episode_id=f"tmdb:tv:{raw_id}:{season}:{ep_num}",
                     available_audio=[AudioTrackDTO("Дубляж", "Русский дубляж", "DUB", "ru")],
                 )
@@ -1236,9 +1284,14 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
         except Exception:
             rating = 7.5
 
-        total_eps = int(item.get("episodes_aired") or item.get("episodes") or 1)
-        if total_eps <= 0:
-            total_eps = 12 if series_status != "ONGOING" else 1
+        if series_status == "ONGOING" and item.get("episodes_aired") is not None:
+            total_eps = max(0, int(item.get("episodes_aired") or 0))
+        elif series_status == "ANNOUNCED":
+            total_eps = 0
+        else:
+            total_eps = int(item.get("episodes_aired") or item.get("episodes") or 1)
+            if total_eps <= 0:
+                total_eps = 12 if series_status != "ONGOING" else 1
         title_id = f"ttl_shiki_{shiki_id}"
 
         anime_audio_tracks = [
@@ -1262,7 +1315,7 @@ class ShikimoriCatalogProvider(BaseMediaProvider):
                 )
             )
         else:
-            capped_eps = min(total_eps, 50)
+            capped_eps = min(total_eps, 500)
             for ep_n in range(1, capped_eps + 1):
                 episodes.append(
                     EpisodeDTO(
