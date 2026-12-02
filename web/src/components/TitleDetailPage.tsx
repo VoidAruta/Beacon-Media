@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -6,7 +6,9 @@ import {
   Download,
   FileVideo,
   HardDrive,
+  Layers,
   Link2,
+  List,
   Loader2,
   Magnet,
   Play,
@@ -17,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatDuration, KIND_LABELS, LIST_STATUS_LABELS } from '../lib/api';
+import { groupTorrentCandidatesByVoiceover } from '../lib/playbackTree';
 import type {
   MatchCandidate,
   TitleCard,
@@ -111,6 +114,8 @@ export function TitleDetailPage({
   const [torrentsList, setTorrentsList] = useState<TorrentCandidate[]>([]);
   const [torrentsServerReady, setTorrentsServerReady] = useState(true);
   const [torrentSort, setTorrentSort] = useState<'seeders' | 'quality' | 'size'>('seeders');
+  const [torrentViewMode, setTorrentViewMode] = useState<'grouped' | 'flat'>('grouped');
+  const [selectedTorrentVoKey, setSelectedTorrentVoKey] = useState<string>('');
   const [torrentRawOnly, setTorrentRawOnly] = useState(false);
   const [torrentQueryInput, setTorrentQueryInput] = useState('');
   const [resolvingMagnetKey, setResolvingMagnetKey] = useState<string | null>(null);
@@ -342,16 +347,32 @@ export function TitleDetailPage({
     }
   }
 
-  const sortedTorrents = [...torrentsList].sort((a, b) => {
-    if (torrentSort === 'quality') {
-      const score = (c: TorrentCandidate) =>
-        (c.resolution_height || 0) + (c.is_raw_original ? 250 : 0);
-      if (score(b) !== score(a)) return score(b) - score(a);
-    } else if (torrentSort === 'size') {
-      if (b.size_bytes !== a.size_bytes) return b.size_bytes - a.size_bytes;
-    }
-    return b.seeders - a.seeders || b.resolution_height - a.resolution_height;
-  });
+  const sortedTorrents = useMemo(
+    () =>
+      [...torrentsList].sort((a, b) => {
+        if (torrentSort === 'quality') {
+          const score = (c: TorrentCandidate) =>
+            (c.resolution_height || 0) + (c.is_raw_original ? 250 : 0);
+          if (score(b) !== score(a)) return score(b) - score(a);
+        } else if (torrentSort === 'size') {
+          if (b.size_bytes !== a.size_bytes) return b.size_bytes - a.size_bytes;
+        }
+        return b.seeders - a.seeders || b.resolution_height - a.resolution_height;
+      }),
+    [torrentsList, torrentSort],
+  );
+
+  const groupedTorrents = useMemo(
+    () => groupTorrentCandidatesByVoiceover(sortedTorrents),
+    [sortedTorrents],
+  );
+
+  const activeTorrentVoGroup = useMemo(() => {
+    if (groupedTorrents.length === 0) return null;
+    return (
+      groupedTorrents.find((g) => g.key === selectedTorrentVoKey) || groupedTorrents[0]
+    );
+  }, [groupedTorrents, selectedTorrentVoKey]);
 
   async function handleOpenMatchPicker() {
     if (!detail) return;
@@ -832,7 +853,7 @@ export function TitleDetailPage({
           <button
             type="button"
             onClick={() => setDetailTab('overview')}
-            className={`h-9 px-4 rounded-xl text-xs font-medium cursor-pointer transition-colors ${
+            className={`min-h-[44px] sm:min-h-0 sm:h-9 px-4 rounded-xl text-xs font-medium cursor-pointer transition-colors ${
               detailTab === 'overview'
                 ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
                 : 'bg-[#181C23] border border-white/[0.08] text-slate-300 hover:text-white'
@@ -848,7 +869,7 @@ export function TitleDetailPage({
                 void loadTorrents();
               }
             }}
-            className={`h-9 px-4 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+            className={`min-h-[44px] sm:min-h-0 sm:h-9 px-4 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
               detailTab === 'torrents'
                 ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
                 : 'bg-[#181C23] border border-white/[0.08] text-slate-300 hover:text-white'
@@ -874,11 +895,43 @@ export function TitleDetailPage({
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* View mode toggle: Grouped (Озвучка -> Качество) vs Flat */}
+                <div
+                  role="group"
+                  aria-label="Режим отображения раздач"
+                  className="inline-flex items-center p-0.5 rounded-xl bg-[#181C23] border border-white/[0.08]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setTorrentViewMode('grouped')}
+                    className={`min-h-[40px] sm:min-h-0 sm:h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      torrentViewMode === 'grouped'
+                        ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Озвучка → Качество</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTorrentViewMode('flat')}
+                    className={`min-h-[40px] sm:min-h-0 sm:h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      torrentViewMode === 'flat'
+                        ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <List className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Список</span>
+                  </button>
+                </div>
+
                 {(
                   [
                     { id: 'seeders', label: 'По сидам' },
-                    { id: 'quality', label: 'По качеству (4K / 1080p / RAW)' },
+                    { id: 'quality', label: 'По качеству' },
                     { id: 'size', label: 'По размеру' },
                   ] as const
                 ).map((s) => (
@@ -886,7 +939,7 @@ export function TitleDetailPage({
                     key={s.id}
                     type="button"
                     onClick={() => setTorrentSort(s.id)}
-                    className={`h-8 px-3 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
+                    className={`min-h-[44px] sm:min-h-0 sm:h-8 px-3 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
                       torrentSort === s.id
                         ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
                         : 'bg-[#181C23] border border-white/[0.08] text-slate-300 hover:text-white'
@@ -902,10 +955,10 @@ export function TitleDetailPage({
                     setTorrentRawOnly(next);
                     void loadTorrents(next);
                   }}
-                  className={`h-8 px-3 rounded-lg text-xs font-medium cursor-pointer border transition-colors ${
+                  className={`min-h-[44px] sm:min-h-0 sm:h-8 px-3 rounded-lg text-xs font-medium cursor-pointer border transition-colors ${
                     torrentRawOnly
                       ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
-                      : 'bg-[#181C23] border-white/[0.08] text-slate-300 hover:text-white'
+                      : 'bg-[#181C23] border border-white/[0.08] text-slate-300 hover:text-white'
                   }`}
                 >
                   RAW / Original
@@ -917,22 +970,22 @@ export function TitleDetailPage({
                   e.preventDefault();
                   void loadTorrents();
                 }}
-                className="flex items-center gap-2"
+                className="flex items-center gap-2 w-full sm:w-auto"
               >
-                <div className="relative">
+                <div className="relative flex-1 sm:flex-none">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     value={torrentQueryInput}
                     onChange={(e) => setTorrentQueryInput(e.target.value)}
                     placeholder="Уточнить запрос..."
-                    className="h-8 pl-8 pr-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white placeholder:text-slate-500"
+                    className="w-full sm:w-48 min-h-[44px] sm:min-h-0 sm:h-8 pl-8 pr-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-white placeholder:text-slate-500"
                   />
                 </div>
                 <button
                   type="submit"
                   disabled={torrentsLoading}
-                  className="h-8 px-3 rounded-lg bg-white/[0.08] hover:bg-white/14 text-xs text-white cursor-pointer"
+                  className="min-h-[44px] sm:min-h-0 sm:h-8 px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/14 text-xs text-white cursor-pointer shrink-0"
                 >
                   {torrentsLoading ? 'Поиск...' : 'Найти'}
                 </button>
@@ -957,6 +1010,123 @@ export function TitleDetailPage({
                   Подключите Torznab (Jackett/Prowlarr), JacRed или Nyaa RSS во вкладке «Источники и логи».
                 </p>
               </div>
+            ) : torrentViewMode === 'grouped' && activeTorrentVoGroup ? (
+              <div className="space-y-4">
+                {/* Step 1: Voiceovers selector strip */}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                    1. Озвучка / Субтитры ({groupedTorrents.length})
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {groupedTorrents.map((grp) => {
+                      const active = grp.key === activeTorrentVoGroup.key;
+                      return (
+                        <button
+                          key={grp.key}
+                          type="button"
+                          onClick={() => setSelectedTorrentVoKey(grp.key)}
+                          className={`min-h-[44px] sm:min-h-0 px-3 py-2 rounded-xl border text-left transition-colors cursor-pointer flex items-center gap-2 ${
+                            active
+                              ? 'bg-[#E8A838]/15 border-[#E8A838]/70 text-[#F2B84B]'
+                              : 'bg-[#181C23] border-white/[0.08] text-slate-200 hover:border-white/25'
+                          }`}
+                        >
+                          <span className="text-xs font-semibold">{grp.label}</span>
+                          <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                            {grp.totalReleases} · ▲{grp.maxSeeders}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Step 2: Quality tiers inside selected voiceover */}
+                <div className="space-y-3">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                    2. Качество и раздачи · {activeTorrentVoGroup.label}
+                  </div>
+                  {activeTorrentVoGroup.qualities.map((tier) => (
+                    <div
+                      key={`${activeTorrentVoGroup.key}-${tier.height}`}
+                      className="rounded-2xl bg-[#151922] border border-white/[0.08] overflow-hidden"
+                    >
+                      <div className="px-4 py-2.5 bg-white/[0.03] border-b border-white/[0.06] flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs font-bold text-[#F2B84B]">
+                            {tier.qualityLabel}
+                          </span>
+                          <span className="text-[11px] text-slate-400">
+                            Раздач: {tier.items.length}
+                          </span>
+                        </div>
+                        <span className="font-mono tabular-nums text-[11px] text-emerald-400">
+                          до ▲ {tier.maxSeeders} сид.
+                        </span>
+                      </div>
+                      <div className="divide-y divide-white/[0.06]">
+                        {tier.items.map((cand) => {
+                          const key = cand.info_hash || cand.link || cand.title;
+                          const isBusy = resolvingMagnetKey === key;
+                          return (
+                            <div
+                              key={`${cand.source_id}:${key}`}
+                              className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-white/[0.02]"
+                            >
+                              <div className="min-w-0 space-y-1">
+                                <div className="text-xs sm:text-sm font-medium text-white break-words">
+                                  {cand.title}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400">
+                                  {cand.source_type && cand.source_type !== 'UNKNOWN' && (
+                                    <span className="text-slate-200 font-medium">{cand.source_type}</span>
+                                  )}
+                                  {cand.video_codec && cand.video_codec !== 'UNKNOWN' && (
+                                    <span className="font-mono uppercase text-slate-300">
+                                      {cand.video_codec}
+                                      {cand.bit_depth && cand.bit_depth >= 10 ? ` ${cand.bit_depth}b` : ''}
+                                    </span>
+                                  )}
+                                  {cand.hdr_formats && cand.hdr_formats.length > 0 && (
+                                    <span className="text-amber-300 font-medium">
+                                      {cand.hdr_formats.join('+')}
+                                    </span>
+                                  )}
+                                  {cand.is_dv_p5 && (
+                                    <span className="text-rose-300 font-medium">DV P5</span>
+                                  )}
+                                  {cand.is_hi10p && (
+                                    <span className="text-amber-300 font-medium">Hi10P</span>
+                                  )}
+                                  <span>{cand.tracker || cand.source_name}</span>
+                                  <span className="font-mono tabular-nums text-emerald-400">
+                                    ▲ {cand.seeders} сид.
+                                  </span>
+                                  <span className="font-mono tabular-nums">{cand.size_label}</span>
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handlePlayTorrentCandidate(cand)}
+                                className="min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer shrink-0"
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Play className="w-3.5 h-3.5 fill-current" />
+                                )}
+                                <span>{isBusy ? 'Подключение...' : 'Смотреть'}</span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
             ) : (
               <div className="space-y-2.5">
                 {sortedTorrents.map((cand) => {
@@ -975,6 +1145,22 @@ export function TitleDetailPage({
                           <span className="px-2 py-0.5 rounded bg-[#E8A838]/20 text-[#F2B84B] font-semibold">
                             {cand.quality}
                           </span>
+                          {cand.source_type && cand.source_type !== 'UNKNOWN' && (
+                            <span className="px-2 py-0.5 rounded bg-white/[0.06] text-slate-200 font-medium">
+                              {cand.source_type}
+                            </span>
+                          )}
+                          {cand.video_codec && cand.video_codec !== 'UNKNOWN' && (
+                            <span className="px-2 py-0.5 rounded bg-white/[0.06] text-slate-300 font-mono">
+                              {cand.video_codec}
+                              {cand.bit_depth && cand.bit_depth >= 10 ? ` ${cand.bit_depth}b` : ''}
+                            </span>
+                          )}
+                          {cand.hdr_formats && cand.hdr_formats.length > 0 && (
+                            <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-medium">
+                              {cand.hdr_formats.join('+')}
+                            </span>
+                          )}
                           {cand.is_raw_original && (
                             <span className="px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 font-medium">
                               RAW / Original
@@ -1007,7 +1193,7 @@ export function TitleDetailPage({
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handlePlayTorrentCandidate(cand)}
-                          className="h-9 px-3.5 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                          className="min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 rounded-xl bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-50 text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                         >
                           {isBusy ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />

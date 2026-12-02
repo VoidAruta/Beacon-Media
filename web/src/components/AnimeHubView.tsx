@@ -612,7 +612,7 @@ export function AnimeHubView({
                     <ChevronRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
                   {loading
                     ? Array.from({ length: 5 }).map((_, i) => <MediaCardSkeleton key={i} />)
                     : ongoingShelf.slice(0, 10).map((item) => (
@@ -639,7 +639,7 @@ export function AnimeHubView({
                     <ChevronRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
                   {loading
                     ? Array.from({ length: 5 }).map((_, i) => <MediaCardSkeleton key={i} />)
                     : popularAnime.slice(0, 10).map((item) => (
@@ -668,7 +668,7 @@ export function AnimeHubView({
                     <ChevronRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
                   {loading
                     ? Array.from({ length: 5 }).map((_, i) => <MediaCardSkeleton key={i} />)
                     : donghuaShelf.slice(0, 10).map((item) => (
@@ -695,7 +695,7 @@ export function AnimeHubView({
                     <ChevronRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
                   {loading
                     ? Array.from({ length: 5 }).map((_, i) => <MediaCardSkeleton key={i} />)
                     : topRatedAnime.slice(0, 10).map((item) => (
@@ -724,7 +724,7 @@ export function AnimeHubView({
                     <ChevronRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
                   {loading
                     ? Array.from({ length: 5 }).map((_, i) => <MediaCardSkeleton key={i} />)
                     : animeMovies.slice(0, 10).map((item) => (

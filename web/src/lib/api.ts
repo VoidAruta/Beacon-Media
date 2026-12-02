@@ -59,7 +59,46 @@ export class ApiClientError extends Error {
 }
 
 const ACTIVE_PROFILE_STORAGE_KEY = 'beacon_active_profile_id';
+const REMUX_SESSION_STORAGE_KEY = 'beacon_remux_session_id';
 let activeProfileIdState: string | null = null;
+let remuxSessionIdState: string | null = null;
+
+export function getRemuxSessionId(): string {
+  if (remuxSessionIdState) return remuxSessionIdState;
+  if (typeof window !== 'undefined') {
+    try {
+      const existing = window.sessionStorage.getItem(REMUX_SESSION_STORAGE_KEY);
+      if (existing && /^[a-zA-Z0-9_-]{6,64}$/.test(existing)) {
+        remuxSessionIdState = existing;
+        return existing;
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+  const randomPart =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  remuxSessionIdState = `web_${randomPart}`;
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(REMUX_SESSION_STORAGE_KEY, remuxSessionIdState);
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+  return remuxSessionIdState;
+}
+
+export function appendRemuxSessionId(url: string, sessionId?: string): string {
+  if (!url || !/\/torrents\/remux(?:[/?#]|$)/.test(url)) return url;
+  const sid = (sessionId || getRemuxSessionId()).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  if (!sid) return url;
+  if (/[?&]session_id=/.test(url)) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}session_id=${encodeURIComponent(sid)}`;
+}
 
 export function getActiveProfileId(): string | null {
   if (activeProfileIdState) return activeProfileIdState;
@@ -315,7 +354,15 @@ export const api = {
   saveTitlePref: (
     profileId: string,
     titleId: string,
-    body: { studio_name?: string | null; audio_type?: 'DUB' | 'SUB' | 'ORIGINAL'; max_height?: number },
+    body: {
+      studio_name?: string | null;
+      audio_type?: 'DUB' | 'SUB' | 'ORIGINAL';
+      max_height?: number;
+      preferred_transport?: 'torrent' | 'http' | null;
+      preferred_source_id?: string | null;
+      preferred_info_hash?: string | null;
+      prefer_transcode?: boolean;
+    },
   ) =>
     requestJson<TitlePlaybackPref & { profile_id: string; title_id: string }>(
       `/api/web/v1/profiles/${encodeURIComponent(profileId)}/title-prefs/${encodeURIComponent(titleId)}`,
@@ -711,16 +758,26 @@ export const api = {
     studio_name?: string;
     studio_key?: string;
     variant_id?: string;
+    preferred_variant_id?: string;
     audio_type?: 'DUB' | 'SUB' | 'ORIGINAL';
+    preferred_transport?: 'torrent' | 'http';
+    include_torrents?: boolean;
     max_height?: number;
     prefer_remux?: boolean;
+    prefer_transcode?: boolean;
     force_refresh?: boolean;
     profile_id?: string;
-  }) =>
-    requestJson<ResolvedPlayback>('/api/web/v1/cinema/playback/resolve', {
+  }) => {
+    const { preferred_variant_id, ...rest } = body;
+    const payload = {
+      ...rest,
+      variant_id: rest.variant_id ?? preferred_variant_id,
+    };
+    return requestJson<ResolvedPlayback>('/api/web/v1/cinema/playback/resolve', {
       method: 'POST',
-      body: JSON.stringify(body),
-    }),
+      body: JSON.stringify(payload),
+    });
+  },
   saveCinemaProgress: (body: {
     title_id: string;
     episode_id: string;

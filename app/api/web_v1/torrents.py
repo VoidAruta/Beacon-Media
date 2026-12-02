@@ -269,8 +269,10 @@ async def remux_torrserver_audio_aac(
     index: int = Query(default=1, ge=1, le=5000),
     start: float = Query(default=0.0, ge=0.0, le=86400.0),
     audio_index: int = Query(default=0, ge=0, le=32),
+    session_id: str | None = Query(default=None, max_length=64),
 ) -> StreamingResponse:
     """On-the-fly FFmpeg remux (copy video, transcode audio AC3/DTS/Opus -> stereo AAC) with ARM64 safeguards."""
+    import re
     from urllib.parse import urlparse, urlunparse
 
     from app.services.remux_guard import (
@@ -315,10 +317,12 @@ async def remux_torrserver_audio_aac(
         src_url = urlunparse((p.scheme, f"{creds}{p.netloc}", p.path, p.params, p.query, p.fragment))
 
     client_host = (request.client.host if request.client else "") or "local"
-    stream_key = f"{client_host}:{ih}:{index}"
+    clean_sid = re.sub(r"[^a-zA-Z0-9_-]", "", (session_id or "").strip())[:64]
+    owner_key = clean_sid or client_host
+    stream_key = f"{owner_key}:{ih}:{index}"
 
     try:
-        session_id = await REMUX_GUARD.acquire(stream_key)
+        guard_session_id = await REMUX_GUARD.acquire(stream_key)
     except RemuxBusyError:
         raise ApiError(
             503,
@@ -344,10 +348,10 @@ async def remux_torrserver_audio_aac(
             start_new_session=True,
         )
     except Exception as exc:
-        await REMUX_GUARD.release(session_id)
+        await REMUX_GUARD.release(guard_session_id)
         raise ApiError(500, "FFMPEG_START_FAILED", f"Не удалось запустить FFmpeg: {exc}") from exc
 
-    if not REMUX_GUARD.attach_process(session_id, proc):
+    if not REMUX_GUARD.attach_process(guard_session_id, proc):
         await terminate_process_group(proc)
         raise ApiError(
             409,
@@ -378,7 +382,7 @@ async def remux_torrserver_audio_aac(
                     break
                 yield chunk
         finally:
-            await REMUX_GUARD.release(session_id)
+            await REMUX_GUARD.release(guard_session_id)
             if proc.returncode not in (None, 0, -15, -9) and proc.stderr is not None:
                 try:
                     err_bytes = await asyncio.wait_for(proc.stderr.read(1024), timeout=0.5)

@@ -12,7 +12,7 @@ interface MediaCardProps {
 function resolvePrimaryRightBadge(
   item: TitleCard,
   badgeOverride?: string | null,
-): { label: string; tone: 'gold' | 'emerald' | 'amber' | 'violet' | 'slate' } | null {
+): { label: string; tone: 'gold' | 'emerald' | 'amber' | 'violet' | 'rose' | 'slate' } | null {
   if (badgeOverride) {
     return { label: badgeOverride, tone: 'gold' };
   }
@@ -24,6 +24,9 @@ function resolvePrimaryRightBadge(
   }
   if (item.is_cached) {
     return { label: 'В кэше', tone: 'emerald' };
+  }
+  if (item.content_kind === 'DORAMA') {
+    return { label: 'Дорама', tone: 'rose' };
   }
   if (item.content_kind === 'DONGHUA') {
     return { label: 'Донхуа', tone: 'violet' };
@@ -40,11 +43,12 @@ function resolvePrimaryRightBadge(
   return null;
 }
 
-const BADGE_TONE_CLASSES: Record<'gold' | 'emerald' | 'amber' | 'violet' | 'slate', string> = {
+const BADGE_TONE_CLASSES: Record<'gold' | 'emerald' | 'amber' | 'violet' | 'rose' | 'slate', string> = {
   gold: 'bg-[#E8A838] text-[#0F1115] font-semibold',
   emerald: 'bg-emerald-500/90 text-[#06140B] font-semibold',
   amber: 'bg-amber-400/90 text-[#140E03] font-semibold',
   violet: 'bg-indigo-500/85 text-white font-semibold',
+  rose: 'bg-rose-500/85 text-white font-semibold',
   slate: 'bg-black/75 text-slate-100 border border-white/12 font-medium',
 };
 
@@ -130,9 +134,17 @@ export function MediaCard({ item, onSelect, badgeOverride }: MediaCardProps) {
         </div>
         <div className="text-[11.5px] text-slate-400 truncate flex items-center gap-1.5">
           {item.year > 0 && <span className="tabular-nums shrink-0">{item.year}</span>}
-          {secondaryMeta && (
+          {item.type === 'SERIES' && item.episodes_count > 0 && (
             <>
               {item.year > 0 && <span aria-hidden="true">·</span>}
+              <span className="tabular-nums shrink-0">{item.episodes_count} сер.</span>
+            </>
+          )}
+          {secondaryMeta && (
+            <>
+              {(item.year > 0 || (item.type === 'SERIES' && item.episodes_count > 0)) && (
+                <span aria-hidden="true">·</span>
+              )}
               <span className="truncate">{secondaryMeta}</span>
             </>
           )}

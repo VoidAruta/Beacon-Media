@@ -125,6 +125,10 @@ export interface TitlePlaybackPref {
   studio_name?: string | null;
   audio_type: 'DUB' | 'SUB' | 'ORIGINAL';
   max_height: number;
+  preferred_transport?: 'torrent' | 'http' | null;
+  preferred_source_id?: string | null;
+  preferred_info_hash?: string | null;
+  prefer_transcode?: boolean;
   updated_at?: string | null;
 }
 
@@ -281,6 +285,106 @@ export interface PlaybackTorrentMeta {
   raw_title?: string;
 }
 
+export type WebCompatWarning = 'dolby_vision_p5' | 'hi10p' | 'hevc' | null;
+
+export interface StreamVariantNode {
+  variant_id: string;
+  transport: 'http' | 'torrent';
+  source_id: string;
+  source_name: string;
+  provider_key: string;
+  tracker?: string;
+  quality: string;
+  resolution_height: number;
+  source_type?: string;
+  video_codec?: string;
+  bit_depth?: number;
+  hdr_formats?: string[];
+  hdr?: string[];
+  video_codecs?: string[];
+  audio_mode?: string;
+  is_hi10p?: boolean;
+  is_dv_p5?: boolean;
+  browser_compatible?: boolean;
+  needs_audio_remux?: boolean;
+  web_compat_warning?: WebCompatWarning;
+  container?: string;
+  seeders: number;
+  size_bytes?: number;
+  size_label?: string;
+  info_hash?: string | null;
+  file_idx?: number | null;
+  raw_title?: string;
+  is_active?: boolean;
+  is_lazy?: boolean;
+  score?: number;
+}
+
+export interface QualityTierNode {
+  height: number;
+  quality_label: string;
+  is_selected: boolean;
+  best_variant_id: string;
+  releases: StreamVariantNode[];
+}
+
+export interface AudioGroupNode {
+  audio_id: string;
+  studio_key: string;
+  studio_name: string;
+  audio_label: string;
+  audio_type: 'DUB' | 'SUB' | 'ORIGINAL';
+  audio_mode?: string;
+  language?: string;
+  is_selected: boolean;
+  best_variant_id: string;
+  transports: Array<'http' | 'torrent'>;
+  max_height: number;
+  qualities: QualityTierNode[];
+}
+
+export interface PlaybackOptionsSourceStat {
+  source_id: string;
+  source_name: string;
+  provider_key: string;
+  status: string;
+  count: number;
+  latency_ms: number;
+  error?: string;
+}
+
+export interface PlaybackOptionsTree {
+  strategy: 'torrent_first' | 'hybrid' | 'direct_first';
+  torrents_enabled: boolean;
+  torrents_searched: boolean;
+  can_search_torrents: boolean;
+  selected_variant_id: string;
+  selected_audio_id: string;
+  selected_studio_key: string;
+  selected_transport: 'http' | 'torrent';
+  selected_resolution: number;
+  total_variants: number;
+  transports_summary: {
+    torrent: {
+      count: number;
+      best_variant_id: string | null;
+      max_height: number;
+      max_seeders: number;
+    };
+    http: {
+      count: number;
+      best_variant_id: string | null;
+      max_height: number;
+    };
+  };
+  voiceovers: AudioGroupNode[];
+  source_stats?: Record<string, PlaybackOptionsSourceStat>;
+}
+
+export type PlaybackVoiceoverNode = AudioGroupNode;
+export type PlaybackQualityNode = QualityTierNode;
+export type PlaybackReleaseNode = StreamVariantNode;
+
 export interface ResolvedPlayback {
   stream_id: string;
   title_id: string;
@@ -299,6 +403,8 @@ export interface ResolvedPlayback {
   transport?: 'http' | 'torrent';
   remux_url?: string | null;
   torrent_meta?: PlaybackTorrentMeta | null;
+  playback_options?: PlaybackOptionsTree | null;
+  active_torrent_files?: TorrentFileNode[] | null;
   available_audio: AudioTrack[];
   subtitles?: SubtitleTrack[];
   prefer_anime_original_no_subs?: boolean;
@@ -507,6 +613,15 @@ export interface TorrentCandidate {
   peers: number;
   quality: string;
   resolution_height: number;
+  source_type?: string;
+  video_codec?: string;
+  bit_depth?: number;
+  hdr_formats?: string[];
+  audio_mode?: string;
+  audio_studio_key?: string;
+  audio_studio_name?: string;
+  is_hi10p?: boolean;
+  is_dv_p5?: boolean;
   audio_tags: string[];
   is_raw_original: boolean;
   season?: number | null;
@@ -536,7 +651,11 @@ export interface TorrServerFile {
   is_video: boolean;
   season?: number | null;
   episode?: number | null;
+  matched_episode_id?: string | null;
+  matched_confidence?: number | null;
 }
+
+export type TorrentFileNode = TorrServerFile;
 
 export interface TorrentResolveResult {
   ok: boolean;

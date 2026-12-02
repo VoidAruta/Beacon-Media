@@ -104,22 +104,25 @@ function VirtualizedPosterGrid({
     endRow: 8,
   });
 
-  const gapPx = 16;
+  const [gapPx, setGapPx] = useState<number>(16);
 
-  // Measure grid width & derive exact responsive column count + row height
+  // Measure grid width & derive exact responsive column count (360px -> 2 cols, 1920px+ -> 6 cols)
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
     const computeLayout = () => {
       const width = el.clientWidth || window.innerWidth;
+      const nextGap = width < 640 ? 12 : 16;
       let nextCols = 2;
-      if (width >= 1024) nextCols = 6;
+      if (width >= 1280) nextCols = 6;
+      else if (width >= 1024) nextCols = 5;
       else if (width >= 768) nextCols = 4;
       else if (width >= 640) nextCols = 3;
-      const cardW = (width - gapPx * (nextCols - 1)) / nextCols;
+      const cardW = (width - nextGap * (nextCols - 1)) / nextCols;
       const posterH = cardW * 1.5;
-      const nextRowH = Math.max(210, Math.round(posterH + 54 + gapPx));
+      const nextRowH = Math.max(210, Math.round(posterH + 56 + nextGap));
+      setGapPx(nextGap);
       setCols(nextCols);
       setRowHeight(nextRowH);
     };
@@ -195,8 +198,11 @@ function VirtualizedPosterGrid({
     <div ref={containerRef} className="w-full">
       {topSpacer > 0 && <div style={{ height: `${topSpacer}px` }} aria-hidden="true" />}
       <div
-        className="grid gap-4"
-        style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
+        className="grid"
+        style={{
+          gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+          gap: `${gapPx}px`,
+        }}
       >
         {visibleItems.map((item) => (
           <MediaPosterCard key={item.title_id} item={item} onSelect={onSelect} />
@@ -777,7 +783,7 @@ export function CinemaView({
                   setSearchQuery('');
                   setSection(t.id);
                 }}
-                className={`h-9 px-3 rounded-lg text-sm font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[44px] sm:min-h-0 sm:h-9 px-3 rounded-lg text-sm font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   active
                     ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
                     : 'text-slate-300 hover:text-white hover:bg-white/[0.06]'
@@ -800,7 +806,7 @@ export function CinemaView({
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Кириллица, оригинал, ромадзи..."
             aria-label="Поиск по каталогу кинотеатра"
-            className="w-full h-10 pl-10 pr-3.5 rounded-xl bg-[#181C23] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
+            className="w-full h-11 sm:h-10 pl-10 pr-3.5 rounded-xl bg-[#181C23] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E8A838]"
           />
         </div>
       </div>
@@ -911,7 +917,7 @@ export function CinemaView({
                 </div>
                 <span className="text-xs text-slate-400">Готовый поток, кэш или живые торренты</span>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
                 {homeData.ready_releases.map((item) => (
                   <MediaPosterCard key={`ready-${item.title_id}`} item={item} onSelect={onOpenTitle} />
                 ))}
@@ -946,7 +952,7 @@ export function CinemaView({
                 </button>
               </div>
               {homeData.new_episodes && homeData.new_episodes.length > 0 ? (
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
                   {homeData.new_episodes.map((item) => (
                     <MediaPosterCard key={item.title_id} item={item} onSelect={onOpenTitle} />
                   ))}
@@ -963,7 +969,7 @@ export function CinemaView({
           {homeData.continue_watching.length > 0 && (
             <section className="space-y-3.5">
               <h2 className="text-lg font-semibold text-white">Продолжить просмотр</h2>
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
                 {homeData.continue_watching.map((item) => (
                   <MediaPosterCard key={item.title_id} item={item} onSelect={onOpenTitle} />
                 ))}
@@ -984,7 +990,7 @@ export function CinemaView({
                   Смотреть все
                 </button>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
                 {world.items.map((item) => (
                   <MediaPosterCard key={item.title_id} item={item} onSelect={onOpenTitle} />
                 ))}
@@ -1211,7 +1217,7 @@ export function CinemaView({
                   aria-label="Фильтр по статусу"
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
-                  className="h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-slate-200"
+                  className="min-h-[44px] sm:min-h-0 sm:h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-slate-200"
                 >
                   <option value="">Любой статус</option>
                   <option value="ONGOING">Онгоинг</option>
@@ -1225,7 +1231,7 @@ export function CinemaView({
                     setYearFilter(e.target.value);
                     if (e.target.value) setYearRange('all');
                   }}
-                  className="h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-slate-200"
+                  className="min-h-[44px] sm:min-h-0 sm:h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs font-mono text-slate-200"
                 >
                   <option value="">Все годы</option>
                   {(catalogData?.available_years || []).map((y) => (
@@ -1239,7 +1245,7 @@ export function CinemaView({
                   aria-label="Фильтр по тегу"
                   value={tagFilter}
                   onChange={(e) => setTagFilter(e.target.value)}
-                  className="h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-slate-200"
+                  className="min-h-[44px] sm:min-h-0 sm:h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-slate-200"
                 >
                   <option value="">Все темы</option>
                   {(catalogData?.available_tags || []).map((t) => (
@@ -1253,7 +1259,7 @@ export function CinemaView({
                   aria-label="Фильтр по языку"
                   value={langFilter}
                   onChange={(e) => setLangFilter(e.target.value)}
-                  className="h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-slate-200"
+                  className="min-h-[44px] sm:min-h-0 sm:h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-slate-200"
                 >
                   {LANGUAGE_FILTER_OPTIONS.map((opt) => (
                     <option key={opt.value || 'all'} value={opt.value}>
@@ -1266,7 +1272,7 @@ export function CinemaView({
                   aria-label="Сортировка"
                   value={sortOrder}
                   onChange={(e) => setSortOrder(e.target.value as 'new' | 'popular' | 'rating')}
-                  className="h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-slate-200"
+                  className="min-h-[44px] sm:min-h-0 sm:h-9 px-2.5 rounded-lg bg-[#181C23] border border-white/10 text-xs text-slate-200"
                 >
                   <option value="new">Сначала новые (2026→2010)</option>
                   <option value="popular">Популярные</option>
@@ -1290,7 +1296,7 @@ export function CinemaView({
                         setYearFilter('');
                         setYearRange(preset.id);
                       }}
-                      className={`h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap tabular-nums cursor-pointer transition-colors ${
+                      className={`min-h-[44px] sm:min-h-0 sm:h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap tabular-nums cursor-pointer transition-colors ${
                         active
                           ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
                           : 'bg-[#181C23] border border-white/[0.06] text-slate-300 hover:text-white'
@@ -1321,7 +1327,7 @@ export function CinemaView({
                         key={m.id}
                         type="button"
                         onClick={() => handleCatalogModeSelect(m.id)}
-                        className={`h-7 px-2.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                        className={`min-h-[40px] sm:min-h-0 sm:h-7 px-2.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
                           active
                             ? m.id === 'playable_only'
                               ? 'bg-emerald-500/25 text-emerald-200 font-semibold'
@@ -1338,7 +1344,7 @@ export function CinemaView({
                 <button
                   type="button"
                   onClick={() => setUpcomingOnly((v) => !v)}
-                  className={`h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  className={`min-h-[44px] sm:min-h-0 sm:h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
                     upcomingOnly
                       ? 'bg-amber-400/20 border border-amber-400/45 text-amber-200'
                       : 'bg-[#181C23] border border-white/[0.06] text-slate-300 hover:text-white'

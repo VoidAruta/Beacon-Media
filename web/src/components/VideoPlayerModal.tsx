@@ -1,19 +1,25 @@
-import { ChangeEvent, MouseEvent, PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
+  AlertTriangle,
   Cast,
   Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
   FastForward,
   HardDrive,
   ListVideo,
+  Magnet,
   Maximize,
   Minimize,
   Pause,
   PictureInPicture2,
   Play,
+  Search,
   Settings,
   SkipBack,
   SkipForward,
@@ -23,15 +29,30 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { api, formatDuration } from '../lib/api';
+import {
+  ApiClientError,
+  api,
+  appendRemuxSessionId,
+  formatDuration,
+  getRemuxSessionId,
+} from '../lib/api';
+import {
+  FAILOVER_SWITCHING_TOAST,
+  REMUX_BUSY_TOAST,
+  findMatchingTorrentPackFile,
+  formatReleaseTechSummary,
+  normalizePlaybackOptionsTree,
+  pickNextFailoverCandidate,
+} from '../lib/playbackTree';
 import type {
-  AudioTrack,
+  AudioGroupNode,
   DeviceInfo,
-  QualityVariantItem,
   ResolvedPlayback,
+  StreamVariantNode,
   SubtitleTrack,
   TitleDetail,
   TorrentCandidate,
+  TorrentFileNode,
   TorrentResolveResult,
   TorrServerFile,
 } from '../types';
@@ -164,17 +185,24 @@ export function VideoPlayerModal({
   const mutedRef = useRef<boolean>(false);
   const localSubUrlRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  // Decode fallback bookkeeping (per variant / per remux attempt)
+  // Decode / network auto-failover bookkeeping (reset per episode)
   const triedRemuxRef = useRef<Set<string>>(new Set());
   const triedVariantRef = useRef<Set<string>>(new Set());
+  const triedFallbackUrlRef = useRef<Set<string>>(new Set());
+  const autoTorrentFallbackTriedRef = useRef<boolean>(false);
+  const failoverInFlightRef = useRef<boolean>(false);
+  const loadedMetadataForSrcRef = useRef<boolean>(false);
+  const skipNextAutoResolveRef = useRef<string | null>(null);
+  const remuxSessionIdRef = useRef<string>(getRemuxSessionId());
 
-  // Gesture refs (2x hold & single-vs-double-click isolation)
+  // Gesture refs (2x hold, single-vs-double-click, & touch double-tap seek)
   const holdTimerRef = useRef<number | null>(null);
   const isHolding2xRef = useRef<boolean>(false);
   const prevSpeedBeforeHoldRef = useRef<number>(1.0);
   const spacePressedAtRef = useRef<number | null>(null);
   const pointerDownAtRef = useRef<number | null>(null);
   const singleClickTimerRef = useRef<number | null>(null);
+  const lastTapRef = useRef<{ time: number; side: 'left' | 'right' } | null>(null);
 
   const [activeTitleId, setActiveTitleId] = useState<string>(titleId || '');
   const [currentEpId, setCurrentEpId] = useState<string>(episodeId || '');
@@ -259,6 +287,11 @@ export function VideoPlayerModal({
   const [torrentSwitching, setTorrentSwitching] = useState<boolean>(false);
   const [torrentFilesDrawerOpen, setTorrentFilesDrawerOpen] = useState<boolean>(false);
   const [externalMenuOpen, setExternalMenuOpen] = useState<boolean>(false);
+  // 2-step playback selector state (Voiceover/Subtitles -> Quality + expandable All Releases/Files)
+  const [settingsStep, setSettingsStep] = useState<'voiceover' | 'quality'>('voiceover');
+  const [selectedTreeAudioId, setSelectedTreeAudioId] = useState<string>('');
+  const [allReleasesExpanded, setAllReleasesExpanded] = useState<boolean>(false);
+  const [searchingTorrents, setSearchingTorrents] = useState<boolean>(false);
   // Unified VOD player: TorrServer re-resolve when the user picks another file from a pack
   const [vodTorrentOverride, setVodTorrentOverride] = useState<TorrentResolveResult | null>(null);
   // Base offset (in seconds) when fragmented AAC remux is started from ?start=<sec>
@@ -275,14 +308,17 @@ export function VideoPlayerModal({
     setLoading(false);
   }, [mode, torrentData]);
 
-  const torrentVideoFiles: TorrServerFile[] = useMemo(() => {
+  const torrentVideoFiles: TorrentFileNode[] = useMemo(() => {
     const allFiles =
       mode === 'torrent'
         ? torrentResolved?.files || []
-        : vodTorrentOverride?.files || playback?.torrent_meta?.files || [];
-    const vids = allFiles.filter((f) => f.is_video);
+        : vodTorrentOverride?.files ||
+          playback?.active_torrent_files ||
+          playback?.torrent_meta?.files ||
+          [];
+    const vids = allFiles.filter((f) => f.is_video !== false);
     return vids.length > 0 ? vids : allFiles;
-  }, [mode, torrentResolved, vodTorrentOverride, playback?.torrent_meta]);
+  }, [mode, torrentResolved, vodTorrentOverride, playback?.active_torrent_files, playback?.torrent_meta]);
 
   const activeTorrentFile = useMemo(() => {
     const source =
@@ -299,11 +335,6 @@ export function VideoPlayerModal({
   }, [mode, torrentResolved, torrentFileId, vodTorrentOverride, playback?.torrent_meta]);
 
   useEffect(() => {
-    const td = Number(
-      torrentResolved?.duration_sec ||
-        torrentData?.resumePositionSec ? 0 : 0 ||
-        0,
-    );
     if (mode === 'torrent') {
       const d = Number(torrentResolved?.duration_sec || 0);
       if (d > 0) setDuration((prev) => (prev > 15 ? prev : d));
@@ -503,6 +534,9 @@ export function VideoPlayerModal({
       setPlayback(res);
       setSelectedStudio(res.selected_studio);
       setSelectedAudioType(res.selected_audio_type);
+      if (res.playback_options?.selected_audio_id) {
+        setSelectedTreeAudioId(res.playback_options.selected_audio_id);
+      }
       if (res.disable_subtitles_default && !localSubTrack) {
         setSelectedSubId('off');
       }
@@ -513,24 +547,33 @@ export function VideoPlayerModal({
       setRemuxBaseSec(0);
       setTorrentFilesDrawerOpen(false);
       if (res.selected_variant_id) triedVariantRef.current.add(res.selected_variant_id);
+      if (res.playback_options?.torrents_searched) {
+        autoTorrentFallbackTriedRef.current = true;
+      }
       setLoading(false);
     },
-    [localSubTrack],
+    [localSubTrack, titleDetail?.duration_minutes],
   );
 
-  // Explicit single-shot variant switch (voiceover / quality / remux).
+  // Explicit single-shot variant switch (voiceover / quality / remux / include_torrents).
   // Called only from a user click or an auto-fallback — never from an effect,
   // so it cannot produce duplicate POST requests.
   const switchVariant = useCallback(
     async (opts: {
       variant_id?: string;
+      preferred_variant_id?: string;
       studio_key?: string;
       max_height?: number;
       prefer_remux?: boolean;
+      prefer_transcode?: boolean;
+      preferred_transport?: 'torrent' | 'http';
+      include_torrents?: boolean;
+      force_refresh?: boolean;
       studio_name?: string;
       audio_type?: 'DUB' | 'SUB' | 'ORIGINAL';
     }): Promise<ResolvedPlayback | null> => {
       if (mode !== 'vod' || !activeTitleId || !currentEpId) return null;
+      const targetVariantId = opts.variant_id ?? opts.preferred_variant_id;
       setLoading(true);
       setStreamError(null);
       try {
@@ -538,18 +581,27 @@ export function VideoPlayerModal({
           title_id: activeTitleId,
           episode_id: currentEpId,
           studio_name:
-            opts.variant_id || opts.studio_key ? undefined : opts.studio_name ?? selectedStudio,
+            targetVariantId || opts.studio_key ? undefined : opts.studio_name ?? selectedStudio,
           studio_key: opts.studio_key,
-          variant_id: opts.variant_id,
+          variant_id: targetVariantId,
           audio_type: opts.audio_type ?? selectedAudioType,
+          preferred_transport: opts.preferred_transport,
+          include_torrents: opts.include_torrents,
           max_height: opts.max_height ?? quality,
           prefer_remux: opts.prefer_remux,
+          prefer_transcode: opts.prefer_transcode,
+          force_refresh: opts.force_refresh,
           profile_id: profileId,
         });
         applyPlayback(res);
         return res;
       } catch (err) {
-        setStreamError(err instanceof Error ? err.message : 'Не удалось переключить вариант');
+        if (err instanceof ApiClientError && err.status === 503 && err.code === 'REMUX_BUSY') {
+          showToast(REMUX_BUSY_TOAST, 3600);
+          setStreamError(REMUX_BUSY_TOAST);
+        } else {
+          setStreamError(err instanceof Error ? err.message : 'Не удалось переключить вариант');
+        }
         setLoading(false);
         return null;
       }
@@ -563,17 +615,30 @@ export function VideoPlayerModal({
       quality,
       profileId,
       applyPlayback,
+      showToast,
     ],
   );
 
   // Initial resolve: only title / episode / profile changes trigger it.
   // Voiceover and quality now go through `switchVariant` (single explicit request).
+  // Instant torrent-pack episode switches set `skipNextAutoResolveRef` so trackers are NOT re-queried.
   useEffect(() => {
     if (mode !== 'vod' || !activeTitleId || !currentEpId) return;
+    triedVariantRef.current.clear();
+    triedRemuxRef.current.clear();
+    triedFallbackUrlRef.current.clear();
+    autoTorrentFallbackTriedRef.current = false;
+    failoverInFlightRef.current = false;
+    completed85Ref.current = null;
+
+    if (skipNextAutoResolveRef.current === currentEpId) {
+      skipNextAutoResolveRef.current = null;
+      return;
+    }
+
     let active = true;
     setLoading(true);
     setStreamError(null);
-    completed85Ref.current = null;
     api
       .resolveCinemaPlayback({
         title_id: activeTitleId,
@@ -589,7 +654,12 @@ export function VideoPlayerModal({
       })
       .catch((err) => {
         if (!active) return;
-        setStreamError(err instanceof Error ? err.message : 'Не удалось получить поток');
+        if (err instanceof ApiClientError && err.status === 503 && err.code === 'REMUX_BUSY') {
+          showToast(REMUX_BUSY_TOAST, 3600);
+          setStreamError(REMUX_BUSY_TOAST);
+        } else {
+          setStreamError(err instanceof Error ? err.message : 'Не удалось получить поток');
+        }
         setLoading(false);
       });
     return () => {
@@ -650,30 +720,6 @@ export function VideoPlayerModal({
     torrentCtx && torrentCtx.remuxUrl && (torrentCtx.isMkv || Boolean(torrentCtx.remuxUrl)),
   );
 
-  const audioTracks: AudioTrack[] = useMemo(
-    () => playback?.available_audio || [],
-    [playback?.available_audio],
-  );
-
-  // Quality matrix of the currently selected voiceover (falls back to the full matrix)
-  const studioQualityVariants: QualityVariantItem[] = useMemo(() => {
-    const all = playback?.quality_variants || [];
-    const key = playback?.selected_studio_key || '';
-    const name = playback?.selected_studio || selectedStudio || '';
-    const filtered = all.filter((v) =>
-      key ? v.studio_key === key : Boolean(v.studio_name && v.studio_name === name),
-    );
-    const list = filtered.length > 0 ? filtered : all;
-    return [...list].sort(
-      (a, b) => Number(b.resolution_height || 0) - Number(a.resolution_height || 0),
-    );
-  }, [
-    playback?.quality_variants,
-    playback?.selected_studio_key,
-    playback?.selected_studio,
-    selectedStudio,
-  ]);
-
   const currentEpisodeMeta = useMemo(
     () =>
       titleDetail?.seasons
@@ -681,6 +727,32 @@ export function VideoPlayerModal({
         .find((e) => e.episode_id === currentEpId) || null,
     [titleDetail, currentEpId],
   );
+
+  const optionsTree = useMemo(
+    () => normalizePlaybackOptionsTree(playback),
+    [playback],
+  );
+
+  const activeAudioGroup: AudioGroupNode | null = useMemo(() => {
+    if (!optionsTree || optionsTree.voiceovers.length === 0) return null;
+    return (
+      optionsTree.voiceovers.find((v) => v.audio_id === selectedTreeAudioId) ||
+      optionsTree.voiceovers.find((v) => v.audio_id === optionsTree.selected_audio_id) ||
+      optionsTree.voiceovers.find((v) => v.is_selected) ||
+      optionsTree.voiceovers[0]
+    );
+  }, [optionsTree, selectedTreeAudioId]);
+
+  const canOfferTorrentSearch = useMemo(() => {
+    if (mode !== 'vod') return false;
+    const isAnimeKind =
+      titleDetail?.content_kind === 'ANIME' ||
+      titleDetail?.content_kind === 'DONGHUA' ||
+      optionsTree?.strategy === 'direct_first';
+    if (!isAnimeKind) return Boolean(optionsTree?.can_search_torrents);
+    if (!optionsTree) return false;
+    return Boolean(optionsTree.can_search_torrents || (optionsTree.torrents_enabled && !optionsTree.torrents_searched));
+  }, [mode, titleDetail?.content_kind, optionsTree]);
 
   const rawStreamUrl =
     mode === 'live'
@@ -695,12 +767,16 @@ export function VideoPlayerModal({
             : vodTorrentOverride.proxy_stream_url || vodTorrentOverride.stream_url || ''
           : playback?.stream_url || '';
 
-  const isRemuxStream = /\/torrents\/remux/.test(rawStreamUrl);
+  const isRemuxStream = /\/torrents\/remux(?:[/?#]|$)/.test(rawStreamUrl);
   const activeStreamUrl = useMemo(() => {
     if (!rawStreamUrl) return '';
-    if (!isRemuxStream || remuxBaseSec <= 0) return rawStreamUrl;
-    const sep = rawStreamUrl.includes('?') ? '&' : '?';
-    return `${rawStreamUrl}${sep}start=${Math.floor(remuxBaseSec)}`;
+    if (!isRemuxStream) return rawStreamUrl;
+    let withStart = rawStreamUrl;
+    if (remuxBaseSec > 0) {
+      const sep = withStart.includes('?') ? '&' : '?';
+      withStart = `${withStart}${sep}start=${Math.floor(remuxBaseSec)}`;
+    }
+    return appendRemuxSessionId(withStart, remuxSessionIdRef.current);
   }, [rawStreamUrl, isRemuxStream, remuxBaseSec]);
 
   const handleSwitchTorrentFile = useCallback(
@@ -834,61 +910,212 @@ export function VideoPlayerModal({
     ],
   );
 
-  const handleSelectAudioTrack = useCallback(
-    (track: AudioTrack) => {
+  const handleSelectAudioGroup = useCallback(
+    (group: AudioGroupNode) => {
       const sec = videoRef.current?.currentTime || currentTimeRef.current || 0;
       if (sec > 0) pendingSeekSecRef.current = sec;
-      setSelectedStudio(track.studio_name);
-      setSelectedAudioType(track.audio_type);
-      showToast(`Озвучка: ${track.audio_label}`);
+      setSelectedTreeAudioId(group.audio_id);
+      setSelectedStudio(group.studio_name);
+      setSelectedAudioType(group.audio_type);
+      setSettingsStep('quality');
+      showToast(`Озвучка: ${group.audio_label}`);
       if (activeTitleId) {
         void api
           .saveTitlePref(profileId, activeTitleId, {
-            studio_name: track.studio_name,
-            audio_type: track.audio_type,
+            studio_name: group.studio_name,
+            audio_type: group.audio_type,
             max_height: quality,
           })
           .catch(() => {});
       }
       void switchVariant({
-        variant_id: track.best_variant_id,
-        studio_key: track.studio_key,
-        studio_name: track.studio_name,
-        audio_type: track.audio_type,
+        variant_id: group.best_variant_id || undefined,
+        studio_key: group.studio_key,
+        studio_name: group.studio_name,
+        audio_type: group.audio_type,
         max_height: quality,
       });
     },
     [activeTitleId, profileId, quality, showToast, switchVariant],
   );
 
-  const handleSelectQualityVariant = useCallback(
-    (variant: QualityVariantItem) => {
+  const handleSelectReleaseNode = useCallback(
+    (rel: StreamVariantNode, parentGroup?: AudioGroupNode | null) => {
       const sec = videoRef.current?.currentTime || currentTimeRef.current || 0;
       if (sec > 0) pendingSeekSecRef.current = sec;
-      const height = Number(variant.resolution_height || 0);
+      const height = Number(rel.resolution_height || 0);
       if (height > 0) setQuality(height);
+      const studioName = parentGroup?.studio_name ?? selectedStudio;
+      const audioType = parentGroup?.audio_type ?? selectedAudioType;
+      if (parentGroup) {
+        setSelectedTreeAudioId(parentGroup.audio_id);
+        setSelectedStudio(parentGroup.studio_name);
+        setSelectedAudioType(parentGroup.audio_type);
+      }
       if (activeTitleId) {
         void api
           .saveTitlePref(profileId, activeTitleId, {
-            studio_name: selectedStudio || null,
-            audio_type: selectedAudioType || 'DUB',
+            studio_name: studioName || null,
+            audio_type: audioType || 'DUB',
             max_height: height || quality,
+            preferred_transport: rel.transport,
+            preferred_source_id: rel.source_id || null,
+            preferred_info_hash: rel.info_hash || null,
           })
           .catch(() => {});
       }
-      showToast(`Качество: ${height > 0 ? `${height}p` : variant.quality}`);
+      showToast(
+        `${rel.quality || (height > 0 ? `${height}p` : 'Поток')} · ${
+          rel.transport === 'torrent' ? rel.tracker || 'Торрент' : rel.source_name || 'HTTP'
+        }`,
+      );
       void switchVariant({
-        variant_id: variant.variant_id,
+        variant_id: rel.variant_id,
+        studio_key: parentGroup?.studio_key,
+        preferred_transport: rel.transport,
         max_height: height || quality,
       });
     },
     [activeTitleId, profileId, selectedStudio, selectedAudioType, quality, showToast, switchVariant],
   );
 
+  const handleSearchTorrentsNow = useCallback(async () => {
+    if (mode !== 'vod' || searchingTorrents) return;
+    setSearchingTorrents(true);
+    autoTorrentFallbackTriedRef.current = true;
+    showToast('Ищу раздачи на торрентах…');
+    try {
+      const res = await switchVariant({
+        include_torrents: true,
+        force_refresh: true,
+        max_height: quality,
+      });
+      if (res?.playback_options?.transports_summary?.torrent?.count) {
+        showToast(
+          `Найдено торрент-раздач: ${res.playback_options.transports_summary.torrent.count}`,
+        );
+      } else {
+        showToast('Торрент-раздачи для этой серии не найдены');
+      }
+    } finally {
+      setSearchingTorrents(false);
+    }
+  }, [mode, searchingTorrents, showToast, switchVariant, quality]);
+
+  // Detect HTTP 503 REMUX_BUSY when a fragmented /torrents/remux stream fails before metadata loads
+  const probeRemuxBusy = useCallback(async (url: string): Promise<boolean> => {
+    if (!url || !/\/torrents\/remux(?:[/?#]|$)/.test(url)) return false;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 1600);
+    try {
+      const resp = await fetch(url, {
+        method: 'GET',
+        credentials: 'same-origin',
+        signal: ctrl.signal,
+      });
+      if (resp.status === 503) {
+        try {
+          const payload = await resp.json();
+          if (payload?.error?.code === 'REMUX_BUSY') {
+            return true;
+          }
+        } catch {
+          return true;
+        }
+        return true;
+      }
+      ctrl.abort();
+      return false;
+    } catch {
+      return false;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }, []);
+
+  // Smart multi-variant auto-failover (same-studio HTTP -> any HTTP -> torrent -> ANIME/DONGHUA Wave 2)
+  const attemptSmartFailover = useCallback(
+    async (opts?: { preferRemuxFirst?: boolean; exhaustedMessage?: string }): Promise<boolean> => {
+      if (mode !== 'vod') return false;
+      if (failoverInFlightRef.current) return true;
+      const current = playbackRef.current;
+      if (!current) return false;
+
+      failoverInFlightRef.current = true;
+      try {
+        const v = videoRef.current;
+        const curSec =
+          v && Number.isFinite(v.currentTime)
+            ? remuxBaseSecRef.current + v.currentTime
+            : currentTimeRef.current;
+        if (curSec > 1) pendingSeekSecRef.current = curSec;
+        if (current.selected_variant_id) {
+          triedVariantRef.current.add(current.selected_variant_id);
+        }
+
+        // Optional step 0: for decode errors on a torrent MKV, try AAC remux once before leaving the variant
+        if (opts?.preferRemuxFirst) {
+          const variantKey = current.selected_variant_id || 'default';
+          const remuxUrl = current.remux_url || current.torrent_meta?.remux_url || null;
+          if (remuxUrl && !/\/torrents\/remux/.test(current.stream_url || '') && !triedRemuxRef.current.has(variantKey)) {
+            triedRemuxRef.current.add(variantKey);
+            showToast('Включён AAC-ремукс — совместимость с браузером');
+            await switchVariant({
+              variant_id: current.selected_variant_id,
+              studio_key: current.selected_studio_key,
+              max_height: quality,
+              prefer_remux: true,
+            });
+            return true;
+          }
+        }
+
+        const decision = pickNextFailoverCandidate(
+          current,
+          triedVariantRef.current,
+          titleDetail?.content_kind,
+          autoTorrentFallbackTriedRef.current,
+        );
+
+        if (decision.action === 'switch_variant') {
+          triedVariantRef.current.add(decision.variantId);
+          showToast(FAILOVER_SWITCHING_TOAST);
+          await switchVariant({
+            variant_id: decision.variantId,
+            preferred_transport: decision.transport,
+            max_height: decision.resolutionHeight || quality,
+          });
+          return true;
+        }
+
+        if (decision.action === 'fetch_torrents') {
+          autoTorrentFallbackTriedRef.current = true;
+          showToast(FAILOVER_SWITCHING_TOAST);
+          await switchVariant({
+            include_torrents: true,
+            force_refresh: true,
+            max_height: quality,
+          });
+          return true;
+        }
+
+        setStreamError(
+          opts?.exhaustedMessage ||
+            'Не удалось воспроизвести ни один доступный источник. Выберите другую озвучку или раздачу.',
+        );
+        return false;
+      } finally {
+        failoverInFlightRef.current = false;
+      }
+    },
+    [mode, quality, showToast, switchVariant, titleDetail?.content_kind],
+  );
+
   // Mount hls.js or native playback on <video>
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !activeStreamUrl) return;
+    loadedMetadataForSrcRef.current = false;
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -900,6 +1127,7 @@ export function VideoPlayerModal({
     const fallbackUrl = playbackRef.current?.fallback_url || null;
 
     const seekResume = () => {
+      loadedMetadataForSrcRef.current = true;
       // pendingSeekSecRef (explicit user switch) always wins over the server resume position
       const pending = pendingSeekSecRef.current;
       const resume =
@@ -954,23 +1182,43 @@ export function VideoPlayerModal({
       hls.loadSource(activeStreamUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, seekResume);
-      hls.on(Hls.Events.ERROR, (_ev: unknown, data: { fatal?: boolean; type?: unknown }) => {
-        if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
-          mediaRecoveries += 1;
-          try {
-            hls.recoverMediaError();
-          } catch {
-            // ignore recovery failure
+      hls.on(
+        Hls.Events.ERROR,
+        (_ev: unknown, data: { fatal?: boolean; type?: unknown; response?: { code?: number } }) => {
+          if (!data.fatal) return;
+          if (data.response?.code === 503) {
+            showToast(REMUX_BUSY_TOAST, 3600);
+            setStreamError(REMUX_BUSY_TOAST);
+            return;
           }
-          return;
-        }
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && fallbackUrl) {
-          hls.loadSource(fallbackUrl);
-          return;
-        }
-        setStreamError('Поток недоступен в текущем окружении.');
-      });
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
+            mediaRecoveries += 1;
+            try {
+              hls.recoverMediaError();
+            } catch {
+              // ignore recovery failure
+            }
+            return;
+          }
+          if (
+            data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+            fallbackUrl &&
+            !triedFallbackUrlRef.current.has(fallbackUrl)
+          ) {
+            triedFallbackUrlRef.current.add(fallbackUrl);
+            showToast(FAILOVER_SWITCHING_TOAST);
+            hls.loadSource(fallbackUrl);
+            return;
+          }
+          if (mode === 'vod') {
+            void attemptSmartFailover({
+              preferRemuxFirst: data.type === Hls.ErrorTypes.MEDIA_ERROR,
+            });
+            return;
+          }
+          setStreamError('Поток недоступен в текущем окружении.');
+        },
+      );
     } else {
       video.src = activeStreamUrl;
       video.addEventListener('loadedmetadata', seekResume, { once: true });
@@ -994,7 +1242,7 @@ export function VideoPlayerModal({
         // ignore
       }
     };
-  }, [activeStreamUrl, mode]);
+  }, [activeStreamUrl, mode, isRemuxStream, attemptSmartFailover, showToast]);
 
   // Release every timer / object URL created by the player on unmount
   useEffect(
@@ -1240,23 +1488,132 @@ export function VideoPlayerModal({
     [currentTime, duration, bumpHud, showToast],
   );
 
+  const switchToEpisode = useCallback(
+    (
+      target: { episode_id: string; season_number: number; episode_number: number; title?: string },
+      markCurrentCompleted: boolean,
+    ) => {
+      void persistProgress(markCurrentCompleted);
+      setCurrentTime(0);
+      setRemuxBaseSec(0);
+      bumpHud();
+
+      const label = `Сезон ${target.season_number} · Серия ${target.episode_number}`;
+
+      // Stage 4: instant episode switch inside an active multi-file torrent pack
+      // without re-querying trackers when TorrServer already has the matching video file.
+      if (mode === 'vod' && torrentCtx && torrentCtx.files.length > 1) {
+        const matchedFile = findMatchingTorrentPackFile(torrentCtx.files, {
+          episodeId: target.episode_id,
+          seasonNumber: target.season_number,
+          episodeNumber: target.episode_number,
+        });
+        if (matchedFile && matchedFile.id !== torrentCtx.selectedFileId) {
+          skipNextAutoResolveRef.current = target.episode_id;
+          setCurrentEpId(target.episode_id);
+          setTorrentSwitching(true);
+          setStreamError(null);
+          showToast(`${label} · мгновенный переход в раздаче`);
+
+          const flatEpisodes = (titleDetail?.seasons || []).flatMap((s) => s.episodes);
+          const targetIdx = flatEpisodes.findIndex((e) => e.episode_id === target.episode_id);
+          const targetEpMeta = targetIdx >= 0 ? flatEpisodes[targetIdx] : null;
+          const nextEpMeta =
+            targetIdx >= 0 && targetIdx + 1 < flatEpisodes.length ? flatEpisodes[targetIdx + 1] : null;
+          const prevEpMeta = targetIdx > 0 ? flatEpisodes[targetIdx - 1] : null;
+
+          void api
+            .resolveTorrentPlayback({
+              link: torrentCtx.infoHash,
+              title_id: activeTitleId || undefined,
+              title: playbackRef.current?.display_title || titleDetail?.title,
+              season: target.season_number,
+              episode: target.episode_number,
+              selected_file_id: matchedFile.id,
+            })
+            .then((res) => {
+              setVodTorrentOverride(res);
+              setUseAudioRemux(Boolean(res.remux_url) && res.stream_url === res.remux_url);
+              if (res.duration_sec && res.duration_sec > 0) {
+                setDuration(res.duration_sec);
+              } else if (targetEpMeta?.duration_sec && targetEpMeta.duration_sec > 0) {
+                setDuration(targetEpMeta.duration_sec);
+              }
+              setPlayback((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      episode_id: target.episode_id,
+                      display_subtitle: `С${target.season_number}·Э${target.episode_number}${
+                        targetEpMeta?.title || target.title ? ` — ${targetEpMeta?.title || target.title}` : ''
+                      }`,
+                      duration_sec: res.duration_sec || targetEpMeta?.duration_sec || prev.duration_sec,
+                      resume_position_sec: 0,
+                      prev_episode: prevEpMeta
+                        ? {
+                            episode_id: prevEpMeta.episode_id,
+                            season_number: prevEpMeta.season_number,
+                            episode_number: prevEpMeta.episode_number,
+                            title: prevEpMeta.title,
+                          }
+                        : null,
+                      next_episode: nextEpMeta
+                        ? {
+                            episode_id: nextEpMeta.episode_id,
+                            season_number: nextEpMeta.season_number,
+                            episode_number: nextEpMeta.episode_number,
+                            title: nextEpMeta.title,
+                          }
+                        : null,
+                      torrent_meta: prev.torrent_meta
+                        ? {
+                            ...prev.torrent_meta,
+                            selected_file_id: res.selected_file_id,
+                            files: res.files?.length ? res.files : prev.torrent_meta.files,
+                          }
+                        : prev.torrent_meta,
+                    }
+                  : prev,
+              );
+            })
+            .catch(() => {
+              // Fallback to standard server resolve if direct TorrServer switch fails
+              skipNextAutoResolveRef.current = null;
+              setVodTorrentOverride(null);
+              void switchVariant({ max_height: quality });
+            })
+            .finally(() => {
+              setTorrentSwitching(false);
+            });
+          return;
+        }
+      }
+
+      setCurrentEpId(target.episode_id);
+      showToast(label);
+    },
+    [
+      persistProgress,
+      bumpHud,
+      mode,
+      torrentCtx,
+      activeTitleId,
+      titleDetail,
+      showToast,
+      switchVariant,
+      quality,
+    ],
+  );
+
   const goToNextEpisode = useCallback(() => {
     if (!playback?.next_episode) return;
-    void persistProgress(true);
-    setCurrentEpId(playback.next_episode.episode_id);
-    setCurrentTime(0);
-    bumpHud();
-    showToast(`Сезон ${playback.next_episode.season_number} · Серия ${playback.next_episode.episode_number}`);
-  }, [playback?.next_episode, persistProgress, bumpHud, showToast]);
+    switchToEpisode(playback.next_episode, true);
+  }, [playback?.next_episode, switchToEpisode]);
 
   const goToPrevEpisode = useCallback(() => {
     if (!playback?.prev_episode) return;
-    void persistProgress(false);
-    setCurrentEpId(playback.prev_episode.episode_id);
-    setCurrentTime(0);
-    bumpHud();
-    showToast(`Сезон ${playback.prev_episode.season_number} · Серия ${playback.prev_episode.episode_number}`);
-  }, [playback?.prev_episode, persistProgress, bumpHud, showToast]);
+    switchToEpisode(playback.prev_episode, false);
+  }, [playback?.prev_episode, switchToEpisode]);
 
   const handleSkipOpeningOrCredits = useCallback(() => {
     const v = videoRef.current;
@@ -1559,7 +1916,7 @@ export function VideoPlayerModal({
     }, 250);
   };
 
-  const handleStagePointerUp = (e: MouseEvent<HTMLDivElement>) => {
+  const handleStagePointerUp = (e: PointerEvent<HTMLDivElement>) => {
     if (holdTimerRef.current !== null) {
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
@@ -1570,19 +1927,33 @@ export function VideoPlayerModal({
     if (wasHold || downAt == null || performance.now() - downAt >= 250) {
       return;
     }
-    if (e.detail >= 2) {
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = e.clientX - rect.left;
+    const side: 'left' | 'right' = relX < rect.width * 0.5 ? 'left' : 'right';
+    const now = performance.now();
+    const isTouchDoubleTap =
+      e.pointerType !== 'mouse' &&
+      lastTapRef.current !== null &&
+      lastTapRef.current.side === side &&
+      now - lastTapRef.current.time < 320;
+
+    if (e.detail >= 2 || isTouchDoubleTap) {
+      lastTapRef.current = null;
       if (singleClickTimerRef.current !== null) {
         window.clearTimeout(singleClickTimerRef.current);
         singleClickTimerRef.current = null;
       }
-      const rect = e.currentTarget.getBoundingClientRect();
-      const relX = e.clientX - rect.left;
-      if (relX < rect.width * 0.5) {
+      if (side === 'left') {
         seekBy(-10, '−10 сек');
       } else {
         seekBy(10, '+10 сек');
       }
       return;
+    }
+
+    if (e.pointerType !== 'mouse') {
+      lastTapRef.current = { time: now, side };
     }
     if (singleClickTimerRef.current !== null) {
       window.clearTimeout(singleClickTimerRef.current);
@@ -1590,7 +1961,7 @@ export function VideoPlayerModal({
     singleClickTimerRef.current = window.setTimeout(() => {
       singleClickTimerRef.current = null;
       togglePlay();
-    }, 210);
+    }, 220);
   };
 
   // Auto-skip intro & credits only when toggle enabled
@@ -1685,12 +2056,15 @@ export function VideoPlayerModal({
       setEpisodesDrawerOpen(false);
       return;
     }
-    void persistProgress(false);
-    setCurrentEpId(epId);
-    setCurrentTime(0);
     setEpisodesDrawerOpen(false);
-    bumpHud();
-    showToast(`Сезон ${seasonNum} · Серия ${epNum}`);
+    switchToEpisode(
+      {
+        episode_id: epId,
+        season_number: seasonNum,
+        episode_number: epNum,
+      },
+      false,
+    );
   }
 
   async function handleSwitchRelatedTitle(relatedTitleId: string, relatedTitleName: string) {
@@ -1839,6 +2213,7 @@ export function VideoPlayerModal({
             if (v) setCurrentTime(remuxBaseSecRef.current + v.currentTime);
           }}
           onLoadedMetadata={() => {
+            loadedMetadataForSrcRef.current = true;
             const v = videoRef.current;
             const fallbackTitleDur = titleDetail?.duration_minutes
               ? titleDetail.duration_minutes * 60
@@ -1906,71 +2281,53 @@ export function VideoPlayerModal({
             const code = v.error?.code;
             const decodeIssue = code === 3 || code === 4; // MEDIA_ERR_DECODE / MEDIA_ERR_SRC_NOT_SUPPORTED
             const curSec =
-              v && Number.isFinite(v.currentTime) ? v.currentTime : currentTimeRef.current;
+              v && Number.isFinite(v.currentTime)
+                ? remuxBaseSecRef.current + v.currentTime
+                : currentTimeRef.current;
+            const failedUrl = activeStreamUrl;
 
-            if (mode === 'torrent') {
-              if (!useAudioRemux && torrentResolved?.remux_url && torrentResolved.ffmpeg_available) {
-                if (curSec > 0) pendingSeekSecRef.current = curSec;
-                setStreamError(null);
-                setUseAudioRemux(true);
-                showToast('Включён AAC-ремукс для совместимости с браузером');
-                return;
+            const handleErrorAsync = async () => {
+              // Detect HTTP 503 REMUX_BUSY on /api/web/v1/torrents/remux before falling back
+              if (isRemuxStream && !loadedMetadataForSrcRef.current) {
+                const busy = await probeRemuxBusy(failedUrl);
+                if (busy) {
+                  showToast(REMUX_BUSY_TOAST, 4000);
+                  setStreamError(REMUX_BUSY_TOAST);
+                  return;
+                }
               }
-              setStreamError(
-                useAudioRemux
-                  ? 'Браузер не смог воспроизвести этот торрент-поток. Откройте его во внешнем плеере (VLC / MX).'
-                  : 'MKV или аудиокодек (AC3/DTS) не поддерживается браузером. Включите «Ремукс аудио (AAC)» или откройте поток во внешнем плеере.',
-              );
-              return;
-            }
 
-            if (mode !== 'vod') {
-              setStreamError('Поток недоступен в текущем окружении.');
-              return;
-            }
-
-            const current = playbackRef.current;
-            if (decodeIssue && current) {
-              const variantKey = current.selected_variant_id || 'default';
-              const remuxUrl = current.remux_url || current.torrent_meta?.remux_url || null;
-              // Step 1: try the AAC remux once per variant
-              if (remuxUrl && !triedRemuxRef.current.has(variantKey)) {
-                triedRemuxRef.current.add(variantKey);
-                if (curSec > 0) pendingSeekSecRef.current = curSec;
-                showToast('Включён AAC-ремукс — совместимость с браузером');
-                void switchVariant({
-                  variant_id: current.selected_variant_id,
-                  studio_key: current.selected_studio_key,
-                  max_height: quality,
-                  prefer_remux: true,
-                });
-                return;
-              }
-              // Step 2: hop to the next untried variant (HTTP or torrent)
-              const nextVariant = (current.quality_variants || []).find(
-                (item) =>
-                  Boolean(item.variant_id) &&
-                  item.variant_id !== current.selected_variant_id &&
-                  !triedVariantRef.current.has(String(item.variant_id)),
-              );
-              if (nextVariant?.variant_id) {
-                triedVariantRef.current.add(nextVariant.variant_id);
-                if (curSec > 0) pendingSeekSecRef.current = curSec;
-                showToast(
-                  `Переключение на ${nextVariant.resolution_height || '—'}p · ${
-                    nextVariant.transport === 'torrent' ? 'торрент' : 'HTTP'
-                  }`,
+              if (mode === 'torrent') {
+                if (!useAudioRemux && torrentResolved?.remux_url && torrentResolved.ffmpeg_available) {
+                  if (curSec > 0) pendingSeekSecRef.current = curSec;
+                  setStreamError(null);
+                  setUseAudioRemux(true);
+                  showToast('Включён AAC-ремукс для совместимости с браузером');
+                  return;
+                }
+                setStreamError(
+                  useAudioRemux
+                    ? 'Браузер не смог воспроизвести этот торрент-поток. Откройте его во внешнем плеере (VLC / MX).'
+                    : 'MKV или аудиокодек (AC3/DTS) не поддерживается браузером. Включите «Ремукс аудио (AAC)» или откройте поток во внешнем плеере.',
                 );
-                void switchVariant({
-                  variant_id: nextVariant.variant_id,
-                  max_height: nextVariant.resolution_height,
-                });
                 return;
               }
-            }
-            setStreamError(
-              'Браузер не смог декодировать поток. Попробуйте другое качество или озвучку.',
-            );
+
+              if (mode !== 'vod') {
+                setStreamError('Поток недоступен в текущем окружении.');
+                return;
+              }
+
+              // Smart multi-variant auto-failover (AAC remux for decode error -> HTTP mirror -> any HTTP -> torrent -> ANIME/DONGHUA Wave 2)
+              await attemptSmartFailover({
+                preferRemuxFirst: decodeIssue,
+                exhaustedMessage: decodeIssue
+                  ? 'Браузер не смог декодировать доступные потоки. Выберите другую раздачу или откройте во внешнем плеере.'
+                  : 'Не удалось воспроизвести доступные источники. Выберите другую озвучку или раздачу.',
+              });
+            };
+
+            void handleErrorAsync();
           }}
           onEnded={() => {
             void persistProgress(true);
@@ -1998,48 +2355,72 @@ export function VideoPlayerModal({
               className="pointer-events-auto max-w-md bg-black/85 backdrop-blur-md border border-white/15 rounded-2xl p-5 text-center space-y-3"
             >
               <p className="text-sm font-medium text-amber-300">{streamError}</p>
-              {torrentCtx && (
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  {torrentRemuxAvailable && !torrentCtx.remuxActive && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setStreamError(null);
-                        handleToggleRemux();
-                      }}
-                      className="h-8 px-3 rounded-lg bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] text-xs font-semibold cursor-pointer"
-                    >
-                      Ремукс аудио (AAC)
-                    </button>
-                  )}
-                  {torrentCtx.externalLinks?.vlc && (
-                    <a
-                      href={torrentCtx.externalLinks.vlc}
-                      className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Открыть в VLC</span>
-                    </a>
-                  )}
-                  {torrentCtx.externalLinks?.intent && (
-                    <a
-                      href={torrentCtx.externalLinks.intent}
-                      className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>MX Player</span>
-                    </a>
-                  )}
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {mode === 'vod' && canOfferTorrentSearch && (
+                  <button
+                    type="button"
+                    disabled={searchingTorrents}
+                    onClick={() => void handleSearchTorrentsNow()}
+                    className="min-h-[40px] sm:min-h-0 h-9 sm:h-8 px-3 rounded-lg bg-[#E8A838] hover:bg-[#F2B84B] disabled:opacity-60 text-[#0F1115] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Magnet className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{searchingTorrents ? 'Поиск…' : 'Найти на торрентах'}</span>
+                  </button>
+                )}
+                {mode === 'vod' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsStep('voiceover');
+                      setSettingsOpen(true);
+                    }}
+                    className="min-h-[40px] sm:min-h-0 h-9 sm:h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Выбрать источник</span>
+                  </button>
+                )}
+                {torrentCtx && torrentRemuxAvailable && !torrentCtx.remuxActive && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStreamError(null);
+                      handleToggleRemux();
+                    }}
+                    className="min-h-[40px] sm:min-h-0 h-9 sm:h-8 px-3 rounded-lg bg-[#E8A838] hover:bg-[#F2B84B] text-[#0F1115] text-xs font-semibold cursor-pointer"
+                  >
+                    Ремукс аудио (AAC)
+                  </button>
+                )}
+                {torrentCtx?.externalLinks?.vlc && (
+                  <a
+                    href={torrentCtx.externalLinks.vlc}
+                    className="min-h-[40px] sm:min-h-0 h-9 sm:h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Открыть в VLC</span>
+                  </a>
+                )}
+                {torrentCtx?.externalLinks?.intent && (
+                  <a
+                    href={torrentCtx.externalLinks.intent}
+                    className="min-h-[40px] sm:min-h-0 h-9 sm:h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>MX Player</span>
+                  </a>
+                )}
+                {torrentCtx && (
                   <button
                     type="button"
                     onClick={() => void handleCopyTorrentLink()}
-                    className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[40px] sm:min-h-0 h-9 sm:h-8 px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Copy className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>Копировать HTTP</span>
                   </button>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -2404,414 +2785,689 @@ export function VideoPlayerModal({
                 </button>
 
                 {settingsOpen && (
-                  <div className="absolute right-0 bottom-11 w-80 max-h-[75vh] overflow-y-auto p-3.5 rounded-2xl bg-[#12161E]/95 backdrop-blur-xl border border-white/12 shadow-2xl space-y-3.5 text-xs z-30">
-                    {/* Audio / Voiceover */}
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-medium text-slate-400">Озвучка / источник</div>
-                      {audioTracks.length > 0 ? (
-                        <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
-                          {audioTracks.map((tr) => {
-                            const active = playback?.selected_studio_key
-                              ? tr.studio_key === playback.selected_studio_key
-                              : tr.studio_name === selectedStudio &&
-                                tr.audio_type === selectedAudioType;
-                            const transports: Array<'http' | 'torrent'> =
-                              tr.transports && tr.transports.length > 0 ? tr.transports : ['http'];
-                            return (
-                              <button
-                                key={tr.audio_id || `${tr.studio_name}-${tr.audio_type}`}
-                                type="button"
-                                onClick={() => handleSelectAudioTrack(tr)}
-                                className={`w-full px-2.5 py-2 rounded-lg text-left flex items-center justify-between gap-2 cursor-pointer transition-colors ${
-                                  active
-                                    ? 'bg-[#E8A838]/15 border border-[#E8A838]/60 text-[#F2B84B]'
-                                    : 'bg-white/[0.05] border border-white/[0.07] hover:bg-white/12 text-slate-200'
-                                }`}
-                              >
-                                <span className="truncate">{tr.audio_label}</span>
-                                <span className="flex items-center gap-1 shrink-0">
-                                  {transports.map((tp) => (
-                                    <span
-                                      key={tp}
-                                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                                        tp === 'torrent'
-                                          ? 'bg-emerald-500/15 text-emerald-300'
-                                          : 'bg-sky-500/15 text-sky-300'
-                                      }`}
-                                    >
-                                      {tp === 'torrent' ? 'Торрент' : 'HTTP'}
-                                    </span>
-                                  ))}
-                                  {tr.qualities && tr.qualities.length > 0 && (
-                                    <span className="font-mono text-[10px] text-slate-400">
-                                      {tr.qualities
-                                        .slice(0, 3)
-                                        .map((q) => `${q}p`)
-                                        .join(' · ')}
-                                    </span>
-                                  )}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ) : (
-                        <div className="px-2.5 py-2 rounded-lg bg-white/[0.04] border border-white/[0.06] text-slate-400">
-                          Нет доступных озвучек
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Quality variants of the selected voiceover (HTTP + torrent) */}
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-medium text-slate-400">
-                        Качество
-                        {playback?.selected_studio ? ` · ${playback.selected_studio}` : ''}
-                      </div>
-                      {studioQualityVariants.length > 0 ? (
-                        <div className="space-y-1 max-h-44 overflow-y-auto pr-0.5">
-                          {studioQualityVariants.map((variant, idx) => {
-                            const height = Number(variant.resolution_height || 0);
-                            const isTorrentVariant = variant.transport === 'torrent';
-                            return (
-                              <button
-                                key={variant.variant_id || `${height}-${idx}`}
-                                type="button"
-                                onClick={() => handleSelectQualityVariant(variant)}
-                                className={`w-full px-2.5 py-2 rounded-lg text-left flex items-center justify-between gap-2 cursor-pointer transition-colors ${
-                                  variant.is_active
-                                    ? 'bg-[#E8A838]/15 border border-[#E8A838]/60'
-                                    : 'bg-white/[0.05] border border-white/[0.07] hover:bg-white/12'
-                                }`}
-                              >
-                                <span className="flex items-center gap-1.5 min-w-0">
-                                  <span
-                                    className={`font-mono text-[11px] font-semibold ${
-                                      variant.is_active ? 'text-[#F2B84B]' : 'text-white'
-                                    }`}
-                                  >
-                                    {height > 0 ? `${height}p` : variant.quality}
-                                  </span>
-                                  {variant.video_codecs && variant.video_codecs.length > 0 && (
-                                    <span className="text-[10px] uppercase text-slate-400 truncate">
-                                      {variant.video_codecs.slice(0, 2).join('/')}
-                                    </span>
-                                  )}
-                                  <span
-                                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
-                                      isTorrentVariant
-                                        ? 'bg-emerald-500/15 text-emerald-300'
-                                        : 'bg-sky-500/15 text-sky-300'
-                                    }`}
-                                  >
-                                    {isTorrentVariant ? 'Торрент' : 'HTTP'}
-                                  </span>
-                                </span>
-                                <span className="font-mono text-[10px] text-slate-400 shrink-0 max-w-[45%] truncate text-right">
-                                  {isTorrentVariant
-                                    ? `▲ ${variant.seeders ?? 0}${
-                                        variant.size_label ? ` · ${variant.size_label}` : ''
-                                      }`
-                                    : variant.source_name || 'HTTP'}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ) : (
-                        <div className="flex flex-wrap gap-1">
-                          {QUALITIES.map((q) => (
-                            <button
-                              key={q}
-                              type="button"
-                              onClick={() => {
-                                const cur = videoRef.current?.currentTime || currentTimeRef.current;
-                                if (cur > 1) pendingSeekSecRef.current = cur;
-                                setQuality(q);
-                                if (activeTitleId) {
-                                  void api
-                                    .saveTitlePref(profileId, activeTitleId, {
-                                      studio_name: selectedStudio || null,
-                                      audio_type: selectedAudioType || 'DUB',
-                                      max_height: q,
-                                    })
-                                    .catch(() => {});
-                                }
-                                void switchVariant({ max_height: q });
-                              }}
-                              className={`flex-1 h-7 rounded-lg font-mono text-[11px] cursor-pointer ${
-                                quality === q
-                                  ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
-                                  : 'bg-white/[0.06] text-slate-300 hover:bg-white/10'
-                              }`}
-                            >
-                              {q}p
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Torrent transport controls (unified player) */}
-                    {torrentCtx && (
-                      <div className="space-y-2 pt-2 border-t border-white/10">
-                        <div className="text-[11px] font-medium text-slate-400">
-                          Торрент-поток
-                          {torrentCtx.isMkv ? ' · MKV' : ''}
-                        </div>
-
-                        {torrentRemuxAvailable && (
-                          <label className="flex items-center justify-between gap-2 cursor-pointer">
-                            <span className="text-slate-200">AAC Ремукс (AC3/DTS → AAC)</span>
-                            <input
-                              type="checkbox"
-                              checked={Boolean(torrentCtx.remuxActive)}
-                              onChange={handleToggleRemux}
-                              className="accent-[#E8A838]"
-                            />
-                          </label>
-                        )}
-
-                        {torrentCtx.files.length > 1 && (
-                          <select
-                            aria-label="Файл раздачи"
-                            value={torrentCtx.selectedFileId}
-                            onChange={(e) => {
-                              const next = torrentCtx.files.find(
-                                (f) => f.id === Number(e.target.value),
-                              );
-                              if (next) void handleSelectTorrentFile(next);
-                            }}
-                            className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/10 text-xs text-white"
-                          >
-                            {torrentCtx.files.map((f) => (
-                              <option key={f.id} value={f.id} className="bg-[#12161E]">
-                                {f.name}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {torrentCtx.externalLinks?.vlc && (
-                            <a
-                              href={torrentCtx.externalLinks.vlc}
-                              className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white text-[11px] inline-flex items-center gap-1"
-                            >
-                              <ExternalLink className="w-3 h-3 text-[#E8A838]" aria-hidden="true" />
-                              <span>VLC</span>
-                            </a>
-                          )}
-                          {torrentCtx.externalLinks?.intent && (
-                            <a
-                              href={torrentCtx.externalLinks.intent}
-                              className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white text-[11px] inline-flex items-center gap-1"
-                            >
-                              <ExternalLink className="w-3 h-3 text-[#E8A838]" aria-hidden="true" />
-                              <span>MX Player</span>
-                            </a>
-                          )}
+                  <>
+                    {/* Mobile backdrop scrim */}
+                    <div
+                      onClick={() => setSettingsOpen(false)}
+                      className="fixed inset-0 bg-black/60 backdrop-blur-[2px] z-30 sm:hidden"
+                      aria-hidden="true"
+                    />
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className="fixed inset-x-0 bottom-0 max-h-[84vh] rounded-t-3xl border-t border-white/15 bg-[#12161E]/98 backdrop-blur-xl shadow-2xl overflow-y-auto px-4 pt-2.5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-3.5 text-xs z-40 sm:absolute sm:inset-x-auto sm:right-0 sm:bottom-11 sm:w-[370px] sm:max-h-[78vh] sm:rounded-2xl sm:border sm:border-white/12 sm:p-3.5"
+                    >
+                      {/* Mobile drag handle & header */}
+                      <div className="sm:hidden flex flex-col items-center pb-1">
+                        <div className="w-10 h-1 rounded-full bg-white/20 mb-2" />
+                        <div className="w-full flex items-center justify-between">
+                          <span className="text-sm font-semibold text-white">Настройки воспроизведения</span>
                           <button
                             type="button"
-                            onClick={() => void handleCopyTorrentLink()}
-                            className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            onClick={() => setSettingsOpen(false)}
+                            aria-label="Закрыть настройки"
+                            className="w-11 h-11 -mr-2 rounded-xl flex items-center justify-center text-slate-300 hover:text-white cursor-pointer"
                           >
-                            <Copy className="w-3 h-3 text-slate-300" aria-hidden="true" />
-                            <span>HTTP-ссылка</span>
+                            <X className="w-5 h-5" />
                           </button>
                         </div>
                       </div>
-                    )}
 
-                    {/* Speed */}
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-medium text-slate-400">Скорость</div>
-                      <select
-                        aria-label="Скорость воспроизведения"
-                        value={speed}
-                        onChange={(e) => setSpeed(Number(e.target.value))}
-                        className="w-full h-7 px-2 rounded-lg bg-white/[0.06] border border-white/10 font-mono text-[11px] text-white"
-                      >
-                        {SPEEDS.map((sp) => (
-                          <option key={sp} value={sp} className="bg-[#12161E]">
-                            {sp}x
+                      {/* 2-Step Selector: 1. Voiceover / Subtitles -> 2. Quality */}
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-white/[0.05] border border-white/[0.07]">
+                          <button
+                            type="button"
+                            onClick={() => setSettingsStep('voiceover')}
+                            className={`min-h-[40px] sm:min-h-0 h-10 sm:h-8 px-2.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                              settingsStep === 'voiceover'
+                                ? 'bg-[#E8A838] text-[#0F1115]'
+                                : 'text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            <span>1. Озвучка</span>
+                            {optionsTree && optionsTree.voiceovers.length > 0 && (
+                              <span className="font-mono text-[10px] opacity-80">
+                                ({optionsTree.voiceovers.length})
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSettingsStep('quality')}
+                            className={`min-h-[40px] sm:min-h-0 h-10 sm:h-8 px-2.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                              settingsStep === 'quality'
+                                ? 'bg-[#E8A838] text-[#0F1115]'
+                                : 'text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            <span>2. Качество</span>
+                            {activeAudioGroup?.qualities.length ? (
+                              <span className="font-mono text-[10px] opacity-80">
+                                ({activeAudioGroup.qualities.length})
+                              </span>
+                            ) : null}
+                          </button>
+                        </div>
+
+                        {settingsStep === 'voiceover' ? (
+                          <div className="space-y-1.5">
+                            {optionsTree && optionsTree.voiceovers.length > 0 ? (
+                              <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
+                                {optionsTree.voiceovers.map((group) => {
+                                  const isSelected = activeAudioGroup?.audio_id === group.audio_id;
+                                  const isCurrentPlaying =
+                                    group.audio_id === optionsTree.selected_audio_id || group.is_selected;
+                                  const audioTypeLabel =
+                                    group.audio_type === 'SUB'
+                                      ? 'SUB'
+                                      : group.audio_type === 'ORIGINAL'
+                                        ? 'ORIG'
+                                        : 'DUB';
+                                  const transports =
+                                    group.transports && group.transports.length > 0
+                                      ? group.transports
+                                      : (['http'] as Array<'http' | 'torrent'>);
+                                  return (
+                                    <button
+                                      key={group.audio_id}
+                                      type="button"
+                                      onClick={() => handleSelectAudioGroup(group)}
+                                      className={`w-full min-h-[44px] sm:min-h-0 px-3 py-2.5 sm:px-2.5 sm:py-2 rounded-xl text-left flex items-center justify-between gap-2 cursor-pointer transition-colors border ${
+                                        isSelected || isCurrentPlaying
+                                          ? 'bg-[#E8A838]/15 border-[#E8A838]/60 text-[#F2B84B]'
+                                          : 'bg-white/[0.04] border-white/[0.07] hover:bg-white/10 text-slate-200'
+                                      }`}
+                                    >
+                                      <div className="min-w-0 space-y-0.5">
+                                        <div className="flex items-center gap-1.5 min-w-0">
+                                          <span className="font-medium truncate">
+                                            {group.audio_label || group.studio_name}
+                                          </span>
+                                          {isCurrentPlaying && (
+                                            <Check className="w-3.5 h-3.5 text-[#E8A838] shrink-0" aria-hidden="true" />
+                                          )}
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                                          <span className="px-1.5 py-0.5 rounded bg-white/[0.08] text-slate-300 font-mono uppercase">
+                                            {group.language || 'ru'} · {audioTypeLabel}
+                                          </span>
+                                          {group.audio_mode && (
+                                            <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-400">
+                                              {group.audio_mode}
+                                            </span>
+                                          )}
+                                          {transports.map((tp) => (
+                                            <span
+                                              key={tp}
+                                              className={`px-1.5 py-0.5 rounded font-medium ${
+                                                tp === 'torrent'
+                                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                                  : 'bg-sky-500/15 text-sky-300'
+                                              }`}
+                                            >
+                                              {tp === 'torrent' ? 'Торрент' : 'HTTP'}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      </div>
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        {group.max_height ? (
+                                          <span className="font-mono text-[10px] text-slate-400">
+                                            {group.max_height >= 2160 ? '4K' : `${group.max_height}p`}
+                                          </span>
+                                        ) : null}
+                                        <ChevronRight className="w-4 h-4 text-slate-500" aria-hidden="true" />
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <div className="px-3 py-2.5 rounded-xl bg-white/[0.04] border border-white/[0.06] text-slate-400">
+                                Нет доступных озвучек
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {activeAudioGroup && (
+                              <button
+                                type="button"
+                                onClick={() => setSettingsStep('voiceover')}
+                                className="w-full px-2 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-[11px] text-slate-300 flex items-center justify-between gap-2 cursor-pointer"
+                              >
+                                <span className="inline-flex items-center gap-1 truncate">
+                                  <ChevronLeft className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                                  <span className="truncate">{activeAudioGroup.audio_label}</span>
+                                </span>
+                                <span className="text-[10px] text-slate-500 shrink-0">Сменить</span>
+                              </button>
+                            )}
+
+                            {activeAudioGroup && activeAudioGroup.qualities.length > 0 ? (
+                              <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
+                                {activeAudioGroup.qualities.map((tier) => {
+                                  const best = tier.releases[0];
+                                  if (!best) return null;
+                                  const isTorrent = best.transport === 'torrent';
+                                  const techSummary = formatReleaseTechSummary(best);
+                                  const maxSeeders = tier.releases.reduce(
+                                    (acc, item) => Math.max(acc, item.seeders || 0),
+                                    0,
+                                  );
+                                  const compatWarn =
+                                    best.web_compat_warning === 'dolby_vision_p5'
+                                      ? {
+                                          code: 'DV P5',
+                                          label: 'Dolby Vision Profile 5 — возможны искажённые цвета в браузере',
+                                          severity: 'danger' as const,
+                                        }
+                                      : best.web_compat_warning === 'hi10p'
+                                        ? {
+                                            code: 'Hi10P',
+                                            label: 'H.264 10-bit — не поддерживается частью браузеров',
+                                            severity: 'danger' as const,
+                                          }
+                                        : best.web_compat_warning === 'hevc'
+                                          ? {
+                                              code: 'HEVC',
+                                              label: 'HEVC/H.265 — требуется аппаратная поддержка браузера',
+                                              severity: 'warning' as const,
+                                            }
+                                          : best.browser_compatible === false
+                                            ? {
+                                                code: 'COMPAT',
+                                                label: 'Может потребоваться ремукс или внешний плеер',
+                                                severity: 'warning' as const,
+                                              }
+                                            : null;
+                                  return (
+                                    <button
+                                      key={`${tier.height}-${tier.quality_label}`}
+                                      type="button"
+                                      onClick={() => handleSelectReleaseNode(best, activeAudioGroup)}
+                                      className={`w-full min-h-[44px] sm:min-h-0 px-3 py-2.5 sm:px-2.5 sm:py-2 rounded-xl text-left flex items-center justify-between gap-2 cursor-pointer transition-colors border ${
+                                        tier.is_selected || best.is_active
+                                          ? 'bg-[#E8A838]/15 border-[#E8A838]/60'
+                                          : 'bg-white/[0.04] border-white/[0.07] hover:bg-white/10'
+                                      }`}
+                                    >
+                                      <div className="min-w-0 space-y-0.5">
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                          <span
+                                            className={`font-mono text-xs font-semibold ${
+                                              tier.is_selected || best.is_active
+                                                ? 'text-[#F2B84B]'
+                                                : 'text-white'
+                                            }`}
+                                          >
+                                            {tier.quality_label}
+                                          </span>
+                                          <span
+                                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                              isTorrent
+                                                ? 'bg-emerald-500/15 text-emerald-300'
+                                                : 'bg-sky-500/15 text-sky-300'
+                                            }`}
+                                          >
+                                            {isTorrent ? 'Торрент' : 'HTTP'}
+                                          </span>
+                                          {compatWarn && (
+                                            <span
+                                              title={compatWarn.label}
+                                              className={`px-1.5 py-0.5 rounded text-[10px] font-medium inline-flex items-center gap-0.5 ${
+                                                compatWarn.severity === 'danger'
+                                                  ? 'bg-rose-500/20 text-rose-300'
+                                                  : 'bg-amber-500/20 text-amber-300'
+                                              }`}
+                                            >
+                                              <AlertTriangle className="w-2.5 h-2.5" aria-hidden="true" />
+                                              <span>{compatWarn.code}</span>
+                                            </span>
+                                          )}
+                                        </div>
+                                        {techSummary && (
+                                          <div className="text-[10px] text-slate-400 truncate">
+                                            {techSummary}
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      <div className="font-mono text-[10px] text-slate-400 shrink-0 text-right space-y-0.5">
+                                        <div>
+                                          {isTorrent
+                                            ? `▲ ${maxSeeders}${
+                                                best.size_label ? ` · ${best.size_label}` : ''
+                                              }`
+                                            : best.source_name || 'HTTP'}
+                                        </div>
+                                        {tier.releases.length > 1 && (
+                                          <div className="text-[9px] text-slate-500">
+                                            {tier.releases.length} вар.
+                                          </div>
+                                        )}
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap gap-1.5">
+                                {QUALITIES.map((q) => (
+                                  <button
+                                    key={q}
+                                    type="button"
+                                    onClick={() => {
+                                      const cur = videoRef.current?.currentTime || currentTimeRef.current;
+                                      if (cur > 1) pendingSeekSecRef.current = cur;
+                                      setQuality(q);
+                                      if (activeTitleId) {
+                                        void api
+                                          .saveTitlePref(profileId, activeTitleId, {
+                                            studio_name: selectedStudio || null,
+                                            audio_type: selectedAudioType || 'DUB',
+                                            max_height: q,
+                                          })
+                                          .catch(() => {});
+                                      }
+                                      void switchVariant({ max_height: q });
+                                    }}
+                                    className={`flex-1 min-h-[40px] sm:min-h-0 h-10 sm:h-8 rounded-lg font-mono text-[11px] cursor-pointer ${
+                                      quality === q
+                                        ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
+                                        : 'bg-white/[0.06] text-slate-300 hover:bg-white/10'
+                                    }`}
+                                  >
+                                    {q >= 2160 ? '4K' : `${q}p`}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Explicit Wave 2 Torrent Search button for ANIME / DONGHUA */}
+                        {canOfferTorrentSearch && (
+                          <button
+                            type="button"
+                            disabled={searchingTorrents}
+                            onClick={() => void handleSearchTorrentsNow()}
+                            className="w-full min-h-[44px] sm:min-h-0 h-11 sm:h-9 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-200 font-medium flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
+                          >
+                            <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>
+                              {searchingTorrents ? 'Ищу раздачи на трекерах…' : 'Найти на торрентах'}
+                            </span>
+                          </button>
+                        )}
+
+                        {/* Expandable "All Releases / Files" manual selector */}
+                        {((activeAudioGroup &&
+                          activeAudioGroup.qualities.some((q) => q.releases.length > 0)) ||
+                          (torrentCtx && torrentCtx.files.length > 1)) && (
+                          <div className="pt-1">
+                            <button
+                              type="button"
+                              onClick={() => setAllReleasesExpanded((v) => !v)}
+                              className="w-full min-h-[40px] sm:min-h-0 h-10 sm:h-8 px-2.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[11px] text-slate-300 flex items-center justify-between cursor-pointer"
+                            >
+                              <span className="font-medium">Все раздачи / файлы</span>
+                              <ChevronDown
+                                className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                                  allReleasesExpanded ? 'rotate-180' : ''
+                                }`}
+                                aria-hidden="true"
+                              />
+                            </button>
+
+                            {allReleasesExpanded && (
+                              <div className="mt-1.5 space-y-2 max-h-56 overflow-y-auto pr-0.5">
+                                {activeAudioGroup && (
+                                  <div className="space-y-1">
+                                    <div className="text-[10px] uppercase tracking-wider text-slate-500 px-1">
+                                      Раздачи и зеркала ({activeAudioGroup.audio_label})
+                                    </div>
+                                    {activeAudioGroup.qualities.flatMap((tier) =>
+                                      tier.releases.map((rel) => {
+                                        const isRelTorrent = rel.transport === 'torrent';
+                                        return (
+                                          <button
+                                            key={rel.variant_id}
+                                            type="button"
+                                            onClick={() => handleSelectReleaseNode(rel, activeAudioGroup)}
+                                            className={`w-full min-h-[44px] sm:min-h-0 px-2.5 py-2 rounded-lg text-left border transition-colors cursor-pointer space-y-0.5 ${
+                                              rel.is_active
+                                                ? 'bg-[#E8A838]/15 border-[#E8A838]/60'
+                                                : 'bg-white/[0.03] border-white/[0.06] hover:bg-white/[0.08]'
+                                            }`}
+                                          >
+                                            <div className="flex items-center justify-between gap-2">
+                                              <span className="font-medium text-white truncate">
+                                                {rel.raw_title || rel.source_name || tier.quality_label}
+                                              </span>
+                                              <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                                                {isRelTorrent
+                                                  ? `▲ ${rel.seeders ?? 0}${rel.size_label ? ` · ${rel.size_label}` : ''}`
+                                                  : 'HTTP'}
+                                              </span>
+                                            </div>
+                                            <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                                              <span className="truncate">
+                                                {formatReleaseTechSummary(rel) || tier.quality_label}
+                                              </span>
+                                              <span className="shrink-0 text-slate-500">
+                                                {rel.tracker || rel.source_name}
+                                              </span>
+                                            </div>
+                                          </button>
+                                        );
+                                      }),
+                                    )}
+                                  </div>
+                                )}
+
+                                {torrentCtx && torrentCtx.files.length > 1 && (
+                                  <div className="space-y-1 pt-1 border-t border-white/10">
+                                    <div className="text-[10px] uppercase tracking-wider text-slate-500 px-1">
+                                      Файлы торрент-пака ({torrentCtx.files.length})
+                                    </div>
+                                    {torrentCtx.files.map((f) => {
+                                      const isSelectedFile = f.id === torrentCtx.selectedFileId;
+                                      const isMatchedEp =
+                                        Boolean(currentEpId) && f.matched_episode_id === currentEpId;
+                                      return (
+                                        <button
+                                          key={f.id}
+                                          type="button"
+                                          disabled={torrentSwitching}
+                                          onClick={() => void handleSelectTorrentFile(f)}
+                                          className={`w-full min-h-[44px] sm:min-h-0 px-2.5 py-2 rounded-lg text-left border transition-colors cursor-pointer disabled:opacity-60 ${
+                                            isSelectedFile
+                                              ? 'bg-[#E8A838]/15 border-[#E8A838]/60 text-white'
+                                              : isMatchedEp
+                                                ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-100 hover:bg-emerald-500/20'
+                                                : 'bg-white/[0.03] border-white/[0.06] text-slate-300 hover:bg-white/[0.08]'
+                                          }`}
+                                        >
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="truncate">{f.name}</span>
+                                            <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                                              {f.size_label}
+                                            </span>
+                                          </div>
+                                          <div className="flex items-center justify-between text-[10px] text-slate-400 mt-0.5">
+                                            <span className="font-mono">
+                                              {f.season != null && f.episode != null
+                                                ? `S${String(f.season).padStart(2, '0')}E${String(f.episode).padStart(2, '0')}`
+                                                : `Файл #${f.id}`}
+                                            </span>
+                                            {isMatchedEp && (
+                                              <span className="text-emerald-300 font-medium">
+                                                Сматчено с серией
+                                              </span>
+                                            )}
+                                          </div>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Torrent transport controls (unified player) */}
+                      {torrentCtx && (
+                        <div className="space-y-2 pt-2 border-t border-white/10">
+                          <div className="text-[11px] font-medium text-slate-400">
+                            Торрент-поток
+                            {torrentCtx.isMkv ? ' · MKV' : ''}
+                          </div>
+
+                          {torrentRemuxAvailable && (
+                            <label className="flex items-center justify-between gap-2 min-h-[40px] sm:min-h-0 cursor-pointer">
+                              <span className="text-slate-200">AAC Ремукс (AC3/DTS → AAC)</span>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(torrentCtx.remuxActive)}
+                                onChange={handleToggleRemux}
+                                className="accent-[#E8A838] w-4 h-4"
+                              />
+                            </label>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {torrentCtx.externalLinks?.vlc && (
+                              <a
+                                href={torrentCtx.externalLinks.vlc}
+                                className="min-h-[38px] sm:min-h-0 h-9 sm:h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white text-[11px] inline-flex items-center gap-1"
+                              >
+                                <ExternalLink className="w-3 h-3 text-[#E8A838]" aria-hidden="true" />
+                                <span>VLC</span>
+                              </a>
+                            )}
+                            {torrentCtx.externalLinks?.intent && (
+                              <a
+                                href={torrentCtx.externalLinks.intent}
+                                className="min-h-[38px] sm:min-h-0 h-9 sm:h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white text-[11px] inline-flex items-center gap-1"
+                              >
+                                <ExternalLink className="w-3 h-3 text-[#E8A838]" aria-hidden="true" />
+                                <span>MX Player</span>
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyTorrentLink()}
+                              className="min-h-[38px] sm:min-h-0 h-9 sm:h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/12 text-white text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3 text-slate-300" aria-hidden="true" />
+                              <span>HTTP-ссылка</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Speed */}
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-medium text-slate-400">Скорость</div>
+                        <select
+                          aria-label="Скорость воспроизведения"
+                          value={speed}
+                          onChange={(e) => setSpeed(Number(e.target.value))}
+                          className="w-full h-10 sm:h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/10 font-mono text-[11px] text-white"
+                        >
+                          {SPEEDS.map((sp) => (
+                            <option key={sp} value={sp} className="bg-[#12161E]">
+                              {sp}x
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {/* Subtitles */}
+                      <div className="space-y-2 pt-2 border-t border-white/10">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-medium text-slate-400 flex items-center gap-1">
+                            <Subtitles className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Субтитры (VTT / SRT)</span>
+                          </span>
+                          <label className="text-[11px] text-[#F2B84B] hover:underline cursor-pointer">
+                            Загрузить файл
+                            <input
+                              type="file"
+                              accept=".vtt,.srt,text/vtt"
+                              onChange={handleLocalSubUpload}
+                              className="hidden"
+                            />
+                          </label>
+                        </div>
+
+                        <select
+                          aria-label="Дорожка субтитров"
+                          value={selectedSubId}
+                          onChange={(e) => setSelectedSubId(e.target.value)}
+                          className="w-full h-10 sm:h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/10 text-xs text-white"
+                        >
+                          <option value="off" className="bg-[#12161E]">
+                            Выкл (Без субтитров)
                           </option>
-                        ))}
-                      </select>
-                    </div>
+                          {subtitleTracks.map((st) => (
+                            <option key={st.id} value={st.id} className="bg-[#12161E]">
+                              {st.label} ({st.format.toUpperCase()})
+                            </option>
+                          ))}
+                        </select>
 
-                    {/* Subtitles */}
-                    <div className="space-y-2 pt-2 border-t border-white/10">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-medium text-slate-400 flex items-center gap-1">
-                          <Subtitles className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Субтитры (VTT / SRT)</span>
-                        </span>
-                        <label className="text-[11px] text-[#F2B84B] hover:underline cursor-pointer">
-                          Загрузить файл
+                        {selectedSubId !== 'off' && (
+                          <div className="space-y-2 pt-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] text-slate-400">Размер: {subFontSize}px</span>
+                              <input
+                                type="range"
+                                min={14}
+                                max={32}
+                                step={1}
+                                value={subFontSize}
+                                onChange={(e) => setSubFontSize(Number(e.target.value))}
+                                className="w-28 accent-[#E8A838]"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] text-slate-400">
+                                Фон: {Math.round(subBgOpacity * 100)}%
+                              </span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={0.9}
+                                step={0.05}
+                                value={subBgOpacity}
+                                onChange={(e) => setSubBgOpacity(Number(e.target.value))}
+                                className="w-28 accent-[#E8A838]"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] text-slate-400">
+                                Сдвиг: {subOffsetSec >= 0 ? `+${subOffsetSec.toFixed(1)}` : subOffsetSec.toFixed(1)}с
+                              </span>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setSubOffsetSec((v) => Math.round((v - 0.5) * 10) / 10)}
+                                  className="px-2 h-7 sm:h-6 rounded bg-white/[0.08] hover:bg-white/15 font-mono cursor-pointer"
+                                >
+                                  −0.5с
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSubOffsetSec(0)}
+                                  className="px-2 sm:px-1.5 h-7 sm:h-6 rounded bg-white/[0.06] hover:bg-white/15 text-[10px] cursor-pointer"
+                                >
+                                  0
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSubOffsetSec((v) => Math.round((v + 0.5) * 10) / 10)}
+                                  className="px-2 h-7 sm:h-6 rounded bg-white/[0.08] hover:bg-white/15 font-mono cursor-pointer"
+                                >
+                                  +0.5с
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Automation toggles (Stage 2 rollingCache preserved) */}
+                      <div className="space-y-2 pt-2 border-t border-white/10">
+                        <label className="flex items-center justify-between gap-2 min-h-[36px] sm:min-h-0 cursor-pointer">
+                          <span className="text-slate-200">Автопропуск опенинга/концовки</span>
                           <input
-                            type="file"
-                            accept=".vtt,.srt,text/vtt"
-                            onChange={handleLocalSubUpload}
-                            className="hidden"
+                            type="checkbox"
+                            checked={autoSkipCredits}
+                            onChange={(e) => setAutoSkipCredits(e.target.checked)}
+                            className="accent-[#E8A838] w-4 h-4"
+                          />
+                        </label>
+                        <label className="flex items-center justify-between gap-2 min-h-[36px] sm:min-h-0 cursor-pointer">
+                          <span className="text-slate-200">Автопереход следующей серии</span>
+                          <input
+                            type="checkbox"
+                            checked={autoNextEpisode}
+                            onChange={(e) => setAutoNextEpisode(e.target.checked)}
+                            className="accent-[#E8A838] w-4 h-4"
+                          />
+                        </label>
+                        <label className="flex items-center justify-between gap-2 min-h-[36px] sm:min-h-0 cursor-pointer">
+                          <span className="text-slate-200">Скользящий кэш (предзагрузка + очистка)</span>
+                          <input
+                            type="checkbox"
+                            checked={rollingCache}
+                            onChange={(e) => setRollingCache(e.target.checked)}
+                            className="accent-[#E8A838] w-4 h-4"
                           />
                         </label>
                       </div>
 
-                      <select
-                        aria-label="Дорожка субтитров"
-                        value={selectedSubId}
-                        onChange={(e) => setSelectedSubId(e.target.value)}
-                        className="w-full h-8 px-2.5 rounded-lg bg-white/[0.06] border border-white/10 text-xs text-white"
-                      >
-                        <option value="off" className="bg-[#12161E]">
-                          Выкл (Без субтитров)
-                        </option>
-                        {subtitleTracks.map((st) => (
-                          <option key={st.id} value={st.id} className="bg-[#12161E]">
-                            {st.label} ({st.format.toUpperCase()})
-                          </option>
-                        ))}
-                      </select>
-
-                      {selectedSubId !== 'off' && (
-                        <div className="space-y-2 pt-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] text-slate-400">Размер: {subFontSize}px</span>
-                            <input
-                              type="range"
-                              min={14}
-                              max={32}
-                              step={1}
-                              value={subFontSize}
-                              onChange={(e) => setSubFontSize(Number(e.target.value))}
-                              className="w-28 accent-[#E8A838]"
-                            />
-                          </div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] text-slate-400">
-                              Фон: {Math.round(subBgOpacity * 100)}%
-                            </span>
-                            <input
-                              type="range"
-                              min={0}
-                              max={0.9}
-                              step={0.05}
-                              value={subBgOpacity}
-                              onChange={(e) => setSubBgOpacity(Number(e.target.value))}
-                              className="w-28 accent-[#E8A838]"
-                            />
-                          </div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] text-slate-400">
-                              Сдвиг: {subOffsetSec >= 0 ? `+${subOffsetSec.toFixed(1)}` : subOffsetSec.toFixed(1)}с
-                            </span>
-                            <div className="flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => setSubOffsetSec((v) => Math.round((v - 0.5) * 10) / 10)}
-                                className="px-2 h-6 rounded bg-white/[0.08] hover:bg-white/15 font-mono cursor-pointer"
-                              >
-                                −0.5с
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setSubOffsetSec(0)}
-                                className="px-1.5 h-6 rounded bg-white/[0.06] hover:bg-white/15 text-[10px] cursor-pointer"
-                              >
-                                0
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setSubOffsetSec((v) => Math.round((v + 0.5) * 10) / 10)}
-                                className="px-2 h-6 rounded bg-white/[0.08] hover:bg-white/15 font-mono cursor-pointer"
-                              >
-                                +0.5с
-                              </button>
-                            </div>
-                          </div>
+                      {/* Safe Cast inside ⚙ Settings (ONLY allow_cast=true devices) */}
+                      <div className="space-y-1.5 pt-2 border-t border-white/10">
+                        <div className="text-[11px] font-medium text-slate-400 flex items-center gap-1.5">
+                          <Cast className="w-3.5 h-3.5 text-[#E8A838]" aria-hidden="true" />
+                          <span>Передать на устройство</span>
                         </div>
-                      )}
-                    </div>
-
-                    {/* Automation toggles */}
-                    <div className="space-y-2 pt-2 border-t border-white/10">
-                      <label className="flex items-center justify-between gap-2 cursor-pointer">
-                        <span className="text-slate-200">Автопропуск опенинга/концовки</span>
-                        <input
-                          type="checkbox"
-                          checked={autoSkipCredits}
-                          onChange={(e) => setAutoSkipCredits(e.target.checked)}
-                          className="accent-[#E8A838]"
-                        />
-                      </label>
-                      <label className="flex items-center justify-between gap-2 cursor-pointer">
-                        <span className="text-slate-200">Автопереход следующей серии</span>
-                        <input
-                          type="checkbox"
-                          checked={autoNextEpisode}
-                          onChange={(e) => setAutoNextEpisode(e.target.checked)}
-                          className="accent-[#E8A838]"
-                        />
-                      </label>
-                    </div>
-
-                    {/* Safe Cast inside ⚙ Settings (ONLY allow_cast=true devices) */}
-                    <div className="space-y-1.5 pt-2 border-t border-white/10">
-                      <div className="text-[11px] font-medium text-slate-400 flex items-center gap-1.5">
-                        <Cast className="w-3.5 h-3.5 text-[#E8A838]" aria-hidden="true" />
-                        <span>Передать на устройство</span>
-                      </div>
-                      {castDevices.length > 0 ? (
-                        <div className="space-y-1">
-                          {castDevices.map((dev) => (
-                            <button
-                              key={dev.device_id}
-                              type="button"
-                              disabled={sendingTv}
-                              onClick={() => void handleCastToTv(dev)}
-                              className="w-full px-2.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/12 disabled:opacity-50 text-left flex items-center justify-between gap-2 cursor-pointer transition-colors"
-                            >
-                              <span className="text-white truncate">{dev.device_name}</span>
-                              <span
-                                className={`text-[10px] shrink-0 ${
-                                  dev.ws_connected ? 'text-emerald-400' : 'text-slate-500'
-                                }`}
+                        {castDevices.length > 0 ? (
+                          <div className="space-y-1">
+                            {castDevices.map((dev) => (
+                              <button
+                                key={dev.device_id}
+                                type="button"
+                                disabled={sendingTv}
+                                onClick={() => void handleCastToTv(dev)}
+                                className="w-full min-h-[44px] sm:min-h-0 px-2.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/12 disabled:opacity-50 text-left flex items-center justify-between gap-2 cursor-pointer transition-colors"
                               >
-                                {dev.ws_connected ? 'онлайн' : 'офлайн'}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      ) : (
-                        <p className="text-[11px] text-slate-500 leading-relaxed">
-                          Нет разрешённых устройств. Включите Cast в «Настройки → Устройства и ТВ».
-                        </p>
-                      )}
-                    </div>
-
-                    {/* Offline Cache Button */}
-                    <div className="pt-2 border-t border-white/10">
-                      <button
-                        type="button"
-                        disabled={cacheBusy || Boolean(playback?.is_cached)}
-                        onClick={() => void handleQueueCurrentEpisodeCache()}
-                        className="w-full h-8 px-3 rounded-lg bg-white/[0.08] hover:bg-white/15 disabled:opacity-60 text-white font-medium flex items-center justify-center gap-1.5 cursor-pointer"
-                      >
-                        {playback?.is_cached ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>Серия уже в кэше</span>
-                          </>
+                                <span className="text-white truncate">{dev.device_name}</span>
+                                <span
+                                  className={`text-[10px] shrink-0 ${
+                                    dev.ws_connected ? 'text-emerald-400' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {dev.ws_connected ? 'онлайн' : 'офлайн'}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
                         ) : (
-                          <>
-                            <Download className="w-3.5 h-3.5 text-[#E8A838]" />
-                            <span>{cacheBusy ? 'Добавление...' : 'Скачать серию в кэш'}</span>
-                          </>
+                          <p className="text-[11px] text-slate-500 leading-relaxed">
+                            Нет разрешённых устройств. Включите Cast в «Настройки → Устройства и ТВ».
+                          </p>
                         )}
-                      </button>
+                      </div>
+
+                      {/* Offline Cache Button */}
+                      <div className="pt-2 border-t border-white/10">
+                        <button
+                          type="button"
+                          disabled={cacheBusy || Boolean(playback?.is_cached)}
+                          onClick={() => void handleQueueCurrentEpisodeCache()}
+                          className="w-full min-h-[44px] sm:min-h-0 h-11 sm:h-8 px-3 rounded-lg bg-white/[0.08] hover:bg-white/15 disabled:opacity-60 text-white font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          {playback?.is_cached ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>Серия уже в кэше</span>
+                            </>
+                          ) : (
+                            <>
+                              <Download className="w-3.5 h-3.5 text-[#E8A838]" />
+                              <span>{cacheBusy ? 'Добавление...' : 'Скачать серию в кэш'}</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  </>
                 )}
               </div>
             )}
@@ -2837,14 +3493,17 @@ export function VideoPlayerModal({
         </div>
       </div>
 
-      {/* Right Translucent Slide-Over Drawer: Seasons & Episodes Picker (works inside Fullscreen too) */}
+      {/* Adaptive Mobile Bottom-Sheet / Desktop Slide-Over Drawer: Seasons & Episodes Picker */}
       {episodesDrawerOpen && hasSeriesPicker && (
         <aside
           aria-label="Выбор сезона и серии"
           onPointerDown={(e) => e.stopPropagation()}
-          className="absolute top-0 right-0 bottom-0 z-40 w-full max-w-sm bg-[#0F1115]/90 backdrop-blur-xl border-l border-white/12 shadow-2xl flex flex-col"
+          className="absolute inset-x-0 bottom-0 top-auto max-h-[84vh] rounded-t-3xl border-t border-white/15 z-40 w-full bg-[#0F1115]/95 backdrop-blur-xl shadow-2xl flex flex-col sm:top-0 sm:right-0 sm:bottom-0 sm:left-auto sm:max-h-none sm:rounded-none sm:border-t-0 sm:border-l sm:border-white/12 sm:max-w-sm"
         >
-          <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between gap-2">
+          <div className="sm:hidden flex justify-center pt-2.5 pb-1">
+            <div className="w-10 h-1 rounded-full bg-white/20" />
+          </div>
+          <div className="px-4 py-3 sm:py-3.5 border-b border-white/10 flex items-center justify-between gap-2">
             <div className="min-w-0">
               <h3 className="text-sm font-semibold text-white truncate">Сезоны и серии</h3>
               <p className="text-[11px] text-slate-400 truncate">
@@ -2855,7 +3514,7 @@ export function VideoPlayerModal({
               type="button"
               onClick={() => setEpisodesDrawerOpen(false)}
               aria-label="Закрыть список серий"
-              className="w-8 h-8 rounded-lg bg-white/[0.07] hover:bg-white/15 flex items-center justify-center text-slate-200 cursor-pointer shrink-0"
+              className="w-11 h-11 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg bg-white/[0.07] hover:bg-white/15 flex items-center justify-center text-slate-200 cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -2871,7 +3530,7 @@ export function VideoPlayerModal({
                     key={s.season_number}
                     type="button"
                     onClick={() => setDrawerSeasonNum(s.season_number)}
-                    className={`h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    className={`min-h-[40px] sm:min-h-0 h-10 sm:h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                       active
                         ? 'bg-[#E8A838] text-[#0F1115] font-semibold'
                         : 'bg-white/[0.06] text-slate-300 hover:bg-white/12 hover:text-white'
@@ -2888,7 +3547,7 @@ export function VideoPlayerModal({
                   type="button"
                   onClick={() => void handleSwitchRelatedTitle(rel.title_id, rel.title)}
                   title={`Перейти к «${rel.title}» (${rel.year})`}
-                  className="h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 bg-white/[0.05] border border-white/10 text-slate-300 hover:border-[#E8A838]/60 hover:text-white cursor-pointer transition-colors"
+                  className="min-h-[40px] sm:min-h-0 h-10 sm:h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 bg-white/[0.05] border border-white/10 text-slate-300 hover:border-[#E8A838]/60 hover:text-white cursor-pointer transition-colors"
                 >
                   {rel.title} ({rel.year})
                 </button>
@@ -2897,7 +3556,7 @@ export function VideoPlayerModal({
           )}
 
           {/* Episode List with Auto-Scroll, Progress Bar & Offline Cache Badge */}
-          <div className="flex-1 overflow-y-auto p-3 space-y-2">
+          <div className="flex-1 overflow-y-auto p-3 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-2">
             {(activeDrawerSeason?.episodes || []).map((ep) => {
               const isCurrent = ep.episode_id === currentEpId;
               const pct =
@@ -2912,7 +3571,7 @@ export function VideoPlayerModal({
                   onClick={() =>
                     handleSelectDrawerEpisode(ep.episode_id, ep.season_number, ep.episode_number)
                   }
-                  className={`w-full p-3 rounded-xl border text-left transition-colors space-y-2 cursor-pointer ${
+                  className={`w-full min-h-[56px] p-3 rounded-xl border text-left transition-colors space-y-2 cursor-pointer ${
                     isCurrent
                       ? 'bg-[#E8A838]/15 border-[#E8A838]/70'
                       : 'bg-white/[0.04] border-white/[0.07] hover:bg-white/[0.09] hover:border-white/20'
@@ -2964,14 +3623,17 @@ export function VideoPlayerModal({
         </aside>
       )}
 
-      {/* Right Translucent Slide-Over Drawer: Torrent Pack File Picker */}
+      {/* Adaptive Mobile Bottom-Sheet / Desktop Slide-Over Drawer: Torrent Pack File Picker */}
       {torrentCtx && torrentFilesDrawerOpen && torrentCtx.files.length > 0 && (
         <aside
           aria-label="Файлы торрент-раздачи"
           onPointerDown={(e) => e.stopPropagation()}
-          className="absolute top-0 right-0 bottom-0 z-40 w-full max-w-sm bg-[#0F1115]/90 backdrop-blur-xl border-l border-white/12 shadow-2xl flex flex-col"
+          className="absolute inset-x-0 bottom-0 top-auto max-h-[84vh] rounded-t-3xl border-t border-white/15 z-40 w-full bg-[#0F1115]/95 backdrop-blur-xl shadow-2xl flex flex-col sm:top-0 sm:right-0 sm:bottom-0 sm:left-auto sm:max-h-none sm:rounded-none sm:border-t-0 sm:border-l sm:border-white/12 sm:max-w-sm"
         >
-          <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between gap-2">
+          <div className="sm:hidden flex justify-center pt-2.5 pb-1">
+            <div className="w-10 h-1 rounded-full bg-white/20" />
+          </div>
+          <div className="px-4 py-3 sm:py-3.5 border-b border-white/10 flex items-center justify-between gap-2">
             <div className="min-w-0">
               <h3 className="text-sm font-semibold text-white truncate">Файлы раздачи</h3>
               <p className="text-[11px] text-slate-400 truncate">
@@ -2982,24 +3644,28 @@ export function VideoPlayerModal({
               type="button"
               onClick={() => setTorrentFilesDrawerOpen(false)}
               aria-label="Закрыть список файлов"
-              className="w-8 h-8 rounded-lg bg-white/[0.07] hover:bg-white/15 flex items-center justify-center text-slate-200 cursor-pointer shrink-0"
+              className="w-11 h-11 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg bg-white/[0.07] hover:bg-white/15 flex items-center justify-center text-slate-200 cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
-          <div className="flex-1 overflow-y-auto p-3 space-y-2">
+          <div className="flex-1 overflow-y-auto p-3 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-2">
             {torrentCtx.files.map((f) => {
               const isCurrent = f.id === torrentCtx.selectedFileId;
+              const isMatchedEpisode =
+                Boolean(currentEpId) && f.matched_episode_id === currentEpId;
               return (
                 <button
                   key={f.id}
                   type="button"
                   disabled={torrentSwitching}
                   onClick={() => void handleSelectTorrentFile(f)}
-                  className={`w-full p-3 rounded-xl border text-left transition-colors space-y-1 cursor-pointer disabled:opacity-60 ${
+                  className={`w-full min-h-[52px] p-3 rounded-xl border text-left transition-colors space-y-1 cursor-pointer disabled:opacity-60 ${
                     isCurrent
                       ? 'bg-[#E8A838]/15 border-[#E8A838]/70'
-                      : 'bg-white/[0.04] border-white/[0.07] hover:bg-white/[0.09] hover:border-white/20'
+                      : isMatchedEpisode
+                        ? 'bg-emerald-500/10 border-emerald-500/35 hover:bg-emerald-500/20'
+                        : 'bg-white/[0.04] border-white/[0.07] hover:bg-white/[0.09] hover:border-white/20'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -3008,11 +3674,18 @@ export function VideoPlayerModal({
                       <Play className="w-3.5 h-3.5 text-[#E8A838] fill-current shrink-0 mt-0.5" aria-hidden="true" />
                     )}
                   </div>
-                  <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
-                    <span>
-                      {f.season != null && f.episode != null
-                        ? `S${String(f.season).padStart(2, '0')}E${String(f.episode).padStart(2, '0')}`
-                        : `Файл #${f.id}`}
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 font-mono">
+                    <span className="flex items-center gap-1.5">
+                      <span>
+                        {f.season != null && f.episode != null
+                          ? `S${String(f.season).padStart(2, '0')}E${String(f.episode).padStart(2, '0')}`
+                          : `Файл #${f.id}`}
+                      </span>
+                      {isMatchedEpisode && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-sans text-[10px]">
+                          Текущая серия
+                        </span>
+                      )}
                     </span>
                     <span>{f.size_label}</span>
                   </div>
