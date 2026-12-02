@@ -44,6 +44,56 @@ def normalize_addon_root(manifest_or_root_url: str) -> str:
     return cleaned
 
 
+def _detect_stream_format_and_container(
+    raw_url: str,
+    filename: str = "",
+    label_txt: str = "",
+) -> tuple[Literal["HLS", "MP4"], Literal["hls", "mp4", "mkv", "unknown"]]:
+    """Infer stream format (HLS vs progressive MP4/MKV) without feeding MKV binaries to hls.js."""
+    low_path = raw_url.lower().split("?")[0]
+    low_url = raw_url.lower()
+    low_meta = f"{filename} {label_txt}".lower()
+
+    if low_path.endswith((".m3u8", ".m3u")) or ".m3u8" in low_path:
+        return "HLS", "hls"
+    if low_path.endswith(".mkv") or ".mkv" in low_meta or "matroska" in low_meta:
+        return "MP4", "mkv"
+    if low_path.endswith((".mp4", ".m4v", ".webm")) or ".mp4" in low_meta:
+        return "MP4", "mp4"
+    if "?download" in low_url or "/api/file/" in low_path:
+        inferred = "mkv" if ("hevc" in low_meta or "x265" in low_meta or "h265" in low_meta) else "unknown"
+        return "MP4", inferred  # type: ignore[return-value]
+    return "HLS", "hls"
+
+
+def _should_proxy_stremio_stream(
+    *,
+    fmt: str,
+    hints: dict[str, Any],
+    headers: dict[str, str],
+    needs_filter: bool,
+    source_name: str,
+    addon_root: str,
+    label_txt: str,
+) -> bool:
+    """Route CORS-restricted / Referer-bound / notWebReady HLS streams through Beacon stream proxy."""
+    if needs_filter:
+        return True
+    if any(k.lower() in ("referer", "origin", "cookie", "authorization") for k in headers):
+        return True
+    if fmt == "HLS":
+        if hints.get("notWebReady"):
+            return True
+        blob = f"{source_name} {addon_root} {label_txt}".casefold()
+        if "yastream" in blob:
+            return True
+    return False
+
+
+def _has_cyrillic(text: str) -> bool:
+    return any("\u0400" <= ch <= "\u04ff" for ch in text)
+
+
 class StremioAddonProvider(BaseMediaProvider):
     """Generic Stremio Addon protocol provider over HTTP JSON."""
 
@@ -631,16 +681,20 @@ class StremioAddonProvider(BaseMediaProvider):
         label_txt = " ".join(
             str(x) for x in (best.get("name") or "", best.get("title") or "", best.get("description") or "")
         )
+        hints = best.get("behaviorHints") or {}
+        filename = str(hints.get("filename") or "")
         height = min(ctx.max_height, extract_resolution_height(label_txt, default=ctx.max_height))
-        fmt = "MP4" if ".mp4" in best_url.lower().split("?")[0] else "HLS"
+        fmt, _container = _detect_stream_format_and_container(best_url, filename, label_txt)
+        raw_best_name = " ".join(str(best.get("name") or "Stremio").split())
+        is_ru_or_cyr = has_russian_audio_marker(label_txt) or _has_cyrillic(label_txt)
+        default_st = raw_best_name if is_ru_or_cyr else "Оригинал (EN)"
         studio, audio_label, audio_type = detect_audio_metadata(
             label_txt,
             preferred=ctx.preferred_voiceovers,
-            default_studio=str(best.get("name") or "Stremio"),
+            default_studio=default_st,
         )
 
         headers: dict[str, str] = {"User-Agent": "BeaconMedia/1.0"}
-        hints = best.get("behaviorHints") or {}
         proxy_req = (hints.get("proxyHeaders") or {}).get("request")
         if isinstance(proxy_req, dict):
             headers.update({str(k): str(v) for k, v in proxy_req.items()})
@@ -663,6 +717,15 @@ class StremioAddonProvider(BaseMediaProvider):
                     )
 
         needs_filter = bool(hints.get("mixedCodecs") or best.get("mixed_codecs"))
+        use_proxy = _should_proxy_stremio_stream(
+            fmt=fmt,
+            hints=hints,
+            headers=headers,
+            needs_filter=needs_filter,
+            source_name=str(ctx.source_config.get("source_name") or self.display_name),
+            addon_root=root,
+            label_txt=label_txt,
+        )
         return ResolvedStreamDTO(
             upstream_url=best_url,
             fallback_upstream_url=fallback_url,
@@ -672,7 +735,7 @@ class StremioAddonProvider(BaseMediaProvider):
             studio_name=studio,
             audio_type=audio_type,
             http_headers=headers,
-            use_proxy=needs_filter,
+            use_proxy=use_proxy,
             needs_codec_filter=needs_filter,
             subtitles=subtitles,
         )
@@ -827,13 +890,28 @@ class StremioAddonProvider(BaseMediaProvider):
             ):
                 continue
 
+            hints = s.get("behaviorHints") or {}
+            filename = str(hints.get("filename") or "")
             height = _parse_height(label_txt, default=720)
+            raw_stream_name = " ".join(str(s.get("name") or sname).split()) or "Stremio"
+            is_ru_or_cyr = has_russian_audio_marker(label_txt) or _has_cyrillic(label_txt)
+            default_st = raw_stream_name if is_ru_or_cyr else "Оригинал (EN)"
             parsed_audio = parse_audio_and_codecs(
                 label_txt,
                 preferred=ctx.preferred_voiceovers,
-                default_studio=str(s.get("name") or sname).strip() or "Stremio",
+                default_studio=default_st,
             )
-            hints = s.get("behaviorHints") or {}
+            eff_studio_key = parsed_audio.studio_key
+            eff_studio_name = parsed_audio.studio_name
+            eff_audio_type = parsed_audio.audio_type
+            eff_language = parsed_audio.language
+            if not is_ru_or_cyr and parsed_audio.studio_name == default_st:
+                # Non-Russian Stremio scrapers (e.g. kisskh/onetouchtv/4KHDHub) without RU markers
+                eff_studio_key = "original"
+                eff_studio_name = f"Оригинал ({raw_stream_name})" if raw_stream_name.lower() != "stremio" else "Оригинал (EN)"
+                eff_audio_type = "ORIGINAL"
+                eff_language = "en"
+
             headers: dict[str, str] = {"User-Agent": "BeaconMedia/1.0"}
             proxy_req = (hints.get("proxyHeaders") or {}).get("request")
             if isinstance(proxy_req, dict):
@@ -855,9 +933,17 @@ class StremioAddonProvider(BaseMediaProvider):
                             }
                         )
 
-            low_path = raw_url.lower().split("?")[0]
-            container = "mp4" if low_path.endswith(".mp4") else ("mkv" if low_path.endswith(".mkv") else "hls")
+            fmt, container = _detect_stream_format_and_container(raw_url, filename, label_txt)
             needs_filter = bool(hints.get("mixedCodecs") or s.get("mixed_codecs"))
+            use_proxy = _should_proxy_stremio_stream(
+                fmt=fmt,
+                hints=hints,
+                headers=headers,
+                needs_filter=needs_filter,
+                source_name=sname,
+                addon_root=root,
+                label_txt=label_txt,
+            )
             variants.append(
                 StreamVariantDTO(
                     variant_id=make_variant_id("http", sid, f"{raw_url}:{idx}"),
@@ -865,10 +951,10 @@ class StremioAddonProvider(BaseMediaProvider):
                     source_id=sid,
                     source_name=sname,
                     provider_key=self.provider_key,
-                    studio_key=parsed_audio.studio_key,
-                    studio_name=parsed_audio.studio_name,
-                    audio_type=parsed_audio.audio_type,
-                    language=parsed_audio.language,
+                    studio_key=eff_studio_key,
+                    studio_name=eff_studio_name,
+                    audio_type=eff_audio_type,
+                    language=eff_language,
                     resolution_height=height,
                     quality_label=quality_label_for_height(height, is_raw=parsed_audio.is_raw_original),
                     video_codecs=parsed_audio.video_codecs,
@@ -884,7 +970,7 @@ class StremioAddonProvider(BaseMediaProvider):
                     headers=headers,
                     raw_title=label_txt[:240],
                     subtitles=subtitles,
-                    use_proxy=needs_filter,
+                    use_proxy=use_proxy,
                     needs_codec_filter=needs_filter,
                 )
             )

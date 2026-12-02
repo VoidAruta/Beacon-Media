@@ -363,7 +363,7 @@ async def _try_auto_torrent_fallback(
         search_res = await TorrentResolverService.search_for_title(
             db,
             registry,
-            title_row=title_row,
+            title_row=dict(title_row),
             season=season_num,
             episode=ep_num,
             timeout_sec=10.0,

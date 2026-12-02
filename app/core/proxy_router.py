@@ -303,7 +303,16 @@ class ProxyAwareHttpClient:
                 return await self._proxy.send(request, **send_kwargs)
             try:
                 self.last_route = "direct"
-                resp = await self._direct.send(request, **send_kwargs)
+                direct_req = request
+                if "timeout" not in request.extensions:
+                    direct_req = self._direct.build_request(
+                        request.method,
+                        request.url,
+                        headers=request.headers,
+                        content=request.content,
+                        timeout=_clamp_direct_timeout(None),
+                    )
+                resp = await self._direct.send(direct_req, **send_kwargs)
                 if resp.status_code not in FALLBACK_HTTP_STATUSES:
                     return resp
                 logger.info(

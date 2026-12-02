@@ -1168,6 +1168,37 @@ export function VideoPlayerModal({
     };
 
     let mediaRecoveries = 0;
+    let startupNetworkErrors = 0;
+    let hasProgressed = false;
+    let startupStallTimer: number | null = null;
+
+    const markProgressed = () => {
+      if (video.readyState >= 3 || video.currentTime > 0.2) {
+        hasProgressed = true;
+        if (startupStallTimer !== null) {
+          window.clearTimeout(startupStallTimer);
+          startupStallTimer = null;
+        }
+      }
+    };
+
+    video.addEventListener('playing', markProgressed);
+    video.addEventListener('canplay', markProgressed);
+    video.addEventListener('timeupdate', markProgressed);
+
+    if (mode === 'vod') {
+      startupStallTimer = window.setTimeout(() => {
+        if (!hasProgressed && video.readyState < 3 && video.currentTime <= 0.2) {
+          if (hlsRef.current) {
+            hlsRef.current.destroy();
+            hlsRef.current = null;
+          }
+          void attemptSmartFailover({
+            exhaustedMessage: 'Поток не начал воспроизведение. Выберите другую озвучку или раздачу.',
+          });
+        }
+      }, 12000);
+    }
 
     if (isHls && Hls.isSupported()) {
       const hls = new Hls({
@@ -1177,6 +1208,30 @@ export function VideoPlayerModal({
         maxMaxBufferLength: 90,
         backBufferLength: 20,
         startFragPrefetch: true,
+        manifestLoadPolicy: {
+          default: {
+            maxTimeToFirstByteMs: 8000,
+            maxLoadTimeMs: 12000,
+            timeoutRetry: { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 1500 },
+            errorRetry: { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 1500 },
+          },
+        },
+        playlistLoadPolicy: {
+          default: {
+            maxTimeToFirstByteMs: 8000,
+            maxLoadTimeMs: 12000,
+            timeoutRetry: { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 1500 },
+            errorRetry: { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 1500 },
+          },
+        },
+        fragLoadPolicy: {
+          default: {
+            maxTimeToFirstByteMs: 8000,
+            maxLoadTimeMs: 15000,
+            timeoutRetry: { maxNumRetry: 2, retryDelayMs: 600, maxRetryDelayMs: 2500 },
+            errorRetry: { maxNumRetry: 1, retryDelayMs: 600, maxRetryDelayMs: 2000 },
+          },
+        },
       });
       hlsRef.current = hls;
       hls.loadSource(activeStreamUrl);
@@ -1184,8 +1239,29 @@ export function VideoPlayerModal({
       hls.on(Hls.Events.MANIFEST_PARSED, seekResume);
       hls.on(
         Hls.Events.ERROR,
-        (_ev: unknown, data: { fatal?: boolean; type?: unknown; response?: { code?: number } }) => {
-          if (!data.fatal) return;
+        (_ev: unknown, data: { fatal?: boolean; type?: unknown; details?: unknown; response?: { code?: number } }) => {
+          if (!data.fatal) {
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !hasProgressed) {
+              startupNetworkErrors += 1;
+              const statusCode = data.response?.code;
+              if (startupNetworkErrors >= 2 || statusCode === 0) {
+                if (fallbackUrl && !triedFallbackUrlRef.current.has(fallbackUrl)) {
+                  triedFallbackUrlRef.current.add(fallbackUrl);
+                  showToast(FAILOVER_SWITCHING_TOAST);
+                  hls.loadSource(fallbackUrl);
+                  return;
+                }
+                if (hlsRef.current === hls) {
+                  hls.destroy();
+                  hlsRef.current = null;
+                }
+                if (mode === 'vod') {
+                  void attemptSmartFailover();
+                }
+              }
+            }
+            return;
+          }
           if (data.response?.code === 503) {
             showToast(REMUX_BUSY_TOAST, 3600);
             setStreamError(REMUX_BUSY_TOAST);
@@ -1225,6 +1301,13 @@ export function VideoPlayerModal({
     }
 
     return () => {
+      if (startupStallTimer !== null) {
+        window.clearTimeout(startupStallTimer);
+        startupStallTimer = null;
+      }
+      video.removeEventListener('playing', markProgressed);
+      video.removeEventListener('canplay', markProgressed);
+      video.removeEventListener('timeupdate', markProgressed);
       video.removeEventListener('loadedmetadata', seekResume);
       if (hlsRef.current) {
         hlsRef.current.destroy();

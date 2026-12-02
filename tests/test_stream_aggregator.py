@@ -1268,3 +1268,104 @@ def test_hdrezka_broken_html_attribute_error_handled_cleanly() -> None:
 
     asyncio.run(_run())
 
+
+def test_stremio_yastream_uses_proxy_and_pixeldrain_not_hls() -> None:
+    from app.providers.base import PlaybackContextDTO, TitleExternalIdsDTO
+    from app.providers.stremio_addon import StremioAddonProvider
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "streams": [
+                    {
+                        "name": "yastream\nkisskh",
+                        "description": "True Education S01E01",
+                        "url": "https://hls.cdnvideo11.shop/hls07/12864/Ep1.v713_index.m3u8",
+                        "behaviorHints": {"notWebReady": True},
+                    },
+                    {
+                        "name": "4KHDHub 1080p",
+                        "description": "Breaking Bad S01E01",
+                        "url": "https://pixeldrain.dev/api/file/XbpCggSq?download",
+                        "behaviorHints": {"filename": "Breaking.Bad.S01E01.1080p.mkv"},
+                    },
+                ]
+            }
+
+    class _FakeClient:
+        async def get(self, url: str, **_kwargs: Any) -> _FakeResp:
+            return _FakeResp()
+
+    provider = StremioAddonProvider(http_client=_FakeClient())  # type: ignore[arg-type]
+    ctx = PlaybackContextDTO(
+        title_id="ttl_dorama_1",
+        episode_id="ep_1",
+        title="Истинное образование",
+        original_title="True Education",
+        content_type="SERIES",
+        content_kind="DORAMA",
+        season_number=1,
+        episode_number=1,
+        external_ids=TitleExternalIdsDTO(imdb_id="tt1234567"),
+        source_id="src_yastream_http",
+        source_base_url="https://yastream.tamthai.de/manifest.json",
+    )
+    variants = asyncio.run(provider.collect_variants(ctx, source_name="YaStream (Doramas & Series HTTP)"))
+    assert len(variants) == 2
+    ya_v = variants[0]
+    px_v = variants[1]
+    assert ya_v.use_proxy is True
+    assert ya_v.container == "hls"
+    assert ya_v.audio_type == "ORIGINAL"
+    assert ya_v.language == "en"
+    assert px_v.container == "mkv"
+
+
+def test_auto_torrent_fallback_accepts_sqlite_row() -> None:
+    import sqlite3
+    from app.services.playback_service import _try_auto_torrent_fallback
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE titles (title_id TEXT, title TEXT, original_title TEXT, romaji_title TEXT, year INTEGER, type TEXT, content_kind TEXT, external_id TEXT, poster_url TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO titles VALUES ('ttl_1', 'Тест', 'Test', NULL, 2024, 'SERIES', 'DONGHUA', 'tmdb_1', NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE episodes (episode_id TEXT, season_number INTEGER, episode_number INTEGER)"
+    )
+    conn.execute("INSERT INTO episodes VALUES ('ep_1', 1, 1)")
+    title_row = conn.execute("SELECT * FROM titles").fetchone()
+    ep_row = conn.execute("SELECT * FROM episodes").fetchone()
+
+    db = _FakeDB([], torrserver_cfg={"enabled": True, "url": "http://127.0.0.1:8099"})
+    registry = _FakeRegistry({})
+
+    async def _run() -> None:
+        with patch(
+            "app.services.torrserver.TorrentResolverService.search_for_title",
+            new=AsyncMock(return_value={"items": []}),
+        ) as mock_search:
+            res = await _try_auto_torrent_fallback(
+                db,  # type: ignore[arg-type]
+                registry,  # type: ignore[arg-type]
+                title_row=title_row,
+                ep_row=ep_row,
+                ui_mode="web_full",
+                require_tv_compat=False,
+                effective_height=1080,
+                studios=[],
+                prefer_anime_orig=False,
+            )
+            assert res is None
+            passed_row = mock_search.call_args.kwargs["title_row"]
+            assert isinstance(passed_row, dict)
+
+    asyncio.run(_run())
+    conn.close()
+
+

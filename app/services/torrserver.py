@@ -890,13 +890,14 @@ class TorrentResolverService:
     ) -> dict[str, Any]:
         from app.services.metadata_enricher import ensure_playback_ids
 
-        title_id = str(title_row["title_id"])
+        title_map = dict(title_row)
+        title_id = str(title_map["title_id"])
         ext_ids = await get_title_external_ids(db, title_id)
         ext_ids, query_set = await ensure_playback_ids(
             db,
             registry,
             title_id=title_id,
-            title_row=title_row,
+            title_row=title_map,
             ext_ids=ext_ids,
             season=season,
             episode=episode,
@@ -906,7 +907,7 @@ class TorrentResolverService:
         tmdb_id = query_set.tmdb_id
         kp_id = query_set.kp_id
 
-        title_ru = query_set.ru_title or str(title_row["title"] or "").strip()
+        title_ru = query_set.ru_title or str(title_map.get("title") or "").strip()
         orig_title = query_set.en_title or query_set.romaji_title or None
         romaji_title = query_set.romaji_title or None
         year = query_set.year

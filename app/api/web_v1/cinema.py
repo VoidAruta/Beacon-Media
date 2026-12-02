@@ -63,13 +63,13 @@ VALID_KINDS = {"ALL", "MOVIE", "SERIES", "ANIME", "DONGHUA", "DORAMA"}
 VALID_LIST_STATUSES = {"NONE", "WATCHING", "PLANNED", "COMPLETED", "ON_HOLD", "DROPPED"}
 
 WEEKDAY_LABELS = {
-    1: "РџРѕРЅРµРґРµР»СЊРЅРёРє",
-    2: "Р’С‚РѕСЂРЅРёРє",
-    3: "РЎСЂРµРґР°",
-    4: "Р§РµС‚РІРµСЂРі",
-    5: "РџСЏС‚РЅРёС†Р°",
-    6: "РЎСѓР±Р±РѕС‚Р°",
-    7: "Р’РѕСЃРєСЂРµСЃРµРЅСЊРµ",
+    1: "Понедельник",
+    2: "Вторник",
+    3: "Среда",
+    4: "Четверг",
+    5: "Пятница",
+    6: "Суббота",
+    7: "Воскресенье",
 }
 
 
@@ -160,7 +160,7 @@ async def _materialize_or_404(request: Request, title_id: str) -> str:
         title_id,
     )
     if not mat_id:
-        raise ApiError(404, "TITLE_NOT_FOUND", f"РўР°Р№С‚Р» '{title_id}' РЅРµ РЅР°Р№РґРµРЅ")
+        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{title_id}' не найден")
     return mat_id
 
 
@@ -444,7 +444,7 @@ async def cinema_home(
                     ready_item = {
                         **matched_card,
                         "playable_status": "verified",
-                        "release_badge": f"{ft.quality} В· {ft.seeders} СЃРёРґ.",
+                        "release_badge": f"{ft.quality} · {ft.seeders} сид.",
                     }
                     ready_releases.append(ready_item)
         except Exception:
@@ -505,27 +505,27 @@ async def cinema_home(
     worlds = [
         {
             "kind": "ANIME",
-            "title": "РђРЅРёРјРµ",
+            "title": "Аниме",
             "items": [c for c in all_cards if c["content_kind"] == "ANIME"][:8],
         },
         {
             "kind": "DONGHUA",
-            "title": "Р”РѕРЅС…СѓР°",
+            "title": "Донхуа",
             "items": [c for c in all_cards if c["content_kind"] == "DONGHUA"][:8],
         },
         {
             "kind": "DORAMA",
-            "title": "Р”РѕСЂР°РјС‹",
+            "title": "Дорамы",
             "items": [c for c in all_cards if c["content_kind"] == "DORAMA"][:8],
         },
         {
             "kind": "SERIES",
-            "title": "РЎРµСЂРёР°Р»С‹",
+            "title": "Сериалы",
             "items": [c for c in all_cards if c["content_kind"] == "SERIES"][:8],
         },
         {
             "kind": "MOVIE",
-            "title": "Р¤РёР»СЊРјС‹",
+            "title": "Фильмы",
             "items": [c for c in all_cards if c["content_kind"] == "MOVIE"][:8],
         },
     ]
@@ -1598,14 +1598,14 @@ async def cinema_resolve_playback(
         (body.title_id,),
     )
     if title_row is None:
-        raise ApiError(404, "TITLE_NOT_FOUND", f"РўР°Р№С‚Р» '{body.title_id}' РЅРµ РЅР°Р№РґРµРЅ")
+        raise ApiError(404, "TITLE_NOT_FOUND", f"Тайтл '{body.title_id}' не найден")
 
     ep_check = await db.fetchone(
         "SELECT available_audio_json FROM episodes WHERE title_id = ? AND episode_id = ?",
         (body.title_id, body.episode_id),
     )
     if ep_check is None:
-        raise ApiError(404, "EPISODE_NOT_FOUND", f"РЎРµСЂРёСЏ '{body.episode_id}' РЅРµ РЅР°Р№РґРµРЅР°")
+        raise ApiError(404, "EPISODE_NOT_FOUND", f"Серия '{body.episode_id}' не найдена")
 
     content_kind = str(title_row["content_kind"])
     now = utc_now()
@@ -1854,7 +1854,7 @@ async def cinema_resolve_playback(
         "display_subtitle": (
             str(title_full["year"])
             if str(title_full["type"]) == "MOVIE"
-            else f"РЎРµР·РѕРЅ {s_num} В· РЎРµСЂРёСЏ {e_num}"
+            else f"Сезон {s_num} · Серия {e_num}"
         ),
         "stream_url": bundle["stream_url"],
         "fallback_url": bundle["fallback_url"],
@@ -1905,7 +1905,7 @@ async def cinema_save_progress(
         (body.title_id, body.episode_id),
     )
     if ep is None:
-        raise ApiError(404, "EPISODE_NOT_FOUND", "РЎРµСЂРёСЏ РёР»Рё С‚Р°Р№С‚Р» РЅРµ РЅР°Р№РґРµРЅС‹")
+        raise ApiError(404, "EPISODE_NOT_FOUND", "Серия или тайтл не найдены")
 
     prev_prog = await db.fetchone(
         "SELECT is_completed FROM watch_progress WHERE profile_id = ? AND title_id = ? AND episode_id = ?",

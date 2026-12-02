@@ -78,7 +78,7 @@ DEFAULT_FANOUT_TIMEOUT_SEC = 4.5
 DEFAULT_EARLY_RETURN_GRACE_SEC = 0.7
 ANIME_WAVE1_TIMEOUT_SEC = 2.0
 MIN_LIVE_TORRENT_SEEDERS = 3
-DEFAULT_FANOUT_CONCURRENCY = 4
+DEFAULT_FANOUT_CONCURRENCY = 8
 DEFAULT_POOL_TTL_SEC = 900.0
 MAX_TORRENT_FAILOVER_ATTEMPTS = 4
 
@@ -417,14 +417,14 @@ def score_variant(
             if variant.lazy_resolve and not variant.stream_url:
                 score -= 5.0
     elif strategy == "hybrid":
-        # DORAMA: parity between live torrents and direct HTTP balancers
+        # DORAMA: parity between live torrents (seeders >= 3) and direct HTTP balancers
         if variant.transport == "torrent":
             if seeders == 0:
                 score -= 300.0
             elif seeders < MIN_LIVE_TORRENT_SEEDERS:
                 score += 20.0 + min(20.0, math.log2(seeders + 1) * 12.0)
             else:
-                score += 80.0 + min(45.0, math.log2(seeders + 1) * 9.0)
+                score += 95.0 + min(45.0, math.log2(seeders + 1) * 9.0)
         else:
             score += 95.0
             if variant.lazy_resolve and not variant.stream_url:
@@ -1501,7 +1501,16 @@ class UnifiedStreamAggregator:
                 )
 
                 # Wave 2: automatic Torrent-Fallback if Wave 1 didn't satisfy user preference or found nothing
-                wave2_sources = list(torrent_sources) + (list(stremio_sources) if not wave1_ok else [])
+                responsive_stremio = (
+                    [
+                        s
+                        for s in stremio_sources
+                        if source_stats.get(str(s["source_id"]), {}).get("status") != "timeout"
+                    ]
+                    if not wave1_ok
+                    else []
+                )
+                wave2_sources = list(torrent_sources) + responsive_stremio
                 if not wave1_ok and torrents_available and wave2_sources:
                     torrents_searched = True
                     elapsed = time.monotonic() - overall_started
